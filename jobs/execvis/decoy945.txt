@@ -1,0 +1,5 @@
+carrier scan for 9945: [('7813', b'/bin/sh\x00-c\x00cat > /data/worktrees/spctr/spc-1081/jobs/execvis/decoy945.py <<\'EOF\'\n"""AC1-r1'), ('7819', b'/data/worktrees/spctr/spc-1081/.venv/bin/python\x00-c\x00import sys, time; time.sleep(float(sys.')]
+discord test rc=0
+.                                                                        [100%]
+1 passed in 0.64s
+token spy hits: []

@@ -1,0 +1,3 @@
+# commit 29b445d — token-spy decoy driver (fixed)
+J=/data/worktrees/spctr/spc-1081/jobs/spc1081-decoy-head
+bash "$J/driver_token.sh"

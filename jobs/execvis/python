@@ -1,0 +1,3 @@
+#!/bin/sh
+sleep 1
+exec sleep 9941 # spc1081-rt-0123456789abcdef

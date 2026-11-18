@@ -1,0 +1,14 @@
+# commit 29b445d — decoy v4: in-test race-free carrier + base-era scan at teardown
+J=/data/worktrees/spctr/spc-1081/jobs/spc1081-decoy-head
+cd /data/worktrees/spctr/spc-1081/packages/spctr
+rc=0
+run_leg() {
+  NODE="$1"
+  cp -r "$J/decoypkg_src" tests/_decoypkg 2>/dev/null
+  echo "== $NODE"
+  timeout 120 env PYTHONPATH="$PWD/tests/_decoypkg" uv run --frozen python -m pytest "$NODE" -q -p conftest_decoy -s 2>&1 | grep -E "DECOY|passed|failed"
+}
+run_leg "tests/test_discord_handler.py::TestDefaultRunnerProcessGroupCleanup::test_timeout_kills_child_processes" || rc=1
+run_leg "tests/test_tool_test_guard.py::TestProcessGroupCleanup::test_timeout_kills_child_processes" || rc=1
+rm -rf tests/_decoypkg
+exit $rc

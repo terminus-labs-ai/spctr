@@ -1,0 +1,4 @@
+start
+exec-sleep: []
+sleep-only: [('7731', 'dash', b'/bin/sh\x00-c\x00sleep 1.5 # spc1081-vp-0123456789abcdef\x00')]
+done

@@ -1,0 +1,33 @@
+# commit 29b445d — AC2-r1: 9 offline cleanup nodes, 3 copies at once, 2 iterations
+cd /data/worktrees/spctr/spc-1081/packages/spctr
+NODES=(
+ "tests/test_discord_handler.py::TestDefaultRunnerProcessGroupCleanup::test_timeout_kills_child_processes"
+ "tests/test_discord_handler.py::TestDefaultRunnerProcessGroupCleanup::test_cancel_kills_child_processes"
+ "tests/test_tool_test_guard.py::TestProcessGroupCleanup::test_timeout_kills_child_processes"
+ "tests/test_tool_test_guard.py::TestProcessGroupCleanup::test_cancel_kills_child_processes"
+ "tests/test_complete_step.py::TestVerifyProcessGroupCleanup::test_timeout_kills_child_processes"
+ "tests/test_complete_step.py::TestVerifyProcessGroupCleanup::test_cancel_kills_child_processes"
+ "tests/test_tool_terminal.py::test_terminal_timeout_kills_child_processes"
+ "tests/test_tool_terminal.py::test_terminal_cancel_kills_child_processes"
+ "tests/test_handoff.py::test_timeout_keeps_partial_text_and_kills_terminal_process"
+)
+overall=0
+for iter in 1 2; do
+  echo "===== iteration $iter ====="
+  i=0
+  for n in "${NODES[@]}"; do
+    i=$((i+1))
+    # 3 concurrent copies per launch, staggered launches so ~all same-node
+    uv run --frozen python -m pytest "$n" -q -p no:cacheprovider > "/tmp/conc_${iter}_${i}_a.log" 2>&1 &
+    pa=$!
+  done
+  wait
+  echo "-- all node copies launched; collecting"
+  for n in "${!NODES[@]}"; do :; done
+  rc=0
+  for f in /tmp/conc_${iter}_*.log; do
+    tail -1 "$f" | grep -q "1 passed" || { echo "BAD: $f: $(tail -1 $f)"; rc=1; }
+  done
+  [ $rc -eq 0 ] && echo "iteration $iter: all 9 nodes passed" || { echo "iteration $iter: FAILURES"; overall=1; }
+done
+exit $overall

@@ -1,0 +1,5 @@
+== tests/test_discord_handler.py::TestDefaultRunnerProcessGroupCleanup::test_timeout_kills_child_processes
+1 passed in 0.76s
+== tests/test_tool_test_guard.py::TestProcessGroupCleanup::test_timeout_kills_child_processes
+1 passed in 0.25s
+./tests/__pycache__/conftest_decoy.cpython-312-pytest-9.2.0.pyc
