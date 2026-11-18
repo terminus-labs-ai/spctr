@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import textwrap
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -688,16 +687,14 @@ class TestVerifyProcessGroupCleanup:
 
         The pre-fix code returned the failure tuple without killing, so
         `sh -c 'sleep <marker>'` (and any grandchild) outlived the tool.
-        Per-run token (spc-1081), carried past the `exec` as a `#`
-        comment so the sleep is untouched.
+        Per-run token (spc-1081), numeric: the token IS the sleep
+        duration, so it survives the `exec` in the sleeper's argv.
         """
-        token = _new_cleanup_token(
-            "spc1081-cstep-to", unique=f"{os.getpid()}-{plans_root.name}"
-        )
+        token = _new_cleanup_token()
         tool = CompleteStepTool(plans_root=str(plans_root))
         monkeypatch.setattr(CompleteStepTool, "_VERIFY_TIMEOUT", 0.5)
 
-        ok, output = await tool._run_verify(f"sh -c 'exec sleep 9943 # {token}'")
+        ok, output = await tool._run_verify(f"sh -c 'exec sleep {token}'")
         assert ok is False
         assert "timed out" in output
 
@@ -711,12 +708,10 @@ class TestVerifyProcessGroupCleanup:
         The pre-fix broad `except Exception` did not catch CancelledError,
         so a cancelled turn left the verify command running.
         """
-        token = _new_cleanup_token(
-            "spc1081-cstep-cc", unique=f"{os.getpid()}-{plans_root.name}"
-        )
+        token = _new_cleanup_token()
         tool = CompleteStepTool(plans_root=str(plans_root))
         task = asyncio.create_task(
-            tool._run_verify(f"sh -c 'exec sleep 9944 # {token}'")
+            tool._run_verify(f"sh -c 'exec sleep {token}'")
         )
         await asyncio.sleep(0.5)  # let the shell and child start
         task.cancel()

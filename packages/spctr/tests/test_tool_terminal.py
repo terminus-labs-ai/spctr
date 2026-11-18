@@ -164,17 +164,18 @@ def test_terminal_custom_timeout_stored() -> None:
 async def test_terminal_timeout_kills_child_processes(tmp_path) -> None:
     """On the tool's own timeout, children of the shell must die with it.
 
-    `sh -c 'sleep 31.3'` spawns a child sleep; killing only the shell
+    `sh -c 'sleep <token>'` spawns a child sleep; killing only the shell
     (the pre-fix behavior) left it running until it finished on its own.
-    Per-run token (spc-1081), trailing after a `#` so it rides in both
-    the shell's and the sleep's cmdline without changing either.
+    Per-run token (spc-1081), numeric: the token IS the child sleep's
+    duration, so it stays visible in the sleeper's cmdline without
+    changing what sleep does.
     """
     from spctr.tools.builtins.terminal import TerminalTool
 
-    token = _new_cleanup_token("spc1081-term-to", unique=f"{os.getpid()}-{tmp_path.name}")
+    token = _new_cleanup_token()
     tool = TerminalTool(timeout=1)
     with pytest.raises(TimeoutError):
-        await tool(command=f"sh -c 'sleep 31.3 # {token}'")
+        await tool(command=f"sh -c 'sleep {token}'")
     assert await _wait_no_pids(token) == []
 
 
@@ -188,9 +189,9 @@ async def test_terminal_cancel_kills_child_processes(tmp_path) -> None:
     """
     from spctr.tools.builtins.terminal import TerminalTool
 
-    token = _new_cleanup_token("spc1081-term-cc", unique=f"{os.getpid()}-{tmp_path.name}")
+    token = _new_cleanup_token()
     tool = TerminalTool(timeout=60)
-    task = asyncio.create_task(tool(command=f"sh -c 'sleep 32.9 # {token}'"))
+    task = asyncio.create_task(tool(command=f"sh -c 'sleep {token}'"))
     await asyncio.sleep(0.5)  # let the shell and child start
     task.cancel()
     with pytest.raises(asyncio.CancelledError):

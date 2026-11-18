@@ -16,6 +16,10 @@ helper's own behavior against real processes it spawns and kills:
 * a per-run token does not carry the literal of the run before it
   (spc-1081's host-wide substring collision, deterministically);
 * a zombie — exited, unreaped — counts as dead;
+* the numeric token survives the call sites' real spawn shape
+  (``sh -c 'exec sleep <token>'``): a live leaked child is reported,
+  and a killed one stops being reported (spc-1081 repair — attempt 1's
+  ``# token`` carrier was stripped by the shell and passed vacuously);
 * ``_wait_no_pids`` closes the kernel-reaper window: it returns as soon
   as the survivor list empties, and ends its wait at the timeout with a
   real survivor in hand instead of after a fixed sleep.
@@ -81,7 +85,7 @@ class TestSurvivorDetectionIntact:
     async def test_marked_child_and_grandchild_survive_a_scan(self) -> None:
         """AC1-r3: a marked child + marked grandchild that are NOT killed
         are both reported by the scoped check — exactly those two pids."""
-        token = _new_cleanup_token("spc1081-guard", unique=str(os.getpid()))
+        token = _new_cleanup_token()
         child_pid, grandchild_pid, proc = await _spawn_marked_pair(token)
         try:
             assert sorted(_surviving_pids(token)) == sorted([child_pid, grandchild_pid])
@@ -96,7 +100,7 @@ class TestSurvivorDetectionIntact:
     async def test_killed_pair_stops_being_reported(self) -> None:
         """The scan is not simply "everything that ever matched": after the
         group kill both pids disappear from it."""
-        token = _new_cleanup_token("spc1081-guard", unique=str(os.getpid()))
+        token = _new_cleanup_token()
         child_pid, grandchild_pid, proc = await _spawn_marked_pair(token)
         assert child_pid in _surviving_pids(token)
         await _kill_group_and_reap(proc)
@@ -106,7 +110,7 @@ class TestSurvivorDetectionIntact:
         """spc-1081 itself: a marked process from an earlier run must not
         decide this run's verdict — each run gets its own unguessable
         token, so an unrelated carrier cannot make a fresh token match."""
-        stale = _new_cleanup_token("spc1081-stale", unique=str(os.getpid()))
+        stale = _new_cleanup_token()
         proc = await asyncio.create_subprocess_exec(
             "python3", "-c", "import time; time.sleep(120)", stale,
             start_new_session=True,
@@ -116,12 +120,56 @@ class TestSurvivorDetectionIntact:
             while time.monotonic() < deadline and _surviving_pids(stale) == []:
                 await asyncio.sleep(0.05)
             assert _surviving_pids(stale) == [proc.pid]
-            fresh = _new_cleanup_token("spc1081-fresh", unique=str(os.getpid()))
+            fresh = _new_cleanup_token()
             assert _surviving_pids(fresh) == []
             assert await _wait_no_pids(fresh, timeout=1.0) == []
         finally:
             proc.kill()
             await proc.wait()
+
+    async def test_token_survives_the_real_exec_spawn_shape(self) -> None:
+        """Detection is pinned at the call-site mechanism (spc-1081).
+
+        The cleanup tests spawn ``sh -c 'exec sleep <token>'``: the
+        token is a plain numeric argv word, and ``/proc`` cmdline bytes
+        keep NUL between argv words, so the byte-substring scan matches
+        only the complete argv word — the token must stay undecorated.
+        A shell strips ``# ...`` at parse time, so attempt 1's comment
+        carrier vanished at the ``exec`` and ``_surviving_pids``
+        returned ``[]`` while the child lived: the cleanup tests passed
+        vacuously. This test replicates the real spawn shape with the
+        real token, deliberately kills NOTHING, proves the sleeper is
+        alive and un-rejected (``sleep`` errors on any non-numeric
+        duration), and asserts the committed helper reports exactly
+        that live leaked child; after killing the process group it must
+        stop reporting it. Copying a spawn here that hides the token
+        fails the report assert.
+        """
+        token = _new_cleanup_token()
+        proc = await asyncio.create_subprocess_exec(
+            "sh", "-c", f"exec sleep {token}",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and proc.pid not in _surviving_pids(token):
+                await asyncio.sleep(0.05)
+            assert proc.pid in _surviving_pids(token), (
+                "a leaked `exec sleep <token>` child is invisible to the "
+                f"scan (pid={proc.pid}): the token does not survive exec"
+            )
+            assert proc.returncode is None, (
+                "the marked child is not what the scan claims: sleep "
+                f"exited early — {(await proc.stderr.read()).decode()!r}"
+            )
+            # The wait helper must fail on it too, not wave it through.
+            assert await _wait_no_pids(token, timeout=1.0) == [proc.pid]
+        finally:
+            os.killpg(proc.pid, signal.SIGKILL)
+            await proc.wait()
+        assert await _wait_no_pids(token, timeout=5.0) == []
 
 
 class TestZombieCountsDead:
@@ -130,61 +178,70 @@ class TestZombieCountsDead:
         with its argv intact — the scan must count it dead, or a killed
         group with an unreaped member would never go empty.
 
-        Construction: a marked ``sleep`` backgrounded by a shell that
-        exits at once (the sleep's argv comes first; the ``#`` keeps the
-        token visible to the scan without confusing sleep). The shell
-        never reaps, so the sleep is an orphan: this container's
-        podman-init (pid 1) adopts it, and when the sleep finishes its
-        exit state is Z until init reaps it. Whether the observer
-        catches the Z window or the entry is already gone is machine
-        timing (probed on kodiak, 2026-11-18); both branches assert the
-        contract, and the raw cmdline of a caught Z proves the naive
-        substring scan would have called it a survivor.
+        Construction: a marked parent spawns a marked ``sleep 1`` child
+        (argv word = the token, the call sites' carrier shape), prints
+        its pid, then parks 60s in ``time.sleep`` — an exited child
+        stays Z until the parent reaps, and it never does. The parent
+        is double-forked (nohup + background + spawner exits), and
+        this sandbox's init never reaps adopted orphans (probed
+        2026-11-18), so the Z is durable. The test kills the parent to
+        clean up; init adopts and leaves the Z.
         """
-        token = _new_cleanup_token("spc1081-zombie", unique=str(os.getpid()))
-        spawner = await asyncio.create_subprocess_shell(
-            # Redirect inside the shell before backgrounding: without it
-            # the orphan inherits the stdout pipe and any reader of it
-            # blocks until the sleep ends.
-            "sleep 1 %s >/dev/null 2>&1 & exit 0" % token
+        token = _new_cleanup_token()
+        parent_script = (
+            "import subprocess, time\n"
+            "c = subprocess.Popen(['/usr/bin/sleep', '1', %r])\n"
+            "print(c.pid, flush=True)\n"
+            "time.sleep(60)\n" % token
         )
-        await spawner.wait()
+        launcher = await asyncio.create_subprocess_shell(
+            "nohup python3 -c %r >/dev/null 2>&1 & exit 0" % parent_script
+        )
+        await launcher.wait()
 
-        caught_zombie = False
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            entry_seen = False
+        # Wait for the grandchild to exit and surface as state Z.
+        zombie_pid = None
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and zombie_pid is None:
             for entry in Path("/proc").iterdir():
                 if not entry.name.isdigit():
                     continue
                 try:
                     cmdline = (entry / "cmdline").read_bytes()
+                    stat = (entry / "stat").read_text()
                 except OSError:
                     continue
                 if token.encode() not in cmdline:
                     continue
-                entry_seen = True
-                try:
-                    stat = (entry / "stat").read_text()
-                except OSError:
-                    continue
                 if stat.rpartition(") ")[2].split()[0] == "Z":
-                    # The zombie still carries the marker in its argv:
-                    assert token.encode() in cmdline
-                    caught_zombie = True
+                    # A zombie carries its argv: the naive substring scan
+                    # would call it a survivor. It also carries the token
+                    # as its complete final argv word.
+                    assert cmdline == b"sleep\x001\x00" + token.encode() + b"\x00"
+                    zombie_pid = entry.name
                     break
-            if caught_zombie:
-                break
-            # Entry fully gone: nothing left to pin, contract holds.
-            if not entry_seen and time.monotonic() < deadline - 0.2:
-                break
             await asyncio.sleep(0.02)
+        assert zombie_pid is not None, (
+            "never caught the unreaped zombie — construction broke"
+        )
 
-        if caught_zombie:
-            assert _surviving_pids(token) == []
-        # Either way (Z caught, or adopted and reaped), the wait helper
-        # reports nothing for this token.
-        assert await _wait_no_pids(token, timeout=5.0) == []
+        # The zombie holds the token in /proc yet counts as dead:
+        assert _surviving_pids(token) == []
+        # And the wait helper reports nothing while it lingers.
+        assert await _wait_no_pids(token, timeout=1.0) == []
+
+        # Cleanup: kill the parked parent (init then adopts the Z).
+        zombie_ppid = None
+        try:
+            stat = Path("/proc", zombie_pid, "stat").read_text()
+            zombie_ppid = stat.rpartition(") ")[2].split()[1]
+        except OSError:
+            pass
+        if zombie_ppid and zombie_ppid != "1":
+            try:
+                os.kill(int(zombie_ppid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 class TestWaitNoPidsPolls:
@@ -192,7 +249,7 @@ class TestWaitNoPidsPolls:
         """A survivor killed while we wait makes the wait end early, with
         an empty list — the reaper-window case a fixed sleep mis-reports
         whenever the snapshot lands before the kernel finished."""
-        token = _new_cleanup_token("spc1081-poll", unique=str(os.getpid()))
+        token = _new_cleanup_token()
         proc = await asyncio.create_subprocess_exec(
             "python3", "-c", "import time; time.sleep(120)", token,
             start_new_session=True,
@@ -221,7 +278,7 @@ class TestWaitNoPidsPolls:
     async def test_genuine_survivor_ends_the_wait_with_a_list(self) -> None:
         """A survivor that is never killed ends the wait at the timeout,
         listing exactly it — never an early false empty."""
-        token = _new_cleanup_token("spc1081-stuck", unique=str(os.getpid()))
+        token = _new_cleanup_token()
         proc = await asyncio.create_subprocess_exec(
             "python3", "-c", "import time; time.sleep(120)", token,
             start_new_session=True,

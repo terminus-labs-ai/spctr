@@ -324,20 +324,20 @@ def test_dispatch_e2e_timeout_leaves_no_surviving_children(tmp_path):
     a long sleep; the marker proves the command really was running when the
     timeout fired, and the /proc scan proves nothing from it survived.
 
-    spc-1081: the survival check keys on a per-run unguessable token
-    appended to the command as a `#` comment, not on the shared `39.7`
-    literal — an unrelated host process carrying the literal (a sibling
-    suite running this same test) used to decide the verdict. Sync test,
+    spc-1081: the survival check keys on a per-run unguessable token —
+    the sleep DURATION itself, numeric so it survives the exec'd
+    sleeper's argv — not on a shared literal an unrelated host process
+    (a sibling suite running this same test) could carry. Sync test,
     so this polls the marker scan itself rather than the async helper.
     """
     home, agents = _write_isolated_home(tmp_path, template=_TIMEOUT_CONFIG_TEMPLATE)
     env = _child_env(home)
     marker = tmp_path / "started.txt"
-    token = _new_cleanup_token("spc1081-dispatch-to", unique=f"{os.getpid()}-{tmp_path.name}")
+    token = _new_cleanup_token()
     prompt = (
         "Use the terminal tool to run EXACTLY this one command "
         "(a single terminal tool call):\n"
-        f"echo started > {marker} && sleep 39.7 # {token}\n"
+        f"echo started > {marker} && sleep {token}\n"
         "Wait for it to finish; do not stop early."
     )
 

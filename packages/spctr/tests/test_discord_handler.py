@@ -12,7 +12,6 @@ Covers:
 from __future__ import annotations
 
 import asyncio
-import os
 from pathlib import Path
 
 import pytest
@@ -604,22 +603,22 @@ class TestDefaultRunnerProcessGroupCleanup:
         runner, not an injected fake. sh and sleep share the runner's new
         process group; killing the group takes both down.
 
-        The token is per-run (spc-1081): a shared literal is matched
-        host-wide, so a sibling suite running this same test decided the
-        verdict. It travels as a trailing argv word the child's `#` turns
-        into a comment, so the sleep itself is unchanged.
+        The token is per-run (spc-1081) and numeric: it IS the sleep
+        duration, so it rides through ``exec`` untouched — a ``#``
+        comment carrier is stripped by the shell at parse time and turns
+        the scan blind to a leaked child.
         """
-        token = _new_cleanup_token("spc1081-discord-to", unique=f"{os.getpid()}-{tmp_path.name}")
+        token = _new_cleanup_token()
         with pytest.raises(TimeoutError):
-            await _default_runner(["sh", "-c", f"exec sleep 9945 # {token}"], 0.5)
+            await _default_runner(["sh", "-c", f"exec sleep {token}"], 0.5)
 
         assert await _wait_no_pids(token) == []
 
     async def test_cancel_kills_child_processes(self, tmp_path: Path) -> None:
         """An outside cancel must kill the group, not just abandon it."""
-        token = _new_cleanup_token("spc1081-discord-cc", unique=f"{os.getpid()}-{tmp_path.name}")
+        token = _new_cleanup_token()
         task = asyncio.create_task(
-            _default_runner(["sh", "-c", f"exec sleep 9946 # {token}"], 30.0)
+            _default_runner(["sh", "-c", f"exec sleep {token}"], 30.0)
         )
         await asyncio.sleep(0.5)  # let the shell and child start
         task.cancel()

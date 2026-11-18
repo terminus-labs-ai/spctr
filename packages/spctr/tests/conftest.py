@@ -141,8 +141,8 @@ def make_mock_agent() -> Callable[..., MagicMock]:
 # Helper utilities for test authors
 # ---------------------------------------------------------------------------
 
-def _new_cleanup_token(prefix: str, unique: str | None = None) -> str:
-    """A per-run token to embed in a cleanup test's child command lines.
+def _new_cleanup_token() -> str:
+    """A per-run numeric token to use as a cleanup test's sleep DURATION.
 
     The spc-947 cleanup tests (terminal, dispatch, test_guard,
     complete_step, discord handler, handoff) embed a token in the command
@@ -153,13 +153,21 @@ def _new_cleanup_token(prefix: str, unique: str | None = None) -> str:
     line merely containing the literal, including the shell orchestrating
     the test — decided the verdict.
 
-    *unique* should be a value that differs across concurrent pytest
-    processes (``f"{os.getpid()}-{tmp_path.name}"``); it is appended
-    verbatim so a failure names the run that left the survivor.
+    The token is pure digits in the 1e15..1e16 range so it can BE the
+    ``sleep`` argument: ``exec sleep <token>``. A shell strips ``# ...``
+    at parse time, so a comment carrier (``exec sleep 9945 # token`` in
+    attempt 1 of spc-1081) left no trace of the token once ``exec``
+    replaces the shell — the scan went blind exactly when a child leaked
+    (pinned by test_surviving_pids_guard.py). A numeric argv word
+    survives ``exec`` untouched: ``/proc`` then shows ``sleep <token>``
+    with NUL separators, so :func:`_surviving_pids` — which matches raw
+    cmdline BYTES — can only ever find the complete argv word. That is
+    why the token carries no decoration: ``<digits>-<suffix>`` is not a
+    byte substring of ``sleep <digits>``, and prefix text glued to the
+    number makes sleep error out anyway. A duration of a megasecond-plus
+    also means the sleeper can never exit on its own.
     """
-    token = f"{prefix}-{secrets.token_hex(8)}"
-    if unique:
-        token = f"{token}-{unique}"
+    token = str(10**15 + secrets.randbelow(9 * 10**15))
     return token
 
 

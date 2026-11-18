@@ -302,13 +302,12 @@ class TestProcessGroupCleanup:
         so `sh -c 'sleep <marker>'` (and any grandchild) outlived the tool.
         A fake `python` on PATH keeps the test independent of the venv.
 
-        The token is per-run (spc-1081) and lands in the fake script's
-        argv as a `#` comment, so it stays in the sleeping process's
-        cmdline without changing what sleep does.
+        The token is per-run (spc-1081) and numeric: it IS the exec'd
+        sleep's duration, so it survives ``exec`` in the sleeper's argv
+        (a `#` comment carrier is stripped at parse time and hides a
+        leaked child from the scan).
         """
-        token = _new_cleanup_token(
-            "spc1081-guard-to", unique=f"{os.getpid()}-{tmp_path.name}"
-        )
+        token = _new_cleanup_token()
         # The fake sleeps 1s (more than the 0.2s collect timeout, under
         # monkeypatch below), then execs the long-sleep child: when the
         # timeout fires the long sleep is still running, so the group kill
@@ -318,7 +317,7 @@ class TestProcessGroupCleanup:
         fake.write_text(
             "#!/bin/sh\n"
             "sleep 1\n"
-            f"exec sleep 9941 # {token}\n"
+            f"exec sleep {token}\n"
         )
         fake.chmod(0o755)
         monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
@@ -342,14 +341,12 @@ class TestProcessGroupCleanup:
         # Same fake as the timeout test: the 1s sleep keeps the child
         # parked in communicate() so task.cancel() lands while it is
         # provably running. Per-run token, spc-1081.
-        token = _new_cleanup_token(
-            "spc1081-guard-cc", unique=f"{os.getpid()}-{tmp_path.name}"
-        )
+        token = _new_cleanup_token()
         fake = tmp_path / "python"
         fake.write_text(
             "#!/bin/sh\n"
             "sleep 1\n"
-            f"exec sleep 9942 # {token}\n"
+            f"exec sleep {token}\n"
         )
         fake.chmod(0o755)
         monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
