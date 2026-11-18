@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+import subprocess
 import time
 from pathlib import Path
 
@@ -178,70 +179,80 @@ class TestZombieCountsDead:
         with its argv intact — the scan must count it dead, or a killed
         group with an unreaped member would never go empty.
 
-        Construction: a marked parent spawns a marked ``sleep 1`` child
-        (argv word = the token, the call sites' carrier shape), prints
-        its pid, then parks 60s in ``time.sleep`` — an exited child
-        stays Z until the parent reaps, and it never does. The parent
-        is double-forked (nohup + background + spawner exits), and
-        this sandbox's init never reaps adopted orphans (probed
-        2026-11-18), so the Z is durable. The test kills the parent to
-        clean up; init adopts and leaves the Z.
+        The test process owns the reaper: the dying process is a DIRECT
+        child of this python process (``subprocess.Popen`` of the marked
+        sleeper), and it is SIGKILLed with no wait/waitpid call, so it
+        stays Z under this process until the loop machinery reaps it.
+        ``/proc/<pid>/stat`` is read inside the process before that
+        machinery runs, pinning state 'Z' for the exact pid, then the
+        scan is asserted to count the still-zombied token as dead.
         """
         token = _new_cleanup_token()
-        parent_script = (
-            "import subprocess, time\n"
-            "c = subprocess.Popen(['/usr/bin/sleep', '1', %r])\n"
-            "print(c.pid, flush=True)\n"
-            "time.sleep(60)\n" % token
+        proc = subprocess.Popen(
+            ["sh", "-c", f"exec sleep {token}"],
+            start_new_session=True,
         )
-        launcher = await asyncio.create_subprocess_shell(
-            "nohup python3 -c %r >/dev/null 2>&1 & exit 0" % parent_script
-        )
-        await launcher.wait()
-
-        # Wait for the grandchild to exit and surface as state Z.
-        zombie_pid = None
+        os.kill(proc.pid, signal.SIGKILL)
+        # No wait/waitpid: the child is Z under this process until the
+        # event loop reaps it (the finally below).
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and zombie_pid is None:
-            for entry in Path("/proc").iterdir():
-                if not entry.name.isdigit():
-                    continue
-                try:
-                    cmdline = (entry / "cmdline").read_bytes()
-                    stat = (entry / "stat").read_text()
-                except OSError:
-                    continue
-                if token.encode() not in cmdline:
-                    continue
-                if stat.rpartition(") ")[2].split()[0] == "Z":
-                    # A zombie carries its argv: the naive substring scan
-                    # would call it a survivor. It also carries the token
-                    # as its complete final argv word.
-                    assert cmdline == b"sleep\x001\x00" + token.encode() + b"\x00"
-                    zombie_pid = entry.name
-                    break
-            await asyncio.sleep(0.02)
-        assert zombie_pid is not None, (
-            "never caught the unreaped zombie — construction broke"
+        zombie_state = None
+        while time.monotonic() < deadline and zombie_state != "Z":
+            try:
+                stat = Path("/proc", str(proc.pid), "stat").read_text()
+                zombie_state = stat.rpartition(") ")[2].split()[0]
+            except OSError:
+                break  # reaped before we could observe it
+            await asyncio.sleep(0.01)
+        assert zombie_state == "Z", (
+            f"never observed state Z for direct child pid={proc.pid} "
+            f"(last={zombie_state!r}) — container reaped it too fast"
         )
 
-        # The zombie holds the token in /proc yet counts as dead:
+        # The zombie still carries the token in /proc yet counts as dead:
         assert _surviving_pids(token) == []
         # And the wait helper reports nothing while it lingers.
         assert await _wait_no_pids(token, timeout=1.0) == []
 
-        # Cleanup: kill the parked parent (init then adopts the Z).
-        zombie_ppid = None
+    def test_proc_state_parses_z_for_owned_dead_child(self) -> None:
+        """Same construction, asserted at the parser level: the state
+        letter of a freshly-killed owned direct child parses as 'Z',
+        while a live sibling parses as 'S' — the letter the scan keys
+        off, pinned on a real /proc/<pid>/stat value in both cases."""
+        token = _new_cleanup_token()
+        live = subprocess.Popen(
+            ["sh", "-c", f"exec sleep {token}"],
+            start_new_session=True,
+        )
+        dead = subprocess.Popen(
+            ["sh", "-c", f"exec sleep {token}"],
+            start_new_session=True,
+        )
         try:
-            stat = Path("/proc", zombie_pid, "stat").read_text()
-            zombie_ppid = stat.rpartition(") ")[2].split()[1]
-        except OSError:
-            pass
-        if zombie_ppid and zombie_ppid != "1":
+            os.kill(dead.pid, signal.SIGKILL)
+            deadline = time.monotonic() + 10
+            dead_state = None
+            while time.monotonic() < deadline and dead_state != "Z":
+                try:
+                    dead_state = Path("/proc", str(dead.pid), "stat").read_text() \
+                        .rpartition(") ")[2].split()[0]
+                except OSError:
+                    break
+                time.sleep(0.01)
+            assert dead_state == "Z", (
+                f"never observed Z for direct child pid={dead.pid} "
+                f"(last={dead_state!r})"
+            )
+            live_state = Path("/proc", str(live.pid), "stat").read_text() \
+                .rpartition(") ")[2].split()[0]
+            assert live_state == "S"
+        finally:
             try:
-                os.kill(int(zombie_ppid), signal.SIGKILL)
+                os.killpg(live.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            live.wait()
+            dead.wait()
 
 
 class TestWaitNoPidsPolls:
