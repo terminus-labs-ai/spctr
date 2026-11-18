@@ -1,4 +1,0 @@
-# commit 29b445d — decoy re-run at head: original artifact driver + token-spy driver
-J=/data/worktrees/spctr/spc-1081/jobs/spc1081-decoy-head
-bash "$J/driver_orig.sh" 2>&1 | sed 's/^/[orig] /'
-bash "$J/driver_token.sh" 2>&1 | sed 's/^/[token] /'

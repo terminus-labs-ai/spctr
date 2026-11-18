@@ -1,2 +1,0 @@
-# commit 29b445d1e4a6c0104dac28d8497e02bc634e508b
-cd /data/worktrees/spctr/spc-1081 && ./scripts/run_tests.sh

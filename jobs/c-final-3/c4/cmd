@@ -1,3 +1,0 @@
-# commit b475b79
-cd /data/worktrees/spctr/spc-1081
-./scripts/run_tests.sh
