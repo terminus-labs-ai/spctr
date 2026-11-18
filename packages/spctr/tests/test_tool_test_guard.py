@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import _surviving_pids
+from tests.conftest import _new_cleanup_token, _wait_no_pids
 
 from spctr.tools.builtins.test_guard import (
     GuardResult,
@@ -301,7 +301,14 @@ class TestProcessGroupCleanup:
         The pre-fix code returned set() on timeout without killing anything,
         so `sh -c 'sleep <marker>'` (and any grandchild) outlived the tool.
         A fake `python` on PATH keeps the test independent of the venv.
+
+        The token is per-run (spc-1081) and lands in the fake script's
+        argv as a `#` comment, so it stays in the sleeping process's
+        cmdline without changing what sleep does.
         """
+        token = _new_cleanup_token(
+            "spc1081-guard-to", unique=f"{os.getpid()}-{tmp_path.name}"
+        )
         # The fake sleeps 1s (more than the 0.2s collect timeout, under
         # monkeypatch below), then execs the long-sleep child: when the
         # timeout fires the long sleep is still running, so the group kill
@@ -311,7 +318,7 @@ class TestProcessGroupCleanup:
         fake.write_text(
             "#!/bin/sh\n"
             "sleep 1\n"
-            "exec sleep 9941\n"
+            f"exec sleep 9941 # {token}\n"
         )
         fake.chmod(0o755)
         monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
@@ -322,8 +329,7 @@ class TestProcessGroupCleanup:
         # set() means the timeout path was taken (nothing collected).
         assert await tool._collect_tests(tmp_path) == set()
 
-        await asyncio.sleep(0.3)  # give the kernel a moment to reap
-        assert _surviving_pids("9941") == []
+        assert await _wait_no_pids(token) == []
 
     @pytest.mark.asyncio
     async def test_cancel_kills_child_processes(self, tmp_path: Path, monkeypatch):
@@ -335,12 +341,15 @@ class TestProcessGroupCleanup:
         """
         # Same fake as the timeout test: the 1s sleep keeps the child
         # parked in communicate() so task.cancel() lands while it is
-        # provably running.
+        # provably running. Per-run token, spc-1081.
+        token = _new_cleanup_token(
+            "spc1081-guard-cc", unique=f"{os.getpid()}-{tmp_path.name}"
+        )
         fake = tmp_path / "python"
         fake.write_text(
             "#!/bin/sh\n"
             "sleep 1\n"
-            "exec sleep 9942\n"
+            f"exec sleep 9942 # {token}\n"
         )
         fake.chmod(0o755)
         monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
@@ -352,5 +361,4 @@ class TestProcessGroupCleanup:
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        await asyncio.sleep(0.3)
-        assert _surviving_pids("9942") == []
+        assert await _wait_no_pids(token) == []

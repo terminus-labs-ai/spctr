@@ -12,10 +12,12 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import os
+from pathlib import Path
 
 import pytest
 
-from tests.conftest import _surviving_pids
+from tests.conftest import _new_cleanup_token, _wait_no_pids
 
 from spctr.interfaces.discord.handler import (
     CommandContext,
@@ -594,29 +596,34 @@ class TestTailForStream:
 
 
 class TestDefaultRunnerProcessGroupCleanup:
-    async def test_timeout_kills_child_processes(self) -> None:
+    async def test_timeout_kills_child_processes(self, tmp_path: Path) -> None:
         """On timeout, the command's whole process group must die.
 
         The pre-fix runner called proc.kill() on the direct child only and
         had no cancel path, so children outlived the probe. Tests the real
         runner, not an injected fake. sh and sleep share the runner's new
         process group; killing the group takes both down.
+
+        The token is per-run (spc-1081): a shared literal is matched
+        host-wide, so a sibling suite running this same test decided the
+        verdict. It travels as a trailing argv word the child's `#` turns
+        into a comment, so the sleep itself is unchanged.
         """
+        token = _new_cleanup_token("spc1081-discord-to", unique=f"{os.getpid()}-{tmp_path.name}")
         with pytest.raises(TimeoutError):
-            await _default_runner(["sh", "-c", "exec sleep 9945"], 0.5)
+            await _default_runner(["sh", "-c", f"exec sleep 9945 # {token}"], 0.5)
 
-        await asyncio.sleep(0.3)  # give the kernel a moment to reap
-        assert _surviving_pids("9945") == []
+        assert await _wait_no_pids(token) == []
 
-    async def test_cancel_kills_child_processes(self) -> None:
+    async def test_cancel_kills_child_processes(self, tmp_path: Path) -> None:
         """An outside cancel must kill the group, not just abandon it."""
+        token = _new_cleanup_token("spc1081-discord-cc", unique=f"{os.getpid()}-{tmp_path.name}")
         task = asyncio.create_task(
-            _default_runner(["sh", "-c", "exec sleep 9946"], 30.0)
+            _default_runner(["sh", "-c", f"exec sleep 9946 # {token}"], 30.0)
         )
         await asyncio.sleep(0.5)  # let the shell and child start
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        await asyncio.sleep(0.3)
-        assert _surviving_pids("9946") == []
+        assert await _wait_no_pids(token) == []

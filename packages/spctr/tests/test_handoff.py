@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -472,7 +473,16 @@ async def test_timeout_keeps_partial_text_and_kills_terminal_process(tmp_path, m
     assert envelope["status"] == "timeout" and envelope["exit_code"] == 4
     assert envelope["message"] == "started"
     assert int(pid_file.read_text(encoding="utf-8")) > 0
-    assert _surviving_pids(marker) == []
+    # Bounded poll replaces the fixed sleep + snapshot (spc-1081): a
+    # killed group the kernel has not finished reaping must not decide
+    # the verdict, and the marker is per-run so no other suite's child
+    # can match it.
+    survivors = _surviving_pids(marker)
+    deadline = time.monotonic() + 5.0
+    while survivors and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+        survivors = _surviving_pids(marker)
+    assert survivors == []
     assert any(isinstance(event, AgentTextDelta) and event.text == "caller continues"
                for event in events)
     assert isinstance(events[-1], AgentDone)
