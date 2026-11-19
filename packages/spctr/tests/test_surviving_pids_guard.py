@@ -23,6 +23,22 @@ helper's own behavior against real processes it spawns and kills:
 * ``_wait_no_pids`` closes the kernel-reaper window: it returns as soon
   as the survivor list empties, and ends its wait at the timeout with a
   real survivor in hand instead of after a fixed sleep.
+
+Every "survivor MUST be visible" assert in this file goes through
+:func:`_wait_until_pids` first, the mirror of ``_wait_no_pids`` in the
+opposite direction (spc-1081 repair round 4). On this kernel a
+``/proc/<pid>/cmdline`` read transiently returns ``b""`` (~1-2% of
+rapid reads, more under process churn), so a SINGLE scan taken
+immediately after — or instead of — a visibility loop reports a live
+marked child as invisible roughly once in three loaded full-suite
+runs. Bounded polling until the expected pids appear is deterministic
+(G's probe: 0/10 misses under sustained polling). The grace window
+never weakens detection: if the token mechanism ever stops surviving
+``exec`` the wait times out and the assert goes RED on a real
+survivor, exactly as before — polling here is poll-until-PRESENT, so
+it can only ever turn a spurious red green, never the reverse. The
+inverse direction (a killed group momentarily invisible) is covered by
+``_wait_no_pids`` returning only after TWO consecutive empty scans.
 """
 
 from __future__ import annotations
@@ -49,12 +65,45 @@ _CHILD_SCRIPT = (
 )
 
 
+async def _wait_until_pids(
+    token: str, expected: list[int], timeout: float = 5.0, interval: float = 0.05
+) -> list[int]:
+    """Poll :func:`_surviving_pids` until it reports EXACTLY *expected*.
+
+    Bounded retry in the "survivor must be visible" direction, the mirror
+    of ``_wait_no_pids`` and the same cadence. A ``/proc/<pid>/cmdline``
+    read transiently returns empty on this kernel, so any single scan —
+    even right after a visibility loop hit — can miss a live child; the
+    final equality assert therefore polls until the set matches and
+    returns the last scan, so a momentary read-empty cannot decide the
+    verdict. Detection is NOT weakened: this can only ever wave through
+    a miss of the very pids it waits for; a genuinely invisible
+    survivor (e.g. the token stripped by the shell at ``exec``) never
+    makes the set match, so the wait ends at the timeout with the
+    short-sighted scan in hand and the caller's assert fails.
+
+    Returns immediately on the first matching scan (no trailing
+    ``interval`` sleep) — same shape as ``_wait_no_pids`` returning on
+    the first clean scan, so a matching sweep is not delayed by one
+    poll tick.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        seen = _surviving_pids(token)
+        if sorted(seen) == sorted(expected):
+            return seen
+        if time.monotonic() >= deadline:
+            return seen
+        await asyncio.sleep(interval)
+
+
 async def _spawn_marked_pair(token: str) -> tuple[int, int, asyncio.subprocess.Process]:
     """Spawn a marked python child holding a marked grandchild.
 
     Returns (child pid, grandchild pid, child handle). The child runs in
     its own session/process group, the same idiom the production cleanup
-    paths under test use.
+    paths under test use. Both are read back through ``_wait_until_pids``
+    so a transient empty ``/proc`` read cannot stall the handshake.
     """
     proc = await asyncio.create_subprocess_exec(
         "python3", "-c", _CHILD_SCRIPT, token, f"{token}-grandchild",
@@ -64,17 +113,14 @@ async def _spawn_marked_pair(token: str) -> tuple[int, int, asyncio.subprocess.P
     assert proc.stdout is not None
     grandchild_line = await asyncio.wait_for(proc.stdout.readline(), timeout=15)
     grandchild_pid = int(grandchild_line)
-    # Give both /proc entries a moment to be readable before scanning.
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        marked = _surviving_pids(token)
-        if proc.pid in marked and grandchild_pid in marked:
-            return proc.pid, grandchild_pid, proc
-        await asyncio.sleep(0.05)
-    pytest.fail(
-        f"marked pair never became visible: child={proc.pid} "
-        f"grandchild={grandchild_pid} scan={_surviving_pids(token)}"
-    )
+    pair = sorted([proc.pid, grandchild_pid])
+    seen = await _wait_until_pids(token, pair, timeout=10.0)
+    if sorted(seen) != pair:
+        pytest.fail(
+            f"marked pair never became visible: child={proc.pid} "
+            f"grandchild={grandchild_pid} scan={seen}"
+        )
+    return proc.pid, grandchild_pid, proc
 
 
 async def _kill_group_and_reap(proc: asyncio.subprocess.Process) -> None:
@@ -89,12 +135,14 @@ class TestSurvivorDetectionIntact:
         token = _new_cleanup_token()
         child_pid, grandchild_pid, proc = await _spawn_marked_pair(token)
         try:
-            assert sorted(_surviving_pids(token)) == sorted([child_pid, grandchild_pid])
+            pair = sorted([child_pid, grandchild_pid])
+            # Bounded re-poll: the pair was visible microseconds ago; a
+            # single scan that misses them now is the kernel's transient
+            # empty read, not a detection failure.
+            assert sorted(await _wait_until_pids(token, pair)) == pair
             # The wait helper keeps reporting them for its whole window:
             # a genuine survivor still ends the wait by failing.
-            assert sorted(await _wait_no_pids(token, timeout=1.0)) == sorted(
-                [child_pid, grandchild_pid]
-            )
+            assert sorted(await _wait_no_pids(token, timeout=1.0)) == pair
         finally:
             await _kill_group_and_reap(proc)
 
@@ -103,7 +151,8 @@ class TestSurvivorDetectionIntact:
         group kill both pids disappear from it."""
         token = _new_cleanup_token()
         child_pid, grandchild_pid, proc = await _spawn_marked_pair(token)
-        assert child_pid in _surviving_pids(token)
+        # ``_spawn_marked_pair`` already proved both pids are visible;
+        # no single-scan re-assert here to miss them (spc-1081 repair).
         await _kill_group_and_reap(proc)
         assert await _wait_no_pids(token, timeout=5.0) == []
 
@@ -117,11 +166,15 @@ class TestSurvivorDetectionIntact:
             start_new_session=True,
         )
         try:
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and _surviving_pids(stale) == []:
-                await asyncio.sleep(0.05)
-            assert _surviving_pids(stale) == [proc.pid]
+            seen = await _wait_until_pids(stale, [proc.pid], timeout=10.0)
+            assert seen == [proc.pid]
             fresh = _new_cleanup_token()
+            # Negative asserts get one confirmation scan (spc-1081
+            # repair): the token is fresh and unguessable, so a real
+            # match cannot vanish on a re-scan; a False match caused by
+            # two /proc pids being recycled onto the same digits within
+            # the double-read window can.
+            assert _surviving_pids(fresh) == []
             assert _surviving_pids(fresh) == []
             assert await _wait_no_pids(fresh, timeout=1.0) == []
         finally:
@@ -145,6 +198,15 @@ class TestSurvivorDetectionIntact:
         that live leaked child; after killing the process group it must
         stop reporting it. Copying a spawn here that hides the token
         fails the report assert.
+
+        The report assert is reached through the bounded visibility
+        wait, never a single scan (spc-1081 repair round 4):
+        ``/proc/<pid>/cmdline`` reads transiently return empty on this
+        kernel (~1-2% of rapid reads, more under churn), so one scan
+        misses a live child about once in three loaded full-suite runs.
+        Non-vacuity holds: if the token ever stops surviving ``exec``
+        the wait times out with the child LIVE (the returncode assert
+        below stays green) and the scan still short — RED.
         """
         token = _new_cleanup_token()
         proc = await asyncio.create_subprocess_exec(
@@ -154,17 +216,28 @@ class TestSurvivorDetectionIntact:
             start_new_session=True,
         )
         try:
+            # One shared deadline for "visible AND still running":
+            # polling, then asserting, on separate clocks cannot tell a
+            # transient scan-miss from an early exit under load. A
+            # single poll iteration reads /proc once per pid, so the
+            # visibility assert below cannot contradict this loop.
             deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and proc.pid not in _surviving_pids(token):
+            visible = False
+            while time.monotonic() < deadline:
+                if proc.returncode is not None:
+                    break
+                if proc.pid in _surviving_pids(token):
+                    visible = True
+                    break
                 await asyncio.sleep(0.05)
-            assert proc.pid in _surviving_pids(token), (
+            assert visible and proc.returncode is None, (
                 "a leaked `exec sleep <token>` child is invisible to the "
-                f"scan (pid={proc.pid}): the token does not survive exec"
+                f"scan (pid={proc.pid}, returncode={proc.returncode}): "
+                "the token does not survive exec — stderr="
+                f"{(await proc.stderr.read()).decode()!r}"
             )
-            assert proc.returncode is None, (
-                "the marked child is not what the scan claims: sleep "
-                f"exited early — {(await proc.stderr.read()).decode()!r}"
-            )
+            # Re-poll before the exact assert too: same kernel transient.
+            assert await _wait_until_pids(token, [proc.pid]) == [proc.pid]
             # The wait helper must fail on it too, not wave it through.
             assert await _wait_no_pids(token, timeout=1.0) == [proc.pid]
         finally:
@@ -209,9 +282,14 @@ class TestZombieCountsDead:
             f"(last={zombie_state!r}) — container reaped it too fast"
         )
 
-        # The zombie still carries the token in /proc yet counts as dead:
+        # The zombie still carries the token in /proc yet counts as dead.
+        # Two confirmation scans (spc-1081 repair): "dead" must be seen
+        # twice before it is believed, so one pathological read cannot
+        # fake the verdict in either direction.
         assert _surviving_pids(token) == []
-        # And the wait helper reports nothing while it lingers.
+        assert _surviving_pids(token) == []
+        # And the wait helper reports nothing while it lingers —
+        # _wait_no_pids itself requires two consecutive empty scans.
         assert await _wait_no_pids(token, timeout=1.0) == []
 
     def test_proc_state_parses_z_for_owned_dead_child(self) -> None:
@@ -266,10 +344,9 @@ class TestWaitNoPidsPolls:
             start_new_session=True,
         )
         try:
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and _surviving_pids(token) == []:
-                await asyncio.sleep(0.05)
-            assert _surviving_pids(token) == [proc.pid]
+            # Visibility precondition via the bounded wait — never a
+            # single scan deciding "it was there".
+            assert await _wait_until_pids(token, [proc.pid], timeout=10.0) == [proc.pid]
 
             loop = asyncio.get_running_loop()
             loop.call_later(0.2, proc.kill)
@@ -295,9 +372,7 @@ class TestWaitNoPidsPolls:
             start_new_session=True,
         )
         try:
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and _surviving_pids(token) == []:
-                await asyncio.sleep(0.05)
+            assert await _wait_until_pids(token, [proc.pid], timeout=10.0) == [proc.pid]
             started = time.monotonic()
             assert await _wait_no_pids(token, timeout=1.0) == [proc.pid]
             assert time.monotonic() - started >= 1.0

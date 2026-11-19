@@ -247,12 +247,30 @@ async def _wait_no_pids(
     report it (``assert await _wait_no_pids(tok) == []``). Usable from
     any of the consumer tests: every one runs in a pytest-asyncio loop
     (spctr sets ``asyncio_mode = "auto"``).
+
+    "Clean" needs TWO consecutive empty scans (spc-1081 repair round 4):
+    on this kernel a ``/proc/<pid>/cmdline`` read transiently returns
+    ``b""``, so a single all-empty sweep can wave a live survivor
+    through vacuously — the green-direction twin of the miss this file
+    pins. One extra poll of latency (``interval``) at most, and the
+    killed-group case still drains well inside the timeout. The
+    signature and the "returns the survivors at the end" contract are
+    unchanged.
     """
     deadline = time.monotonic() + timeout
+    prev_empty = False
     while True:
         survivors = _surviving_pids(marker)
-        if not survivors or time.monotonic() >= deadline:
-            return survivors
+        if not survivors:
+            if prev_empty:
+                return survivors
+            prev_empty = True
+            if time.monotonic() >= deadline:
+                return survivors
+        else:
+            prev_empty = False
+            if time.monotonic() >= deadline:
+                return survivors
         await asyncio.sleep(interval)
 
 
