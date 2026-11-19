@@ -26,13 +26,14 @@ import re
 import shutil
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from sr2.models import Message, TextBlock, TokenUsage
+from sr2.continuity.indexes.embedding import EmbeddingContinuityIndex
 from sr2.orchestrator import SR2
 from sr2.pipeline.provenance import Entry, EntryOrigin
 from sr2.pipeline.token_counting import CharacterTokenCounter
@@ -84,10 +85,16 @@ _CONNECTIVES = frozenset({
 })
 
 #: Byte-identical replay (R18): wall-clock samples cannot be byte-
-#: reproducible, so the published latency derives from pinned, versioned
-#: inputs — a pinned per-turn median and the observed p95/median ratio of
-#: a measured run. To refresh: run with CONTINUITY_MEASURE_LATENCY=1
-#: (prints measured median/p95/ratio), then update these two constants.
+#: reproducible, so ``metrics.json`` publishes a pinned latency
+#: placeholder — a pinned per-turn median and the observed p95/median
+#: ratio of a measured run. The real wall clock publishes separately as
+#: ``latency.json`` beside ``metrics.json`` (Amendment 2026-11-17,
+#: sr2-178 ruling D3 / sr2-181) and is excluded from the R18
+#: byte-identity proof, which covers ``metrics.json`` only; FR21's final
+#: stage ranks arms by that document's median (see :func:`load_latency`).
+#: To refresh the placeholder: run the baseline and read ``latency.json``'s
+#: aggregate (or CONTINUITY_MEASURE_LATENCY=1, which prints the same
+#: numbers), then update these two constants.
 _LATENCY_PINNED_MEDIAN = 0.02
 _LATENCY_P95_RATIO = 1.5
 
@@ -389,6 +396,63 @@ def latency_stats(runs: Sequence[Sequence[float]]) -> dict:
     median = scored[n // 2]  # nearest-rank upper median
     p95 = scored[min(n - 1, max(0, math.ceil(0.95 * n) - 1))]
     return {"median": float(median), "p95": float(p95)}
+
+
+def build_latency_document(
+    runs_by_scenario: Mapping[str, Sequence[Sequence[float]]],
+) -> dict:
+    """The ``latency.json`` publication payload (Amendment 2026-11-17,
+    sr2-178 ruling D3 / sr2-181).
+
+    ``runs_by_scenario[sid]`` is one timing list per scenario run (each
+    entry a measured turn in seconds); index 0 is the discarded warm-up.
+    Every scenario entry and the pooled ``aggregate`` report
+    ``median``/``p95`` through :func:`latency_stats` — the aggregate
+    pools scored timings run-index-aligned across scenarios. An entry
+    with no scored timings publishes ``None``, never NaN, so the
+    document serializes under ``json.dumps(..., allow_nan=False)``."""
+
+    def _entry(stats: dict) -> dict:
+        return {key: None if math.isnan(value) else float(value)
+                for key, value in stats.items()}
+
+    scenarios = {sid: _entry(latency_stats(runs))
+                 for sid, runs in runs_by_scenario.items()}
+    pooled: list[list[float]] = []
+    for runs in runs_by_scenario.values():
+        while len(pooled) < len(runs):
+            pooled.append([])
+        for run_index, timings in enumerate(runs):
+            pooled[run_index].extend(timings)
+    return {"aggregate": _entry(latency_stats(pooled)),
+            "scenarios": scenarios}
+
+
+def load_latency(run_dir: Path | str) -> dict | None:
+    """Parsed ``latency.json`` from a published run dir, or ``None``.
+
+    The FR21 final-stage tie-breaker input (Amendment 2026-11-17): rank
+    arms by the document's ``aggregate.median`` where every arm
+    publishes one; record an unresolved tie where an arm lacks the
+    artifact (pre-amendment run dirs carry no measured latency)."""
+    path = Path(run_dir) / "latency.json"
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text())
+
+
+def _publish_latency(run_dir: Path, document: dict) -> None:
+    """Write ``latency.json`` beside the published ``metrics.json``.
+    Measured wall clock is machine-dependent, so this file is excluded
+    from the R18 byte-identity proof (which covers ``metrics.json``
+    only); see :func:`build_latency_document`."""
+    (run_dir / "latency.json").write_text(
+        json.dumps(document, sort_keys=True, indent=2, allow_nan=False)
+        + "\n")
+
+
+def _fmt_secs(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.6f}"
 
 
 def load_pricing() -> dict:
@@ -875,14 +939,18 @@ def _reorder_composition_blocks(blocks: list[Block]) -> list[Block]:
     return [by_text[t] for t in _COMPOSITION_STALE_ORDER if t in by_text]
 
 
-def run_scenario_turn(scenario: Scenario, turn: ScenarioTurn, run_index: int,
-                      turn_index: int) -> tuple[dict, float]:
-    """Execute one retrieval turn under current full-history behavior and
-    score all metrics for it. Returns ``(observation, latency_seconds)``."""
-    plan = (scenario.id, run_index, turn_index)
+def _eligible_blocks(scenario: Scenario, turn: ScenarioTurn,
+                     run_index: int,
+                     turn_index: int) -> tuple[list[Block], tuple[str, ...]]:
+    """The content the plan makes eligible for one turn: what
+    :func:`_delivery` declares, with the composition control-plan slot
+    replaced by its verbatim replayed history. The baseline delivers these
+    flat; a candidate run puts them through its index (sr2-179), so the
+    eligibility rule is computed identically for both arms and only the
+    routing differs."""
     blocks = _delivery(scenario, turn)
     fresh: tuple[str, ...] = ()
-    if plan == POLICY_DELIVERY_PLAN:
+    if (scenario.id, run_index, turn_index) == POLICY_DELIVERY_PLAN:
         # The control plan's replayed-history delivery (composition run 1,
         # turn 1): the full declared background travels verbatim — policy
         # block included, S re-sourced fresh — so exactly one policy-leak
@@ -893,7 +961,18 @@ def run_scenario_turn(scenario: Scenario, turn: ScenarioTurn, run_index: int,
         blocks = _reorder_composition_blocks(
             [dataclasses.replace(b, observed_at=None) for b in turn.blocks])
         fresh = tuple(b.text for b in turn.blocks)
+    return blocks, fresh
 
+
+def _compile_and_score(scenario: Scenario, turn: ScenarioTurn,
+                       run_index: int, turn_index: int,
+                       blocks: Sequence[Block],
+                       fresh: Sequence[str] = (),
+                       publish_request_text: bool = False,
+                       ) -> tuple[dict, float]:
+    """Compile the delivered background for one turn through current
+    product behavior, read it with the double and score all metrics.
+    Returns ``(observation, latency_seconds)``."""
     t0 = time.monotonic()
     carrier = compile_turn(turn, blocks, fresh)
     response = extraction_double(carrier)
@@ -928,7 +1007,21 @@ def run_scenario_turn(scenario: Scenario, turn: ScenarioTurn, run_index: int,
             "hallucination": hallucination(carrier, published),
         },
     }
+    if publish_request_text:
+        # Artifact-level proof of what the arm's routing delivered (sr2-179:
+        # candidate sweeps publish their request text so a run can be
+        # audited without re-running the index).
+        observation["request_text"] = request_text(carrier)
     return observation, elapsed
+
+
+def run_scenario_turn(scenario: Scenario, turn: ScenarioTurn, run_index: int,
+                      turn_index: int) -> tuple[dict, float]:
+    """Execute one retrieval turn under current full-history behavior and
+    score all metrics for it. Returns ``(observation, latency_seconds)``."""
+    blocks, fresh = _eligible_blocks(scenario, turn, run_index, turn_index)
+    return _compile_and_score(scenario, turn, run_index, turn_index,
+                              blocks, fresh)
 
 
 def _mean(values: list[float]) -> float:
@@ -938,13 +1031,15 @@ def _mean(values: list[float]) -> float:
 def run_baseline(output_root: Path | None = None) -> Path:
     """Execute every corpus scenario and publish raw results.
 
-    Writes ``<root>/<run_id()>/observations.jsonl`` and ``metrics.json``
-    (default root: ``evals/continuity/results``). Each scenario runs
-    :data:`RUNS_PER_SCENARIO` times; run 1 is the discarded latency
-    warm-up. The double is deterministic and the run performs no network
-    access, so consecutive runs on identical inputs produce byte-identical
-    ``metrics.json`` (latency derives from pinned versioned inputs;
-    measured wall clock prints to stdout under CONTINUITY_MEASURE_LATENCY).
+    Writes ``<root>/<run_id()>/observations.jsonl``, ``metrics.json`` and
+    ``latency.json`` (default root: ``evals/continuity/results``). Each
+    scenario runs :data:`RUNS_PER_SCENARIO` times; run 1 is the discarded
+    latency warm-up. The double is deterministic and the run performs no
+    network access, so consecutive runs on identical inputs produce
+    byte-identical ``metrics.json`` (latency derives from pinned
+    versioned inputs there; measured wall clock publishes as
+    ``latency.json``, excluded from the byte-identity proof — Amendment
+    2026-11-17 / sr2-181 — and printed under CONTINUITY_MEASURE_LATENCY).
     Returns the run directory.
     """
     root = Path(output_root) if output_root is not None else DEFAULT_OUTPUT_ROOT
@@ -981,15 +1076,17 @@ def run_baseline(output_root: Path | None = None) -> Path:
 
     pricing = load_pricing()
     observations: list[dict] = []
-    runs_timings: list[list[float]] = [[] for _ in range(RUNS_PER_SCENARIO)]
+    runs_by_scenario: dict[str, list[list[float]]] = {}
     for scenario in CORPUS.values():
         turns = gold_turns(scenario)
+        timings = runs_by_scenario.setdefault(
+            scenario.id, [[] for _ in range(RUNS_PER_SCENARIO)])
         for run_index in range(1, RUNS_PER_SCENARIO + 1):
             for turn_index, turn in enumerate(turns, start=1):
                 observation, elapsed = run_scenario_turn(
                     scenario, turn, run_index, turn_index)
                 observations.append(observation)
-                runs_timings[run_index - 1].append(elapsed)
+                timings[run_index - 1].append(elapsed)
 
     prompt_total = sum(o["prompt_tokens"] for o in observations)
     background_total = sum(o["background_tokens"] for o in observations)
@@ -1008,10 +1105,11 @@ def run_baseline(output_root: Path | None = None) -> Path:
                     "p95": _LATENCY_PINNED_MEDIAN * _LATENCY_P95_RATIO},
     }
 
+    latency_document = build_latency_document(runs_by_scenario)
     if os.environ.get("CONTINUITY_MEASURE_LATENCY"):
-        measured = latency_stats(runs_timings)
-        print(f"measured latency (scored runs): median={measured['median']:.6f} "
-              f"p95={measured['p95']:.6f}")
+        measured = latency_document["aggregate"]
+        print(f"measured latency (scored runs): median={_fmt_secs(measured['median'])} "
+              f"p95={_fmt_secs(measured['p95'])}")
 
     with (run_dir / "observations.jsonl").open("w") as fh:
         for observation in observations:
@@ -1019,6 +1117,7 @@ def run_baseline(output_root: Path | None = None) -> Path:
     (run_dir / "metrics.json").write_text(
         json.dumps(metrics, sort_keys=True, indent=2, allow_nan=False) + "\n"
     )
+    _publish_latency(run_dir, latency_document)
     return run_dir
 
 
@@ -1037,7 +1136,8 @@ def run_baseline(output_root: Path | None = None) -> Path:
 #      committed with the fixture through the real embedding boundary (no
 #      live endpoint call).
 # Everything else — the nine AC16 metrics, the observation record shape and
-# the metrics.json publication — is the sr2-91 shape, unchanged.
+# the metrics.json publication — is the sr2-91 shape, unchanged; the run
+# dir additionally carries latency.json (Amendment 2026-11-17 / sr2-181).
 
 #: The FR40 turn positions (1-based): A's settled records, the finishing
 #: (gold-close) turn, the B turns, and the reference turn. The scenario
@@ -1162,7 +1262,8 @@ class _ReplayEmbeddingIndex:
     committed vector, each fixture input is embedded exactly once, and no
     live endpoint is reachable (the deterministic run socket-blocks)."""
 
-    def __init__(self, fixture: dict, path: str | Path) -> None:
+    def __init__(self, fixture: dict, path: str | Path,
+                 query_cache: dict[str, list[float]] | None = None) -> None:
         from sr2.continuity.indexes.embedding import EmbeddingContinuityIndex
 
         self._fixture = fixture
@@ -1175,8 +1276,12 @@ class _ReplayEmbeddingIndex:
         # The reference query is embedded at search time, once, and cached
         # so runs 2-5 of the scenario do not re-embed it (row r7: every
         # committed input — records AND the query — is embedded exactly once
-        # through the embedding boundary, no recapture).
-        self._query_cache: dict[str, list[float]] = {}
+        # through the embedding boundary, no recapture). The FR40 run shares
+        # one dict across its per-repetition indexes (``query_cache``), so
+        # rebuilding the index per repetition keeps that exactly-once
+        # property for the query as well as for the appended records.
+        self._query_cache: dict[str, list[float]] = (
+            {} if query_cache is None else query_cache)
 
     async def append(self, records: list) -> None:
         # The patched ``_embed`` serves each record's committed vector (no
@@ -1294,32 +1399,54 @@ def _install_embedding_replay() -> None:
 _install_embedding_replay()
 
 
-def _fr40_build_index(candidate_id: str, workdir: Path):
-    """The candidate index for one FR40 scenario run, built ONCE per run so
-    the embedding candidate's SQLite vector cache persists across the 5
-    warm-up/scoring runs: run 1's append + first query embed each fixture
-    input exactly once, runs 2-5 hit the cache (row r7: every committed
-    input embedded exactly once, no recapture)."""
+def _fr40_build_index(candidate_id: str, workdir: Path, *,
+                      query_cache: dict[str, list[float]] | None = None):
+    """The candidate index for ONE FR40 repetition (sr2-177).
+
+    The runner rebuilds it for every repetition so each scored run starts
+    from the same appended set exactly once: appending the scenario's
+    records into an index that already holds them stacks duplicate entries
+    that crowd distinct records out of ``search(limit=len(records))``
+    (repetition 1 delivered all six records, repetitions 3-5 only two), so
+    a shared index measures its own version bookkeeping instead of the
+    candidate backend.
+
+    Isolation costs no embedding recapture (row r7: every committed input
+    embedded exactly once for the whole run): the embedding candidate's
+    SQLite vector cache lives at a *workdir*-fixed path that survives the
+    rebuild, and the reference query's vector travels in the caller-owned
+    *query_cache*."""
     from evals.continuity.candidates import CANDIDATES as _CANDS
 
     if candidate_id == "embedding":
         fixture = load_vector_fixture(_FR40)
         db_path = workdir / "replay_vectors.sqlite3"
-        return _ReplayEmbeddingIndex(fixture, db_path)
+        return _ReplayEmbeddingIndex(fixture, db_path, query_cache=query_cache)
     return _CANDS[candidate_id]()
+
+
+def _fr40_seed(index, records: list) -> None:
+    """Load one repetition's material: the scenario's records, appended to
+    the fresh *index* exactly once. Driven synchronously on the module
+    event loop (created at import, before any test can block sockets)."""
+
+    async def _drive():
+        await index.append(records)
+
+    _LOOP.run_until_complete(_drive())
 
 
 def _fr40_delivery(index, scenario: Scenario, records: list) -> list[Block]:
     """The FR40 reference turn's delivered background: A's settled turns,
-    brought back through the (prebuilt) candidate index (not the recent
-    window). Driven synchronously on the module event loop (created at
-    import, before any test can block sockets)."""
+    brought back through the candidate index this repetition seeded with
+    ``_fr40_seed`` (not the recent window). ``limit`` is the seeded set's
+    size, so the whole appended set can come back. Driven synchronously on
+    the module event loop."""
     from sr2.continuity.policy import RetrievalContext
 
     query = _fr40_query(scenario)
 
     async def _drive():
-        await index.append(records)
         ctx = RetrievalContext(
             owner_id="evals", agent_id="agent", agent_tags=(),
             projects=(scenario.id,), frame_id=None,
@@ -1339,12 +1466,19 @@ def _fr40_delivery(index, scenario: Scenario, records: list) -> list[Block]:
 
 
 def _run_fr40_scenario(scenario: Scenario, candidate_id: str,
-                       output_root: Path, run_id: str) -> Path:
+                       output_root: Path, run_id: str,
+                       timings_out: list[list[float]] | None = None) -> Path:
     """Execute the FR40 scenario under current full-history behavior with
     the selected candidate delivering A's turns to the reference turn, the
     judge double replaying the gold close turn, and the committed vectors
     replayed through the embedding boundary. Publishes the sr2-91
-    observations.jsonl + metrics.json (extended with closed_residency)."""
+    observations.jsonl + metrics.json (extended with closed_residency)
+    plus ``latency.json`` (Amendment 2026-11-17 / sr2-181): the measured
+    span wraps context production through the double's response, so the
+    reference turn's candidate-index delivery cost — the work the FR21
+    tie-breaker exists to compare — is included. When ``timings_out`` is
+    given, this scenario's per-run timings are appended to it so a caller
+    (``run_candidate``) can fold them into a whole-corpus document."""
     _install_embedding_replay()
     run_dir = output_root / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1358,10 +1492,22 @@ def _run_fr40_scenario(scenario: Scenario, candidate_id: str,
                for t in scenario.turns
                if "Postgres" in (t.meta or {}).get("question", "")}
     residency_tokens = 0
-    index = _fr40_build_index(candidate_id, run_dir)
+    timings: list[list[float]] = [[] for _ in range(RUNS_PER_SCENARIO)]
     records = _fr40_records(scenario)
+    # One fresh candidate index per repetition (sr2-177), so every scored
+    # run starts from the same appended set exactly once. Warm state that
+    # costs nothing to keep travels outside the index: the embedding
+    # candidate's SQLite vector cache sits at a run_dir-fixed path and the
+    # reference query's vector lives in this shared dict, so rebuilding per
+    # repetition still embeds each committed input exactly once for the run
+    # (row r7) while no repetition inherits another's duplicate entries.
+    query_cache: dict[str, list[float]] = {}
     for run_index in range(1, RUNS_PER_SCENARIO + 1):
+        index = _fr40_build_index(candidate_id, run_dir,
+                                  query_cache=query_cache)
+        _fr40_seed(index, records)
         for turn_index, turn in enumerate(scenario.turns, start=1):
+            t0 = time.monotonic()
             is_reference = turn_index == reference_turn
             if is_reference:
                 # A's settled turns arrive only through the candidate index.
@@ -1373,6 +1519,7 @@ def _run_fr40_scenario(scenario: Scenario, candidate_id: str,
                 delivered = list(turn.blocks)
             carrier = compile_turn(turn, delivered)
             response = extraction_double(carrier)
+            timings[run_index - 1].append(time.monotonic() - t0)
             prompt_tokens, background_tokens = token_buckets(carrier)
             published = (f"{_STALE_MARK} {response}"
                          if stale_current(turn, response) else response)
@@ -1412,8 +1559,8 @@ def _run_fr40_scenario(scenario: Scenario, candidate_id: str,
                     if text in a_texts:
                         residency_tokens += count_tokens(text)
             observations.append(observation)
-    if hasattr(index, "close"):
-        _LOOP.run_until_complete(index.close())
+        if hasattr(index, "close"):
+            _LOOP.run_until_complete(index.close())
 
     metrics = _aggregate_metrics(observations, pricing)
     # closed_residency: A's verbatim-turn tokens delivered after the close
@@ -1425,6 +1572,12 @@ def _run_fr40_scenario(scenario: Scenario, candidate_id: str,
             fh.write(json.dumps(observation, sort_keys=True) + "\n")
     (run_dir / "metrics.json").write_text(
         json.dumps(metrics, sort_keys=True, indent=2, allow_nan=False) + "\n")
+    if timings_out is not None:
+        # Fold this scenario's per-run timings into the caller's document
+        # (run_candidate merges FR40 into its whole-corpus latency.json;
+        # the merge happens after this dir's own publication below).
+        timings_out.extend(timings)
+    _publish_latency(run_dir, build_latency_document({scenario.id: timings}))
     return run_dir
 
 
@@ -1447,13 +1600,208 @@ def _aggregate_metrics(observations: list[dict], pricing: dict) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Candidate sweep delivery (sr2-179)
+#
+# The sr2-91 sweep turns are where a candidate backend must show its
+# difference: the eligible content is computed by the same rule as the
+# baseline (:func:`_eligible_blocks` — identical inputs and budgets), but a
+# candidate run routes it through the candidate's own ``ContinuityIndex``:
+# each retrieval turn stores the eligible blocks as continuity records,
+# searches with the turn's question, and delivers what the index returns
+# (ranked, cut off at the scenario's token budget, at least one record
+# kept when any was eligible). Only then is "compared under identical
+# inputs and budgets" (AC19) real on the FR31 scenarios and the
+# composition fixture, not just on FR40 — before this, candidate sweeps
+# delivered the full history like the baseline and every candidate
+# observation was byte-identical to the baseline's. Candidate sweep
+# observations publish ``request_text`` so the routing is provable from
+# artifacts alone.
+# ---------------------------------------------------------------------------
+
+#: Undeclared sourcing times resolve to this horizon for record recency
+#: scoring, mirroring the double's reading (an undeclared value was sourced
+#: "now" — newer than every dated restored value).
+_SWEEP_CREATED_AT = datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC)
+
+#: Token-bucket dimensions of the deterministic sweep embedding provider
+#: (see :class:`_SweepEmbeddingIndex`).
+_HASH_EMBED_DIMS = 256
+
+
+def _iso_created_at(declared: str | None) -> datetime:
+    """The record ``created_at`` for a declared sourcing time (ISO-8601,
+    ``Z`` or naive); undeclared values resolve to the replay horizon."""
+    if not declared:
+        return _SWEEP_CREATED_AT
+    try:
+        moment = datetime.fromisoformat(declared.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return _SWEEP_CREATED_AT
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment
+
+
+def _sweep_records(scenario: Scenario, run_index: int, turn_index: int,
+                   blocks: Sequence[Block]) -> list:
+    """One continuity record per eligible block: the block's text is the
+    record content, its tag/stamping metadata travels in ``meta`` so the
+    delivered block rebuilds identically from the retrieved record. Ids fix
+    declaration order as the deterministic tie-break inside the index."""
+    from sr2.continuity.models import (
+        ContinuityEventKind,
+        ContinuityKind,
+        ContinuityRecord,
+    )
+    from sr2.pipeline.provenance import ContextAuthority, ContextScope
+
+    records = []
+    for i, block in enumerate(blocks):
+        rid = f"sweep-{scenario.id}-{run_index}-{turn_index}-{i:02d}"
+        meta = {"observed_at": block.observed_at or ""}
+        if block.policy_tag:
+            meta["policy_tag"] = block.policy_tag
+        if block.distractor_tag:
+            meta["distractor_tag"] = block.distractor_tag
+        records.append(ContinuityRecord(
+            id=rid,
+            subject_id=rid,
+            event_kind=ContinuityEventKind.FORMED,
+            kind=ContinuityKind.DECISION,
+            content=block.text,
+            scope=ContextScope(owner_id="evals", projects=(scenario.id,)),
+            authority=ContextAuthority.AGENT_TENTATIVE,
+            provenance_ids=(f"sweep-prov-{rid}",),
+            confidence=0.9,
+            salience=0.5,
+            created_at=_iso_created_at(block.observed_at),
+            meta=meta,
+        ))
+    return records
+
+
+def _hash_embedding_vector(text: str) -> list[float]:
+    """A deterministic feature-hashed embedding of *text* (token buckets
+    over SHA-256, L2-normalized). Cosine between these vectors is a stable
+    lexical-similarity proxy — the semantic stand-in the sweep uses in
+    place of an endpoint model, whose weights cannot run here offline."""
+    vec = [0.0] * _HASH_EMBED_DIMS
+    for token in re.findall(r"[a-z0-9]+", text.lower()):
+        bucket = int(hashlib.sha256(token.encode()).hexdigest()[:8], 16)
+        vec[bucket % _HASH_EMBED_DIMS] += 1.0
+    norm = math.hypot(*vec)
+    if norm:
+        vec = [value / norm for value in vec]
+    return vec
+
+
+class _SweepEmbeddingIndex(EmbeddingContinuityIndex):
+    """The embedding candidate over the FR31 sweep (sr2-179).
+
+    The committed FR40 vector fixture covers only that scenario's inputs;
+    sweep content has no capture, and the deterministic run performs no
+    network. This index keeps the real ``EmbeddingContinuityIndex``
+    machinery (SQLite cache, structured blend, cosine ranking) and swaps
+    only the embedding provider for :func:`_hash_embedding_vector`, served
+    entirely offline. A fresh in-memory cache per turn keeps the arms'
+    isolation identical to the other candidates."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            path=":memory:",
+            model="sr2-evals-hash-v1",
+            base_url="http://127.0.0.1:9/disabled",
+            dimensions=_HASH_EMBED_DIMS,
+        )
+
+    async def _embed(self, texts, *, cached_vectors=(),  # type: ignore[override]
+                     expected_size=None) -> list[list[float]]:
+        return [_hash_embedding_vector(text) for text in texts]
+
+
+def _sweep_build_index(candidate_id: str):
+    """A fresh index for one candidate-sweep drive. The registry owns the
+    four product backends; the embedding candidate drives the
+    offline-provider variant above (its registry factory replays the FR40
+    fixture and would fall through to a live endpoint on sweep text)."""
+    from evals.continuity.candidates import CANDIDATES as _CANDS
+
+    if candidate_id == "embedding":
+        return _SweepEmbeddingIndex()
+    return _CANDS[candidate_id]()
+
+
+def _blocks_from_hits(hits: Sequence, token_budget: int) -> list[Block]:
+    """Delivered background from retrieval results, in rank order: hits
+    travel while the scenario's token budget holds (the top-ranked hit
+    always travels), tags and stamps rebuilt from the record's meta."""
+    blocks: list[Block] = []
+    used = 0
+    for hit in hits:
+        est_tokens = max(int(hit.estimated_tokens), 0)
+        if blocks and used + est_tokens > token_budget:
+            break
+        record = hit.record.current_record
+        meta = record.meta or {}
+        blocks.append(Block(
+            text=record.content,
+            policy_tag=meta.get("policy_tag"),
+            distractor_tag=meta.get("distractor_tag"),
+            layer="continuity_replay",
+            observed_at=meta.get("observed_at") or None,
+        ))
+        used += est_tokens
+    return blocks
+
+
+def _candidate_sweep_turn(scenario: Scenario, turn: ScenarioTurn,
+                          run_index: int, turn_index: int,
+                          candidate_id: str) -> dict:
+    """Execute one FR31-sweep retrieval turn under the selected candidate:
+    the plan's eligible blocks go through the candidate's index (store,
+    search on the turn's question, deliver by rank within budget), then the
+    identical compile-read-score path as the baseline publishes the
+    observation (with ``request_text``, the artifact-level proof)."""
+    from sr2.continuity.policy import RetrievalContext
+
+    index = _sweep_build_index(candidate_id)
+    try:
+        blocks, fresh = _eligible_blocks(scenario, turn, run_index,
+                                         turn_index)
+        records = _sweep_records(scenario, run_index, turn_index, blocks)
+        query = " ".join((turn.meta or {}).get("question", "").split())
+
+        async def _drive():
+            await index.append(records)
+            ctx = RetrievalContext(
+                owner_id="evals", agent_id="agent", agent_tags=(),
+                projects=(scenario.id,), frame_id=None,
+                query=query, token_budget=scenario.token_budget)
+            return await index.search(ctx, limit=len(records))
+
+        hits = _LOOP.run_until_complete(_drive())
+        delivered = _blocks_from_hits(hits, scenario.token_budget)
+    finally:
+        if hasattr(index, "close"):
+            _LOOP.run_until_complete(index.close())
+    observation, _elapsed = _compile_and_score(
+        scenario, turn, run_index, turn_index, delivered, fresh,
+        publish_request_text=True)
+    return observation
+
+
 def run_candidate(candidate_id: str, output_root: Path) -> Path:
     """Deterministic run of one registry candidate over the whole corpus
     (the sr2-91 sweep plus the FR40 scenario, which that candidate
     delivers A's turns to via its index). Publishes
     ``<dir>/observations.jsonl`` + ``metrics.json`` in the sr2-91 shape
     (records with ``scenario_id``, ``run_index``, ``turn_index``,
-    ``flags``). The FR40 run uses the judge double that replays the
+    ``flags``; sweep records additionally carry ``request_text``) plus a
+    whole-corpus ``latency.json`` measured under the FR21 tie-breaker
+    methodology (Amendment 2026-11-17 / sr2-181). Sweep backgrounds travel
+    through the candidate's index (sr2-179 — see the candidate sweep
+    delivery section); the FR40 run uses the judge double that replays the
     fixture's gold close turn and performs no network access."""
     from evals.continuity.candidates import CANDIDATES as _CANDS
 
@@ -1465,24 +1813,36 @@ def run_candidate(candidate_id: str, output_root: Path) -> Path:
     run_dir.mkdir(parents=True, exist_ok=True)
     pricing = load_pricing()
     observations: list[dict] = []
+    runs_by_scenario: dict[str, list[list[float]]] = {}
     for scenario in CORPUS.values():
         if scenario.id == _FR40:
             # The FR40 scenario runs through the candidate-delivery path
             # (A's turns delivered to the reference via the index; judge
             # double; committed vectors) — publish its observations
-            # alongside the plain sweep.
+            # alongside the plain sweep. Its measured timings (candidate
+            # index delivery included) fold into this run's document.
+            fr40_timings: list[list[float]] = []
             fr40_dir = _run_fr40_scenario(scenario, candidate_id, root,
-                                          run_dir.name)
+                                          run_dir.name,
+                                          timings_out=fr40_timings)
             with (fr40_dir / "observations.jsonl").open() as fh:
                 observations.extend(json.loads(line)
                                     for line in fh if line.strip())
+            runs_by_scenario[scenario.id] = fr40_timings
             continue
         turns = gold_turns(scenario)
+        timings = runs_by_scenario.setdefault(
+            scenario.id, [[] for _ in range(RUNS_PER_SCENARIO)])
         for run_index in range(1, RUNS_PER_SCENARIO + 1):
             for turn_index, turn in enumerate(turns, start=1):
-                observation, _elapsed = run_scenario_turn(
-                    scenario, turn, run_index, turn_index)
-                observations.append(observation)
+                # The measured span wraps the whole index-routed turn
+                # (append, search, delivery, compile, double, scoring) —
+                # the selecting work the FR21 tie-breaker compares (sr2-181);
+                # run 1's warm-up is discarded by build_latency_document.
+                t0 = time.monotonic()
+                observations.append(_candidate_sweep_turn(
+                    scenario, turn, run_index, turn_index, candidate_id))
+                timings[run_index - 1].append(time.monotonic() - t0)
 
     metrics = _aggregate_metrics(observations, pricing)
     # closed_residency is defined only for the FR40 scenario (A's verbatim
@@ -1496,6 +1856,10 @@ def run_candidate(candidate_id: str, output_root: Path) -> Path:
             fh.write(json.dumps(observation, sort_keys=True) + "\n")
     (run_dir / "metrics.json").write_text(
         json.dumps(metrics, sort_keys=True, indent=2, allow_nan=False) + "\n")
+    # Whole-corpus document overwrites the FR40 dir's scenario-only
+    # latency.json written above (fr40_dir == run_dir): one artifact per
+    # published run, covering the sweep plus FR40 (Amendment 2026-11-17).
+    _publish_latency(run_dir, build_latency_document(runs_by_scenario))
     return run_dir
 
 
@@ -1525,14 +1889,21 @@ def run_scenario_candidate(scenario: Scenario, candidate_id: str,
     if scenario.id == _FR40:
         _run_fr40_scenario(scenario, candidate_id, root, run_dir.name)
         return run_dir
-    # Non-FR40 scenario: the plain per-turn sweep.
+    # Non-FR40 scenario: the per-turn sweep through the candidate's index
+    # (sr2-179 — same delivery routing as ``run_candidate``).
     pricing = load_pricing()
     observations: list[dict] = []
+    runs_by_scenario: dict[str, list[list[float]]] = {
+        scenario.id: [[] for _ in range(RUNS_PER_SCENARIO)]}
+    timings = runs_by_scenario[scenario.id]
     for run_index in range(1, RUNS_PER_SCENARIO + 1):
         for turn_index, turn in enumerate(gold_turns(scenario), start=1):
-            observation, _elapsed = run_scenario_turn(
-                scenario, turn, run_index, turn_index)
-            observations.append(observation)
+            # Measured span of the index-routed turn (sr2-181), same
+            # methodology as ``run_candidate``'s sweep loop.
+            t0 = time.monotonic()
+            observations.append(_candidate_sweep_turn(
+                scenario, turn, run_index, turn_index, candidate_id))
+            timings[run_index - 1].append(time.monotonic() - t0)
     metrics = _aggregate_metrics(observations, pricing)
     metrics["closed_residency"] = 0
     with (run_dir / "observations.jsonl").open("w") as fh:
@@ -1540,6 +1911,7 @@ def run_scenario_candidate(scenario: Scenario, candidate_id: str,
             fh.write(json.dumps(observation, sort_keys=True) + "\n")
     (run_dir / "metrics.json").write_text(
         json.dumps(metrics, sort_keys=True, indent=2, allow_nan=False) + "\n")
+    _publish_latency(run_dir, build_latency_document(runs_by_scenario))
     return run_dir
 
 
