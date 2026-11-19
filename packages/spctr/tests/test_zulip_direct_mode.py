@@ -5,7 +5,7 @@ What this file pins, seam by seam:
 
 - ``admits_human_trigger`` — the ONE admission core (bot-never-triggers
   outranks the allowlist; strict integer membership; empty ``users`` admits
-  any human, spc-1013). The stream front door ``is_configured_no_area_channel``
+  any human, spc-1013). The stream front door ``admits_stream_message``
   and the DM wrapper ``admits_direct_message`` are tested against the SAME
   allowlist/bot case matrix: the parametrized rows below call both entry
   points, so a second drifting copy of the rule cannot pass.
@@ -45,7 +45,7 @@ from spctr.interfaces.zulip import (
     ZulipInterface,
     admits_direct_message,
     admits_human_trigger,
-    is_configured_no_area_channel,
+    admits_stream_message,
 )
 from spctr.interfaces.zulip.config import (
     bot_ids_from_registration,
@@ -111,7 +111,7 @@ def test_shared_core_admits_only_allowlisted_humans(sender_id, is_bot, expected)
 @pytest.mark.parametrize("sender_id,is_bot,expected", ADMISSION_MATRIX)
 def test_stream_entry_point_matches_the_shared_core(sender_id, is_bot, expected):
     """The stream mode's decision on the allowlist/bot axis IS the core."""
-    assert is_configured_no_area_channel(
+    assert admits_stream_message(
         channel_id=STREAM_CHANNEL,
         sender_id=sender_id,
         sender_is_bot=is_bot,
@@ -147,7 +147,7 @@ def test_both_modes_cover_the_same_matrix_cases():
 def test_stream_only_rules_stay_in_stream():
     """An unconfigured channel never admits in stream mode; channel
     membership stays a stream-shape check (direct mode has no channels)."""
-    assert not is_configured_no_area_channel(
+    assert not admits_stream_message(
         channel_id=99, sender_id=DIEGO_ID, sender_is_bot=False,
         config=_stream_config(),
     )
@@ -158,7 +158,7 @@ def test_empty_users_admits_any_human_in_both_modes():
     assert admits_human_trigger(
         sender_id=DIEGO_ID, sender_is_bot=False, users=[]
     )
-    assert is_configured_no_area_channel(
+    assert admits_stream_message(
         channel_id=STREAM_CHANNEL, sender_id=DIEGO_ID, sender_is_bot=False,
         config=_stream_config(users=[]),
     )

@@ -3,7 +3,7 @@
 Public seams: the ``zulip`` config block (modes ``stream`` and ``direct``,
 spc-992), synthetic zuliprc credential loading, the ONE admission core
 (``admits_human_trigger``, wrapped per mode by
-``is_configured_no_area_channel`` and ``admits_direct_message``), the
+``admits_stream_message`` and ``admits_direct_message``), the
 ``ZulipClient`` HTTP transport (spc-124, DM send included), the
 ``ZulipInterface`` stream/topic chat interface (spc-125) and the
 ``ZulipDMInterface`` DM-only variant (spc-992, promoted from the Afterlife
@@ -26,11 +26,11 @@ from spctr.interfaces.zulip.config import (
     ZulipConfig,
     admits_direct_message,
     admits_human_trigger,
+    admits_stream_message,
     bot_ids_from_registration,
-    is_configured_no_area_channel,
     mentions_bot,
+    validate_channel_options_shape,
     validate_direct_mode,
-    validate_no_area_only_routing,
 )
 from spctr.interfaces.zulip.direct import (
     DMessage,
@@ -56,12 +56,12 @@ __all__ = [
     "ZulipTransportError",
     "admits_direct_message",
     "admits_human_trigger",
+    "admits_stream_message",
     "bot_ids_from_registration",
     "dm_frame_id",
-    "is_configured_no_area_channel",
     "load_zulip_credentials",
     "mentions_bot",
     "topic_frame_id",
+    "validate_channel_options_shape",
     "validate_direct_mode",
-    "validate_no_area_only_routing",
 ]

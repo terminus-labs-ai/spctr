@@ -140,7 +140,7 @@ class TestStartupAcceptsMappedAreas:
         and the contract forbids replicating the interface-journey harness
         here. Today this is red because the temporary gate raises and names
         the mapped channel; it turns green when the lift lands."""
-        from spctr.interfaces.zulip import validate_no_area_only_routing
+        from spctr.interfaces.zulip import validate_channel_options_shape
 
         cfg = ZulipConfig(
             zuliprc=ZULIPRC,
@@ -148,7 +148,7 @@ class TestStartupAcceptsMappedAreas:
             channels=[NO_AREA_CHANNEL, 44],
             channel_areas={str(NO_AREA_CHANNEL): "", "44": "obsidian"},
         )
-        assert validate_no_area_only_routing(cfg) is None
+        assert validate_channel_options_shape(cfg) is None
 
     def test_mapped_area_channel_resolves_and_admits(self, isolated):
         """Routing-aware companion to the two gate-lift rows (B3 item 2):
@@ -157,7 +157,7 @@ class TestStartupAcceptsMappedAreas:
         deleting the gate while the facade still admits no-area channels
         only goes red here. Today red at the routing import/step."""
         from spctr.cli import resolve_config
-        from spctr.interfaces.zulip import is_configured_no_area_channel
+        from spctr.interfaces.zulip import admits_stream_message
         from spctr.interfaces.zulip.config import resolve_channel_area
 
         cwd, env, pos = isolated
@@ -170,7 +170,7 @@ class TestStartupAcceptsMappedAreas:
         zulip = resolve_config(pos, cwd=cwd, env={}).zulip
         assert zulip is not None
         assert resolve_channel_area(channel_id=44, config=zulip) == "obsidian"
-        assert is_configured_no_area_channel(
+        assert admits_stream_message(
             channel_id=44,
             sender_id=DIEGO_ID,
             sender_is_bot=False,

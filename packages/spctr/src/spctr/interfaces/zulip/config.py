@@ -13,7 +13,7 @@ never falls back to the working directory.
 
 ROUTING CONTRACT: a nonempty area is valid configuration and routes
 through the existing resolvers; no area is always ``""``. The startup
-validator (:func:`validate_no_area_only_routing`) only checks shape — live
+validator (:func:`validate_channel_options_shape`) only checks shape — live
 vault existence is never probed at config time.
 
 INTERFACE MODES (spc-992): ``mode`` selects which Zulip interface the
@@ -173,7 +173,7 @@ def admits_human_trigger(
     """THE admission rule: a human the ``users`` list admits (spc-992, spc-1013).
 
     One implementation serves every Zulip interface mode — the stream/topic
-    :func:`is_configured_no_area_channel` front door and the DM variant
+    :func:`admits_stream_message` front door and the DM variant
     :func:`admits_direct_message` both delegate their human/bot decision
     here, so the security-relevant rule cannot drift between them.
 
@@ -308,7 +308,7 @@ def mentions_other_bot(
     return False
 
 
-def is_configured_no_area_channel(
+def admits_stream_message(
     *,
     channel_id: int,
     sender_id: int,
@@ -323,9 +323,9 @@ def is_configured_no_area_channel(
     IDs — a stringified ID is not a match) and the human/bot rule below
     admits the sender (``bot_user_id`` is the bot's own registration
     ``user_id``). The human/bot decision is the single shared
-    :func:`admits_human_trigger` core, never a second copy of it. The name
-    is historical (spc-119/123 admitted no-area channels only); the routed
-    area itself comes from :func:`resolve_channel_area`.
+    :func:`admits_human_trigger` core, never a second copy of it. A channel
+    that passes the list is admitted whatever area it routes to; the routed
+    area is :func:`resolve_channel_area`'s separate decision.
     """
     if config.channels and channel_id not in config.channels:
         return False
@@ -461,13 +461,15 @@ def resolve_channel_area(
     return area or ""
 
 
-def validate_no_area_only_routing(config: ZulipConfig) -> None:
+def validate_channel_options_shape(config: ZulipConfig) -> None:
     """Validate the channel options' shape at startup.
 
     A shape guard only — ``channels`` integer IDs, ``channel_areas`` string
     keys to string areas (the strict ``ZulipConfig`` schema enforces both);
     a named area that does not exist in the vault yet is valid, so this
-    validation opens no vault. The name is historical (spc-119/123).
+    validation opens no vault. It decides no routing: which area a channel
+    resolves to and whether one message triggers a turn belong to
+    :func:`resolve_channel_area` and :func:`admits_stream_message`.
     """
     for channel_id in config.channels:
         if not isinstance(channel_id, int):

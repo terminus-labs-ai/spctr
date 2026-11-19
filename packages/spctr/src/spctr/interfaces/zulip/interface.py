@@ -117,14 +117,14 @@ from spctr.interfaces.zulip.client import (
 )
 from spctr.interfaces.zulip.config import (
     ZulipConfig,
+    admits_stream_message,
     bot_ids_from_registration,
     bot_names_from_registration,
-    is_configured_no_area_channel,
     mentions_bot,
     mentions_other,
     mentions_other_bot,
     resolve_channel_area,
-    validate_no_area_only_routing,
+    validate_channel_options_shape,
 )
 from spctr.interfaces.zulip.config_source import ZulipConfigView
 from spctr.reminders import (
@@ -510,7 +510,7 @@ class ZulipInterface:
         No history is fetched and no model request is made at startup:
         topic archives are restored when a user message first triggers in them.
         """
-        validate_no_area_only_routing(self._config)
+        validate_channel_options_shape(self._config)
         self._agent = agent
         self._credentials = load_zulip_credentials(self._config.zuliprc)
         self._client = ZulipClient(
@@ -1050,7 +1050,7 @@ class ZulipInterface:
             for value in (channel_id, sender_id, message.get("id"))
         ):
             return False
-        return is_configured_no_area_channel(
+        return admits_stream_message(
             channel_id=channel_id,
             sender_id=sender_id,
             sender_is_bot=sender_id in self._bot_ids,

@@ -17,12 +17,12 @@ and its modules:
   messages, logs ...").
 - ``ZulipCredentialError`` — the declared credential failure-boundary
   exception type, exported from the package seam.
-- ``is_configured_no_area_channel`` — the pure trigger-admission decision
+- ``admits_stream_message`` — the pure trigger-admission decision
   (spec FR5: "Restrict the pilot to Diego's user ID and explicitly
   configured channel IDs; ignore bot messages as triggers").
 - ``TestNonemptyAreaGateIntermediate`` — spc-123-era rows were upgraded by
   spc-120 to the shipped routing behavior (mapped areas are valid): the
-  named startup validator (``validate_no_area_only_routing`` in this cut)
+  named startup validator (``validate_channel_options_shape`` in this cut)
   must accept a mapped-area map instead of rejecting it. The rows no longer
   probe for the helper's existence — they call it directly and fail if it
   rejects a mapped area.
@@ -52,7 +52,7 @@ from pydantic import ValidationError
 from spctr.interfaces.zulip import (
     ZulipCredentialError,
     ZulipCredentials,
-    is_configured_no_area_channel,
+    admits_stream_message,
     load_zulip_credentials,
 )
 from spctr.interfaces.zulip.config import ZulipConfig
@@ -391,10 +391,10 @@ class TestNonemptyAreaGateIntermediate:
     AC16-INTERMEDIATE gate of spc-119/123): mapped-area channels are now
     supported routing, so a nonempty area mapping is a VALID startup
     configuration — it must never be rejected, and it must never silently
-    lose its area either. The former rejection assertions
-    (``validate_no_area_only_routing``) are removed with the temporary gate
-    they caged; the original approval record for those assertions stays in
-    git history and the artifact record. All sender/channel admission and
+    lose its area either. The former rejection assertions — startup used to
+    reject a mapped area — went away with the temporary gate they caged; the
+    original approval record for those assertions stays in git history and
+    the artifact record. All sender/channel admission and
     credential assertions in this file are unchanged.
     """
 
@@ -425,18 +425,18 @@ class TestNonemptyAreaGateIntermediate:
         positively is red today (the gate raises) and green after the lift
         either way; silent area loss stays caged by the routing decision and
         journey tests, not by this row."""
-        from spctr.interfaces.zulip import validate_no_area_only_routing
+        from spctr.interfaces.zulip import validate_channel_options_shape
 
         cfg = make_config(channels=[NO_AREA_CHANNEL, AREA_CHANNEL],
                           channel_areas={str(NO_AREA_CHANNEL): "",
                                          str(AREA_CHANNEL): "obsidian"})
-        assert validate_no_area_only_routing(cfg) is None
+        assert validate_channel_options_shape(cfg) is None
 
 
 class TestChannelAdmission:
     def test_configured_no_area_channel_admitted(self):
         cfg = make_config()
-        assert is_configured_no_area_channel(
+        assert admits_stream_message(
             channel_id=NO_AREA_CHANNEL,
             sender_id=DIEGO_ID,
             sender_is_bot=False,
@@ -445,7 +445,7 @@ class TestChannelAdmission:
 
     def test_unconfigured_channel_ignored(self):
         cfg = make_config()
-        assert not is_configured_no_area_channel(
+        assert not admits_stream_message(
             channel_id=UNCONFIGURED_CHANNEL,
             sender_id=DIEGO_ID,
             sender_is_bot=False,
@@ -456,7 +456,7 @@ class TestChannelAdmission:
         """Spec: "no implicit channel-name or launch-directory fallback" —
         an event carrying a stringified ID is not a match for integer 42."""
         cfg = make_config()
-        assert not is_configured_no_area_channel(
+        assert not admits_stream_message(
             channel_id="42", sender_id=DIEGO_ID, sender_is_bot=False, config=cfg
         )
 
@@ -471,25 +471,25 @@ class TestChannelAdmission:
         cfg = make_config(channels=[NO_AREA_CHANNEL, AREA_CHANNEL],
                           channel_areas={str(NO_AREA_CHANNEL): "",
                                          str(AREA_CHANNEL): "obsidian"})
-        assert is_configured_no_area_channel(
+        assert admits_stream_message(
             channel_id=AREA_CHANNEL,
             sender_id=DIEGO_ID,
             sender_is_bot=False,
             config=cfg,
         )
-        assert not is_configured_no_area_channel(
+        assert not admits_stream_message(
             channel_id=AREA_CHANNEL,
             sender_id=DIEGO_ID,
             sender_is_bot=True,
             config=cfg,
         )
-        assert not is_configured_no_area_channel(
+        assert not admits_stream_message(
             channel_id=AREA_CHANNEL,
             sender_id=INTRUDER_ID,
             sender_is_bot=False,
             config=cfg,
         )
-        assert not is_configured_no_area_channel(
+        assert not admits_stream_message(
             channel_id=UNCONFIGURED_CHANNEL,
             sender_id=DIEGO_ID,
             sender_is_bot=False,
@@ -500,7 +500,7 @@ class TestChannelAdmission:
 class TestSenderAdmission:
     def test_disallowed_user_ignored(self):
         cfg = make_config()
-        assert not is_configured_no_area_channel(
+        assert not admits_stream_message(
             channel_id=NO_AREA_CHANNEL,
             sender_id=INTRUDER_ID,
             sender_is_bot=False,
@@ -512,7 +512,7 @@ class TestSenderAdmission:
         triggers"): the bot-authored rule outranks an allowlisted bot ID,
         so a bot reply can never trigger itself."""
         cfg = make_config(users=[DIEGO_ID, BOT_ID])
-        assert not is_configured_no_area_channel(
+        assert not admits_stream_message(
             channel_id=NO_AREA_CHANNEL,
             sender_id=BOT_ID,
             sender_is_bot=True,
@@ -522,7 +522,7 @@ class TestSenderAdmission:
     def test_empty_users_admits_any_human(self):
         """spc-1013 (FR6): an empty ``users`` admits any human."""
         cfg = make_config(users=[])
-        assert is_configured_no_area_channel(
+        assert admits_stream_message(
             channel_id=NO_AREA_CHANNEL,
             sender_id=DIEGO_ID,
             sender_is_bot=False,

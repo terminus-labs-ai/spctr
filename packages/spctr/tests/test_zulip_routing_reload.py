@@ -5,7 +5,7 @@ signature or class discovery happens in this file):
 
 - ``resolve_channel_area(*, channel_id, config)`` — the pure channel→area
   routing decision in ``spctr.interfaces.zulip.config`` (mirrors the
-  accepted ``is_configured_no_area_channel`` keyword style): a configured
+  accepted ``admits_stream_message`` keyword style): a configured
   channel gets its mapped area, a configured empty string stays the explicit
   no-area, and an unconfigured channel answers ``None`` — a positive
   non-answer, even when the process is planted with a working-directory name
@@ -38,7 +38,7 @@ import yaml
 
 from spctr.config import SpctrConfig
 from spctr.config_source import SpctrConfigSource
-from spctr.interfaces.zulip import ZulipConfig, is_configured_no_area_channel
+from spctr.interfaces.zulip import ZulipConfig, admits_stream_message
 
 DIEGO_ID = 8                     # Diego (spec Dependencies)
 NO_AREA_CHANNEL = 42             # explicit no-area channel (area "")
@@ -200,7 +200,7 @@ class TestAreaRoutingDecision:
             **_routing({ALPHA_CHANNEL: AREA_OBSIDIAN}),
         )
         assert route(channel_id=ALPHA_CHANNEL, config=cfg) is not None
-        assert not is_configured_no_area_channel(
+        assert not admits_stream_message(
             channel_id=ALPHA_CHANNEL,
             sender_id=DIEGO_ID,
             sender_is_bot=True,
@@ -259,7 +259,7 @@ class TestWholeConfigReloadSlice:
 
     def test_view_slice_decides_admission_and_routing_after_reload(self):
         """The reloaded slice is the routing/admission input of record:
-        is_configured_no_area_channel and the routing decision see the edit
+        admits_stream_message and the routing decision see the edit
         on the slice reload() returns and on current. Covers the AC3 boundary
         (user allowlist and mapping changes) without re-caging the accepted
         spc-123 admission matrix.
@@ -283,27 +283,27 @@ class TestWholeConfigReloadSlice:
 
         before = view.current
         assert 11 not in before.users
-        assert is_configured_no_area_channel(
+        assert admits_stream_message(
             channel_id=NO_AREA_CHANNEL, sender_id=11,
             sender_is_bot=False, config=before,
         ) is False
 
         after = view.reload()
         assert 11 in after.users
-        assert is_configured_no_area_channel(
+        assert admits_stream_message(
             channel_id=NO_AREA_CHANNEL, sender_id=11,
             sender_is_bot=False, config=after,
         ) is True
         # Shipped contract (upgraded in place from the expired no-area-only
         # arm): the reloaded mapping admits an allowlisted human in the
         # mapped channel.
-        assert is_configured_no_area_channel(
+        assert admits_stream_message(
             channel_id=ALPHA_CHANNEL, sender_id=11,
             sender_is_bot=False, config=after,
         ) is True
         # AC3: a bot event stays unadmitted on the reloaded slice even in a
         # mapped channel (reply-loop rule outranks everything).
-        assert is_configured_no_area_channel(
+        assert admits_stream_message(
             channel_id=ALPHA_CHANNEL, sender_id=11,
             sender_is_bot=True, config=after,
         ) is False
