@@ -191,7 +191,7 @@ async def test_fallback_group_gone_still_kills_direct_child(tmp_path):
         start_new_session=True,
     )
     line = await _readline_eof(relay.stdout)
-    assert line.startswith(b"READY"), "setsid helper never announced readiness"
+    assert line.startswith(b"GO"), "setsid helper never announced readiness"
     original_group = relay.pid  # the relay leads the group the child leaves
 
     # Kill the group leader (pid == pgid for the relay: a leader IS its
