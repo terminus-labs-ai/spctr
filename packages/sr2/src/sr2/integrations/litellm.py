@@ -406,11 +406,15 @@ class LiteLLMCallable:
       acc = tool_call_acc[idx]
       parsed, parse_error = _safe_parse_tool_arguments(acc["arguments"])
       if parsed is not None:
-        # Arguments are complete, but the stop was length-driven — tag the
-        # event with the typed truncation signal (obsidian-2sr3) so callers
-        # can see the call arrived at a length boundary.
+        # Arguments are complete, but the stop was length-driven — keep the
+        # length-boundary tag (obsidian-2sr3) so callers can see the call
+        # arrived at a length boundary. ``arguments_complete=True`` is what
+        # marks it as a notice rather than the malformed signal: base executed
+        # such a call (its meta carried only "truncated"), so the orchestrator
+        # must still run it.
         length_tag = (
           ToolInputError(
+            arguments_complete=True,
             error="arguments complete but the stream hit the output length limit",
             truncated=True,
           )

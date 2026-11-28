@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from sr2.continuity.store import ContinuityStore
     from sr2.pipeline.tracing import Tracer
     from sr2.memory.protocol import MemoryExtractor, MemoryStore
-from sr2.models import Message, TextBlock, ThinkingBlock, TokenUsage, ToolInputError, ToolResultBlock, ToolUseBlock
+from sr2.models import Message, TextBlock, ThinkingBlock, TokenUsage, ToolInputError, ToolResultBlock, ToolUseBlock, is_malformed
 from sr2.pipeline.compilation import AppendStrategy, PrefixStrategy
 from sr2.pipeline.dependencies import Dependencies
 from sr2.pipeline.engine import PipelineEngine
@@ -68,7 +68,11 @@ def _malformed_tool_call_message(tool_name: str, tool_input_error: ToolInputErro
   should retry with valid arguments or a shorter payload.
 
   obsidian-2sr3: reads the typed ``ToolInputError`` contract the LLM
-  integration builds (formerly magic keys in a ``meta`` dict).
+  integration builds (formerly magic keys in a ``meta`` dict). Only a call
+  whose arguments never completed reaches this builder — a length-boundary
+  notice on cleanly parsed arguments is ``arguments_complete=True`` and is
+  never refused, so the truncation branch below always cites a real
+  mid-JSON stop.
   """
   error = tool_input_error.error or "unparseable arguments"
   if tool_input_error.truncated:
@@ -1066,16 +1070,20 @@ class SR2:
         # the assistant message (so the wire pairs their tool result) but never
         # sent to the executor — the model receives a tool result explaining the
         # failure and can retry.
+        # obsidian-2sr3 repair: a length-boundary notice on a call whose
+        # arguments parsed cleanly (``arguments_complete``) is not that signal —
+        # such a call still executes, as it did before the typed contract.
         tool_use_blocks: list[ToolUseBlock] = []
         tool_result_blocks: list[ToolResultBlock] = []
         for tool_block in self._tool_call_blocks(iter_tool_use, origin):
             assistant_content.append(tool_block)
-            if tool_block.tool_input_error is not None:
+            tool_input_error = tool_block.tool_input_error
+            if is_malformed(tool_input_error):
                 malformed_result = ToolResultBlock(
                     tool_use_id=tool_block.id,
                     content=_malformed_tool_call_message(
                         tool_name=tool_block.name,
-                        tool_input_error=tool_block.tool_input_error,
+                        tool_input_error=tool_input_error,
                     ),
                     is_error=True,
                 )

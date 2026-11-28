@@ -41,9 +41,12 @@ class StreamEvent(BaseModel):
   signal — that is the typed ``tool_input_error`` field below."""
   tool_input_error: ToolInputError | None = None
   """obsidian-2sr3: on a ``tool_use`` event, set by the LLM integration when
-  the call's arguments failed to parse (or arrived truncated); ``tool_input``
-  is then ``{}`` and the orchestrator answers the call with an explanatory
-  tool result instead of executing it. None for well-formed calls."""
+  the call's arguments failed to parse (or were cut off mid-JSON by the output
+  length limit); ``tool_input`` is then ``{}`` and the orchestrator answers the
+  call with an explanatory tool result instead of executing it. None for
+  well-formed calls — and never set as a mere notice: a call whose arguments
+  parsed cleanly still executes even when the stream ended at a length
+  boundary (see ``ToolInputError.arguments_complete``)."""
 
 
 @runtime_checkable
