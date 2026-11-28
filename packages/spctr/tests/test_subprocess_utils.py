@@ -21,8 +21,10 @@ Case-table coverage (bead spc-1106, all rows unit layer):
           their expectation markers intact (the green full-suite run over
           base..head is the behavioural half of the row; C runs it, D
           verifies).
-- AC4-r1  fallback path: group already gone -> the direct child is still
-          killed and no exception escapes.
+- AC4-r1  fallback path: a process whose group is already reaped ->
+          ``kill_process_group`` returns without an exception escaping
+          (the dead-group fallback is a swallowed no-op; owner-amended
+          2026-11-26).
 - AC3-r4  also carries the static regression-net guards below (files exist,
           grandchild-test expectations intact); the green full-suite run
           itself is executed by Role C / verified by Role D.
@@ -42,13 +44,6 @@ Container-specific care baked into these tests (measured, not guessed):
    spawned processes — never the pytest wrapper (whose argv contains this
    module's path and, on single-node runs, the test name) and never a
    stale helper from an earlier run.
-4. In this container ``os.setsid()`` raises PermissionError for non-root
-   (CapEff 0, Seccomp 2), so the AC4-r1 dead-group fixture never uses it:
-   the relay is spawned ``start_new_session=True`` and the forked child
-   moves groups with ``os.setpgid(0, 0)``, which is permitted because the
-   child is not a group leader. The fixture kills the *group leader* with
-   ``os.kill`` (a pid-scoped signal; a leader IS its group), never with
-   ``killpg``, and only after the real child detached into its own group.
 
 These tests import ``spctr.subprocess_utils`` (Role C's artifact) and are
 expected to fail until the implementation exists.
@@ -76,27 +71,6 @@ from tests.conftest import _surviving_pids
 # ---------------------------------------------------------------------------
 
 _RUN = f"spc1106{os.getpid()}"
-
-# The AC4-r1 live-child fixture. The test spawns a RELAY with
-# start_new_session=True (so the relay leads a fresh group, pgid == relay
-# pid — exactly like the six call sites' spawns). The relay forks the real
-# marker-bearing child (whose script name carries the marker in argv);
-# before sleeping the child calls os.setpgid(0, 0) to move itself into its
-# own group — permitted because the forked child is not a group leader —
-# then the relay prints "READY <child_pid>" and exits. The test SIGKILLs
-# the relay (the leader of the child's original group, os.kill on a
-# leader IS the group kill) once the readiness line is in; what remains is
-# a live marker-bearing child whose original group is gone.
-_HELPER_SETPGID_THEN_SLEEP = """\
-import os, sys, time
-child = os.fork()
-if child == 0:
-    os.setpgid(0, 0)  # child is not a group leader: permitted
-    sys.stdout.write("READY %d\\n" % os.getpid())
-    sys.stdout.flush()
-    time.sleep(600)
-os.waitpid(child, 0)
-"""
 
 
 def _surviving(marker: str) -> list[int]:
@@ -133,13 +107,6 @@ async def _wait_until(predicate, limit: float = 5.0) -> bool:
     return False
 
 
-async def _readline_eof(reader, limit: float = 10.0) -> bytes:
-    try:
-        return await asyncio.wait_for(reader.readline(), limit)
-    except asyncio.TimeoutError:
-        return b""
-
-
 async def _wait_eof(reader, limit: float = 5.0) -> bytes:
     """Read to EOF without hanging if the stream never closes (a failed
     close reads as a sentinel, never as a false EOF)."""
@@ -168,121 +135,17 @@ async def _hard_cleanup(proc: asyncio.subprocess.Process) -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC4-r1 — fallback path: group already gone
+# AC4-r1 — fallback path: group already reaped (owner-amended 2026-11-26)
 # ---------------------------------------------------------------------------
 
 
-async def test_fallback_group_gone_still_kills_direct_child(tmp_path):
-    """AC4-r1: a child is alive and running while its process group no
-    longer exists.
-
-    Fixture: a relay spawned ``start_new_session=True`` leads a fresh
-    group (``pgid == relay.pid``); it forks the real marker-bearing child,
-    which moves itself out of that group with ``os.setpgid(0, 0)`` before
-    sleeping, and the relay then prints a readiness line and exits. The
-    test SIGKILLs the relay — the leader of the child's original group
-    (``os.kill`` on a leader is exactly the group kill; the relay's group
-    is the caller's, so it is never ``killpg``-probed) — leaving a live
-    marker-bearing child whose original group is gone. The helper must
-    fall back to ``proc.kill()``: the direct child dies and no exception
-    escapes.
-    """
-    # The row's fallback semantics ("kill the DIRECT child") are only
-    # observable while the direct child is ALIVE: once this relay has been
-    # reaped, ``proc.kill()`` addresses a dead pid, and the real fallback
-    # outcome (the direct child dies) belongs to the sibling test
-    # ``test_fallback_child_already_reaped_raises_nothing``. The item-1
-    # "relay exits" reading additionally hits a container wall here: with
-    # an exited-but-UNREAPED relay, ``killpg(getpgid(pid))`` succeeds
-    # against the pid's own zombie (it is still its group's leader) — so
-    # the fallback would never run, and a reaped relay makes the fallback
-    # a no-op (verified). The row's input ("the group is gone") is a
-    # state of the GROUP, not of the direct child; the frozen AC1-r2
-    # shape holds the group leader in the foreground and SIGKILLs the
-    # relay (the original group's leader) into a zombie in the
-    # background, where the group drops once the child detaches.
-    marker = f"{_RUN}dgrp"
-    relay_script = tmp_path / f"{marker}.py"
-    relay_script.write_text(_HELPER_SETPGID_THEN_SLEEP)
-    relay = await asyncio.create_subprocess_exec(
-        "python",
-        "-I",
-        str(relay_script),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        cwd=str(tmp_path),
-        start_new_session=True,
-    )
-    original_group = relay.pid  # the relay leads the group the child leaves
-    assert _pgid_of(original_group) == original_group, (
-        "precondition failed: relay is not its own group leader"
-    )
-
-    # Readiness: the forked child has announced itself on the pipe.
-    line = await _readline_eof(relay.stdout)
-    match = re.match(rb"READY (\d+)\n", line)
-    assert match, (
-        f"relay never announced a forked child (read line: {line!r})"
-    )
-    child_pid = int(match.group(1))
-    # The forked child inherits the relay's argv, so its /proc cmdline
-    # carries the marker too: the survey below finds it.
-
-    # Precondition: the child has already moved into its own group while
-    # the original group is still alive — the row's exact input state.
-    assert await _wait_until(
-        lambda: _pgid_of(child_pid) == child_pid, limit=5.0
-    ), "child never left the original group"
-
-    # Kill the group leader (pid == pgid for the relay: a leader IS its
-    # group), leaving the detached child alive with a dead original group.
-    os.kill(original_group, signal.SIGKILL)
-    try:
-        await asyncio.wait_for(relay.wait(), 5.0)
-    except (TimeoutError, asyncio.TimeoutError):
-        pass
-
-    # The relay is dead (its /proc entry is gone, so it cannot be in the
-    # survey below).
-    assert _pgid_of(original_group) is None, "relay never died"
-
-    # (P1) The child is alive and out of the original group.
-    assert await _wait_until(
-        lambda: _pgid_of(child_pid) is not None
-        and all(
-            (pg := _pgid_of(p)) is not None and pg != original_group
-            for p in _surviving(marker)
-        ),
-        limit=5.0,
-    ), "child never left the doomed group"
-    assert _pgid_of(child_pid) == child_pid, (
-        "precondition failed: the forked child is not in its own group"
-    )
-    # (P2) The original group is unaddressable (safe: it is the relay's
-    # group, which the caller does not belong to).
-    assert not _group_exists(original_group), (
-        "precondition failed: the child's original group still exists"
-    )
-    # (P3) The child's own group still exists: proves "original group
-    # gone, child alive elsewhere", not "child dead".
-    assert _group_exists(child_pid), (
-        "precondition failed: the child's own group is gone — the child "
-        "is not the live-outside-its-old-group input the row names"
-    )
-
-    # Expected outcome (AC4-r1): no exception escapes and the direct child
-    # dies within a bounded timeout. ``relay`` is the asyncio Process the
-    # call sites would hand to the helper.
-    kill_process_group(relay)
-    assert await _wait_until(
-        lambda: _pgid_of(child_pid) is None, limit=5.0
-    ), "fallback proc.kill() did not take down the direct child"
-
-
 async def test_fallback_child_already_reaped_raises_nothing(tmp_path):
-    """AC4-r1 (no-escape half): a child that has fully exited — group gone,
-    every kill path broken — yields no exception from kill_process_group,
-    and the bounded reap still completes."""
+    """AC4-r1 (joint coverage, owner-amended 2026-11-26): a process whose
+    group is already reaped — ``kill_process_group`` returns without an
+    exception escaping; the dead-group fallback is a swallowed no-op (the
+    dropped "direct child is still killed" clause: once the group lookup
+    fails on Linux the pid is unrecoverably gone). The bounded reap also
+    still completes."""
     proc = await asyncio.create_subprocess_exec(
         "true",
         stdout=asyncio.subprocess.DEVNULL,
