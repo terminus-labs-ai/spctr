@@ -219,6 +219,24 @@ def _malformed_event(call_id: str) -> StreamEvent:
     )
 
 
+def _notice_event(call_id: str) -> StreamEvent:
+    """obsidian-2sr3 repair: the length-boundary notice the integration puts
+    on a call whose arguments parsed cleanly (finish_reason "length"). The
+    call is executable: ``tool_input`` is real and the notice is not the
+    malformed signal."""
+    return StreamEvent(
+        type="tool_use",
+        tool_use_id=call_id,
+        tool_name="shell",
+        tool_input=dict(SHELL_INPUT),
+        tool_input_error=ToolInputError(
+            arguments_complete=True,
+            error="arguments complete but the stream hit the output length limit",
+            truncated=True,
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # AC4 — note, warning, then stop through the forced final answer
 # ---------------------------------------------------------------------------
@@ -631,6 +649,50 @@ class TestAC6ResetsDisabledAndEvents:
         expected = [_expected_result(cid, full_script, notes) for cid in ordered_ids]
         assert _results_seen(llm) == expected
         assert [e.meta["call"] for e in _rg_events(events)] == [2]
+
+    @pytest.mark.asyncio
+    async def test_length_boundary_notice_on_parsed_call_executes(self):
+        """obsidian-2sr3 repair: the length-boundary notice (arguments parsed
+        cleanly, stream ended at the length limit) is not the malformed signal.
+        Base executed such a call; only the case-r1 partial-arguments call is
+        refused. One iteration holds both calls, so presence alone fails."""
+        script = {"c_len": "ok", "c_cut": "ignored"}
+        # Case r1 as the producer emits it: length finish, arguments that never
+        # completed — the typed truncation signal.
+        cut = StreamEvent(
+            type="tool_use",
+            tool_use_id="c_cut",
+            tool_name="shell",
+            tool_input={},
+            tool_input_error=ToolInputError(
+                error="Unterminated string starting at: line 1 column 13 (char 12)",
+                raw_arguments='{"command": "pyt',
+                truncated=True,
+            ),
+        )
+        events, llm, executor = await _run_turn(
+            _config(repeat_guard=_guard()),
+            [_iter_events(_notice_event("c_len"), cut), _text_reply("done")],
+            {"c_len": "ok"},
+        )
+
+        assert executor.order == ["c_len"], (
+            f"the notice must not keep a parsed call from executing, got {executor.order!r}"
+        )
+        assert [e.meta for e in _rg_events(events)] == [], "no repeat guard on distinct calls"
+        results = _results_seen(llm)
+        assert "ok" in results, f"the executed call must return its real result: {results!r}"
+        refusals = [r for r in results if "not executed" in r]
+        assert len(refusals) == 1, (
+            f"exactly one refusal expected — the notice must never produce one: {results!r}"
+        )
+        assert "truncated by the output length limit" in refusals[0], (
+            f"the refused partial call must get the truncation explanation: {refusals[0]!r}"
+        )
+        assert "arguments complete" not in refusals[0], (
+            "the truncation refusal must not carry the parsed-arguments notice text: "
+            f"{refusals[0]!r}"
+        )
 
     @pytest.mark.asyncio
     async def test_ac6_r7_guard_state_is_per_turn(self):

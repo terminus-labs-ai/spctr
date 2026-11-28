@@ -30,7 +30,14 @@ import pytest
 
 from conftest import make_minimal_config, make_user_input
 from sr2.integrations.litellm import RAW_ARG_LOG_LIMIT, LiteLLMCallable
-from sr2.models import Message, TextBlock, ToolInputError, ToolResultBlock, ToolUseBlock
+from sr2.models import (
+  Message,
+  TextBlock,
+  ToolInputError,
+  ToolResultBlock,
+  ToolUseBlock,
+  is_malformed,
+)
 from sr2.pipeline.token_counting import CharacterTokenCounter
 from sr2.protocols.llm import CompletionRequest, StreamEvent
 
@@ -799,6 +806,152 @@ class TestRealProducerToOrchestratorSeam:
     tool_results = _tool_messages(fake.calls[1])
     assert "tc_cut" in tool_results
     assert "truncat" in tool_results["tc_cut"].lower()
+
+
+class TestLengthFinishWithParsedArgumentsStillExecutes:
+  """obsidian-2sr3 repair: a length-boundary notice on a call whose arguments
+  parsed cleanly is NOT the malformed signal. Base executed such a call (its
+  meta carried only the truncation tag, and the gate read invalid_arguments);
+  case-table row r1 refuses only a call whose arguments are partial, so a
+  cleanly parsed one must still reach the executor."""
+
+  @pytest.mark.asyncio
+  async def test_parsed_call_under_length_finish_reaches_the_executor(self):
+    fake = _FakeLiteLLM([
+      _tool_call_stream([("tc_len", "write_file", '{"path": "a.md"}')], finish_reason="length"),
+      _text_stream("done"),
+    ])
+    executor = _RecordingExecutor()
+
+    events = await _run_turn(fake, executor)
+
+    assert events[-1].type == "end"
+    assert [(b.id, b.name, b.input) for b in executor.blocks] == [
+      ("tc_len", "write_file", {"path": "a.md"})
+    ], "a call whose arguments parsed cleanly must execute even under finish_reason=length"
+    tool_results = _tool_messages(fake.calls[1])
+    assert tool_results == {"tc_len": "EXECUTED write_file"}, (
+      f"the model must get the real execution result, not a refusal, got {tool_results!r}"
+    )
+    assert "not executed" not in tool_results["tc_len"], (
+      f"the executed call must not carry a refusal message, got {tool_results['tc_len']!r}"
+    )
+
+  @pytest.mark.asyncio
+  async def test_parsed_under_length_and_partial_under_length_differ_in_outcome(self):
+    fake = _FakeLiteLLM([
+      _tool_call_stream([
+        ("tc_len", "write_file", '{"path": "a.md"}'),
+        ("tc_cut", "read_file", UNTERMINATED),
+      ], finish_reason="length"),
+      _text_stream("done"),
+    ])
+    executor = _RecordingExecutor()
+
+    await _run_turn(fake, executor)
+
+    assert [b.id for b in executor.blocks] == ["tc_len"], (
+      "only the cleanly parsed call executes; the partial one stays refused"
+    )
+    tool_results = _tool_messages(fake.calls[1])
+    assert tool_results["tc_len"] == "EXECUTED write_file"
+    assert "truncat" in tool_results["tc_cut"].lower(), (
+      f"the partial call must still be answered with the truncation refusal, got {tool_results['tc_cut']!r}"
+    )
+    assert "not executed" in tool_results["tc_cut"]
+
+
+class TestNoticeAndMalformedAreDistinctStates:
+  """obsidian-2sr3 repair: the seam keeps the length-boundary notice and the
+  malformed signal apart — is_malformed() is the single read that decides."""
+
+  def test_is_malformed_across_the_three_states(self):
+    assert is_malformed(None) is False, "absence is never malformed"
+    unparseable = ToolInputError(error="Expecting value: line 1 column 1", raw_arguments="{not json")
+    assert is_malformed(unparseable) is True, "unparseable arguments are malformed"
+    partial_under_length = ToolInputError(
+      error="Expecting value: line 1 column 1", raw_arguments=UNTERMINATED, truncated=True
+    )
+    assert is_malformed(partial_under_length) is True, (
+      "arguments cut off mid-JSON by the length limit are malformed (case r1)"
+    )
+    notice = ToolInputError(
+      arguments_complete=True,
+      error="arguments complete but the stream hit the output length limit",
+      truncated=True,
+    )
+    assert is_malformed(notice) is False, (
+      "a length-boundary notice on arguments that parsed cleanly is not malformed"
+    )
+
+  def test_refusal_text_for_the_malformed_states_is_unchanged(self):
+    """The repair must not reword the case-table refusals (r1, r2)."""
+    from sr2.orchestrator import _malformed_tool_call_message
+
+    partial = _malformed_tool_call_message(
+      "write_file", ToolInputError(error="unterminated string", truncated=True)
+    )
+    assert partial == (
+      "Tool call 'write_file' was truncated by the output length limit before its "
+      "arguments were complete (arguments ended mid-JSON: unterminated string). The "
+      "call was not executed. Retry with a shorter or split-up argument payload."
+    ), f"r1 refusal text changed: {partial!r}"
+    invalid = _malformed_tool_call_message(
+      "read_file", ToolInputError(error="Expecting value: line 1 column 1")
+    )
+    assert invalid == (
+      "Tool call 'read_file' was not executed: its arguments are invalid JSON "
+      "(parse error: Expecting value: line 1 column 1). Retry with valid JSON arguments."
+    ), f"r2 refusal text changed: {invalid!r}"
+
+  @pytest.mark.asyncio
+  async def test_length_finish_on_parsed_call_carries_only_the_notice(self):
+    """Producer pin: the notice is typed, stays off the malformed channel's
+    meaning (arguments_complete), and the parsed input travels unchanged."""
+    fake = _FakeLiteLLM([
+      _tool_call_stream([("tc_len", "write_file", '{"path": "a.md"}')], finish_reason="length"),
+    ])
+
+    with patch("litellm.acompletion", new=fake):
+      events = [e async for e in LiteLLMCallable("m").stream(_request())]
+
+    matches = [e for e in events if e.type == "tool_use" and e.tool_use_id == "tc_len"]
+    assert len(matches) == 1
+    event = matches[0]
+    assert event.tool_input == {"path": "a.md"}, "the parsed arguments must travel on the event"
+    assert isinstance(event.tool_input_error, ToolInputError)
+    assert event.tool_input_error.arguments_complete is True
+    assert event.tool_input_error.truncated is True
+    assert is_malformed(event.tool_input_error) is False, (
+      "the notice must not read as the malformed signal"
+    )
+    assert not event.meta, f"the notice must not travel in meta, got {event.meta!r}"
+
+  @pytest.mark.asyncio
+  async def test_notice_and_truncated_partial_differ_at_the_seam(self):
+    """One stream, one finish_reason=length, two calls: the producer marks the
+    parsed call complete and the partial one malformed."""
+    fake = _FakeLiteLLM([
+      _tool_call_stream([
+        ("tc_len", "write_file", '{"path": "a.md"}'),
+        ("tc_cut", "read_file", UNTERMINATED),
+      ], finish_reason="length"),
+    ])
+
+    with patch("litellm.acompletion", new=fake):
+      events = [e async for e in LiteLLMCallable("m").stream(_request())]
+
+    by_id = {e.tool_use_id: e for e in events if e.type == "tool_use"}
+    parsed = by_id["tc_len"].tool_input_error
+    partial = _stream_malformed_event(events, "tc_cut").tool_input_error
+    assert is_malformed(partial) is True and partial.truncated is True
+    assert by_id["tc_len"].tool_input == {"path": "a.md"}
+    assert by_id["tc_cut"].tool_input == {}
+    assert parsed is not None and is_malformed(parsed) is False
+    assert parsed != partial, (
+      "the notice and the truncated-malformed signal must not be the same value"
+    )
+    assert partial.arguments_complete is False and parsed.arguments_complete is True
 
 
 class TestContractTyping:
