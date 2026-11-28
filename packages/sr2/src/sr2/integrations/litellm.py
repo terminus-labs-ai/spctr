@@ -15,7 +15,14 @@ from sr2.integrations.context_guard import (
   requested_output_tokens,
   shed_oldest_messages,
 )
-from sr2.models import TextBlock, ThinkingBlock, TokenUsage, ToolUseBlock, ToolResultBlock
+from sr2.models import (
+  TextBlock,
+  ThinkingBlock,
+  TokenUsage,
+  ToolInputError,
+  ToolUseBlock,
+  ToolResultBlock,
+)
 from sr2.protocols.llm import CompletionRequest, CompletionResponse, StreamEvent
 
 logger = logging.getLogger(__name__)
@@ -48,6 +55,42 @@ def _safe_parse_tool_arguments(arguments: str) -> tuple[dict | None, str | None]
     return json.loads(arguments), None
   except (json.JSONDecodeError, TypeError) as exc:
     return None, str(exc)
+
+
+def _malformed_tool_use(
+  *,
+  call_id: str,
+  name: str,
+  parse_error: str | None,
+  arguments: str,
+  truncated: bool,
+  finish_reason: str,
+) -> ToolUseBlock:
+  """obsidian-2sr3: the single construction site of the malformed-tool-call signal.
+
+  Builds the ToolUseBlock whose arguments failed to parse (``input={}``) with
+  the typed ``tool_input_error`` contract the orchestrator reads, and emits
+  the one WARNING both stream() and complete() log (raw arguments bounded to
+  RAW_ARG_LOG_LIMIT). Callers put the returned block's ``tool_input_error``
+  on their event or block; nobody re-formats it.
+  """
+  logger.warning(
+    "invalid tool-call arguments: tool=%s finish_reason=%s error=%s raw=%r",
+    name,
+    finish_reason,
+    parse_error,
+    arguments[:RAW_ARG_LOG_LIMIT],
+  )
+  return ToolUseBlock(
+    id=call_id,
+    name=name,
+    input={},
+    tool_input_error=ToolInputError(
+      error=parse_error,
+      raw_arguments=arguments[:RAW_ARG_LOG_LIMIT],
+      truncated=truncated,
+    ),
+  )
 
 
 class LiteLLMCallable:
@@ -257,33 +300,17 @@ class LiteLLMCallable:
         if parsed is not None:
           content.append(ToolUseBlock(id=tc.id, name=name, input=parsed))
           continue
-        truncated = choice.finish_reason == "length"
-        if truncated:
-          logger.warning(
-            "truncated tool call (finish_reason=length): tool=%s error=%s raw=%r",
-            name,
-            parse_error,
-            arguments[:RAW_ARG_LOG_LIMIT],
-          )
-        else:
-          logger.warning(
-            "invalid tool-call arguments: tool=%s finish_reason=%s error=%s raw=%r",
-            name,
-            finish_reason,
-            parse_error,
-            arguments[:RAW_ARG_LOG_LIMIT],
-          )
+        # obsidian-2sr3: the malformed-tool-call signal is built (and its
+        # warning logged) exactly once, in _malformed_tool_use, shared with
+        # stream(). The block carries it as a typed field, not a meta dict.
         content.append(
-          ToolUseBlock(
-            id=tc.id,
+          _malformed_tool_use(
+            call_id=tc.id,
             name=name,
-            input={},
-            meta={
-              "invalid_arguments": True,
-              "truncated": truncated,
-              "error": parse_error,
-              "raw_arguments": arguments[:RAW_ARG_LOG_LIMIT],
-            },
+            parse_error=parse_error,
+            arguments=arguments,
+            truncated=choice.finish_reason == "length",
+            finish_reason=finish_reason,
           )
         )
       stop_reason = "tool_use"
@@ -379,40 +406,42 @@ class LiteLLMCallable:
       acc = tool_call_acc[idx]
       parsed, parse_error = _safe_parse_tool_arguments(acc["arguments"])
       if parsed is not None:
-        meta: dict[str, Any] = {}
-        if length_finish:
-          # Arguments are complete, but the stop was length-driven — tag the
-          # event so callers can see the call arrived at a length boundary.
-          meta["truncated"] = True
+        # Arguments are complete, but the stop was length-driven — tag the
+        # event with the typed truncation signal (obsidian-2sr3) so callers
+        # can see the call arrived at a length boundary.
+        length_tag = (
+          ToolInputError(
+            error="arguments complete but the stream hit the output length limit",
+            truncated=True,
+          )
+          if length_finish
+          else None
+        )
         yield StreamEvent(
           type="tool_use",
           tool_use_id=acc["id"],
           tool_name=acc["name"],
           tool_input=parsed,
-          meta=meta,
+          tool_input_error=length_tag,
         )
         continue
 
-      meta: dict[str, Any] = {
-        "invalid_arguments": True,
-        "error": parse_error,
-        "raw_arguments": acc["arguments"][:RAW_ARG_LOG_LIMIT],
-      }
-      if length_finish:
-        meta["truncated"] = True
-      logger.warning(
-        "invalid tool-call arguments: tool=%s finish_reason=%s error=%s raw=%r",
-        acc["name"],
-        _finish_reason_text(finish_reason),
-        parse_error,
-        acc["arguments"][:RAW_ARG_LOG_LIMIT],
+      # obsidian-2sr3: one construction site for the malformed signal, its
+      # warning and its typed contract, shared with complete().
+      malformed = _malformed_tool_use(
+        call_id=acc["id"],
+        name=acc["name"],
+        parse_error=parse_error,
+        arguments=acc["arguments"],
+        truncated=length_finish,
+        finish_reason=_finish_reason_text(finish_reason),
       )
       yield StreamEvent(
         type="tool_use",
-        tool_use_id=acc["id"],
-        tool_name=acc["name"],
+        tool_use_id=malformed.id,
+        tool_name=malformed.name,
         tool_input={},
-        meta=meta,
+        tool_input_error=malformed.tool_input_error,
       )
 
     yield StreamEvent(

@@ -10,7 +10,7 @@ import asyncio
 import inspect
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Mapping
+from collections.abc import AsyncIterator, Awaitable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, TYPE_CHECKING
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from sr2.continuity.store import ContinuityStore
     from sr2.pipeline.tracing import Tracer
     from sr2.memory.protocol import MemoryExtractor, MemoryStore
-from sr2.models import Message, TextBlock, ThinkingBlock, TokenUsage, ToolResultBlock, ToolUseBlock
+from sr2.models import Message, TextBlock, ThinkingBlock, TokenUsage, ToolInputError, ToolResultBlock, ToolUseBlock
 from sr2.pipeline.compilation import AppendStrategy, PrefixStrategy
 from sr2.pipeline.dependencies import Dependencies
 from sr2.pipeline.engine import PipelineEngine
@@ -59,16 +59,19 @@ logger = logging.getLogger(__name__)
 ToolExecutor = Callable[[ToolUseBlock], Awaitable[ToolResultBlock]]
 
 
-def _malformed_tool_call_message(tool_name: str, meta: Mapping[str, Any]) -> str:
+def _malformed_tool_call_message(tool_name: str, tool_input_error: ToolInputError) -> str:
   """Build the tool result a model receives when its tool-call arguments fail to parse.
 
   obsidian-1fmv: keeps the turn alive. The message distinguishes a hard
   stop (invalid JSON) from a soft one (the call was cut off by the output
   token limit, i.e. finish_reason "length"), so the model knows whether it
   should retry with valid arguments or a shorter payload.
+
+  obsidian-2sr3: reads the typed ``ToolInputError`` contract the LLM
+  integration builds (formerly magic keys in a ``meta`` dict).
   """
-  error = meta.get("error") or "unparseable arguments"
-  if meta.get("truncated"):
+  error = tool_input_error.error or "unparseable arguments"
+  if tool_input_error.truncated:
     return (
       f"Tool call '{tool_name}' was truncated by the output length limit "
       f"before its arguments were complete (arguments ended mid-JSON: {error}). "
@@ -735,7 +738,8 @@ class SR2:
     def _tool_call_blocks(self, iter_tool_use: list[StreamEvent], origin: str) -> list[ToolUseBlock]:
         """sr2-121: build the ToolUseBlocks of one iteration's tool_use events.
 
-        Carried meta (e.g. the LLM integration's ``invalid_arguments`` flag) is
+        The typed malformed-tool-call signal (obsidian-2sr3) is copied onto
+        the block, carried meta (generic frame/provenance side channel) is
         preserved, and each block is frame-stamped like every other block the
         orchestrator produces. Split out of ``_run_tool_iteration`` so the
         forced-final-answer path can put the same blocks in the assistant
@@ -743,14 +747,14 @@ class SR2:
         """
         blocks: list[ToolUseBlock] = []
         for tu_event in iter_tool_use:
-            tu_meta = tu_event.meta or {}
             tool_block = ToolUseBlock(
                 id=tu_event.tool_use_id,
                 name=tu_event.tool_name,
                 input=tu_event.tool_input,
+                tool_input_error=tu_event.tool_input_error,
             )
-            if tu_meta:
-                tool_block.meta.update(tu_meta)
+            if tu_event.meta:
+                tool_block.meta.update(tu_event.meta)
             self._stamp_block(tool_block, origin)
             blocks.append(tool_block)
         return blocks
@@ -1057,7 +1061,8 @@ class SR2:
 
         # Build all ToolUseBlocks in order (preserves mapping for result ordering).
         # obsidian-1fmv: tool calls whose arguments failed to parse are flagged by
-        # the LLM integration via ``meta["invalid_arguments"]``. They are kept in
+        # the LLM integration via the typed ``tool_input_error`` field
+        # (obsidian-2sr3). They are kept in
         # the assistant message (so the wire pairs their tool result) but never
         # sent to the executor — the model receives a tool result explaining the
         # failure and can retry.
@@ -1065,13 +1070,12 @@ class SR2:
         tool_result_blocks: list[ToolResultBlock] = []
         for tool_block in self._tool_call_blocks(iter_tool_use, origin):
             assistant_content.append(tool_block)
-            tu_meta = tool_block.meta
-            if tu_meta.get("invalid_arguments"):
+            if tool_block.tool_input_error is not None:
                 malformed_result = ToolResultBlock(
                     tool_use_id=tool_block.id,
                     content=_malformed_tool_call_message(
                         tool_name=tool_block.name,
-                        meta=tu_meta,
+                        tool_input_error=tool_block.tool_input_error,
                     ),
                     is_error=True,
                 )

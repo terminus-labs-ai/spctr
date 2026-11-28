@@ -20,11 +20,36 @@ class TextBlock(ContentBlockBase):
   text: str
 
 
+class ToolInputError(BaseModel):
+  """obsidian-2sr3: typed malformed-tool-call signal shared by producer and consumer.
+
+  One construction site (``integrations.litellm._malformed_tool_use``); the
+  orchestrator reads the fields instead of magic ``meta`` keys. Carried on
+  ``StreamEvent.tool_input_error`` (stream path) and
+  ``ToolUseBlock.tool_input_error`` (complete path). Never serialized into
+  the LLM wire payload — wire serializers access block fields explicitly.
+  """
+
+  error: str | None = None
+  """Parse error text, or the truncation note when arguments parsed but the
+  stop was length-driven."""
+  raw_arguments: str = ""
+  """Raw argument text, bounded to RAW_ARG_LOG_LIMIT characters."""
+  truncated: bool = False
+  """True when the call was cut off by the output length limit
+  (finish_reason "length") rather than being outright invalid JSON."""
+
+
 class ToolUseBlock(ContentBlockBase):
   type: Literal["tool_use"] = "tool_use"
   id: str
   name: str
   input: dict[str, Any]
+  tool_input_error: ToolInputError | None = None
+  """obsidian-2sr3: set by the LLM integration when this call's arguments
+  failed to parse (or arrived truncated); ``input`` is then ``{}`` and the
+  orchestrator answers the call with an explanatory tool result instead of
+  executing it. None for well-formed calls."""
 
 
 class ToolResultBlock(ContentBlockBase):
