@@ -29,10 +29,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from conftest import make_minimal_config, make_user_input
-from sr2.integrations.litellm import LiteLLMCallable
-from sr2.models import Message, TextBlock, ToolResultBlock, ToolUseBlock
+from sr2.integrations.litellm import RAW_ARG_LOG_LIMIT, LiteLLMCallable
+from sr2.models import Message, TextBlock, ToolInputError, ToolResultBlock, ToolUseBlock
 from sr2.pipeline.token_counting import CharacterTokenCounter
-from sr2.protocols.llm import CompletionRequest
+from sr2.protocols.llm import CompletionRequest, StreamEvent
 
 
 # ---------------------------------------------------------------------------
@@ -616,3 +616,211 @@ class TestToolUseEmittedBusPayload:
     assert {b.id for b in payload} == {"tc_good", "tc_bad"}, (
       "every tool call, malformed ones included, must be in tool_use_emitted"
     )
+
+
+# ---------------------------------------------------------------------------
+# obsidian-2sr3 — the malformed signal is one typed contract (ToolInputError),
+# built once by a helper shared by stream() and complete().
+# ---------------------------------------------------------------------------
+
+import inspect as _inspect
+import sys
+
+from sr2.integrations import litellm as _litellm_module
+
+
+def _stream_malformed_event(events: list, call_id: str):
+  """The tool_use StreamEvent for call_id, with a typed error pinned non-None."""
+  matches = [
+    e for e in events
+    if e.type == "tool_use" and e.tool_use_id == call_id and e.tool_input_error is not None
+  ]
+  assert len(matches) == 1, (
+    f"expected exactly one malformed tool_use event for {call_id}, got {matches!r}"
+  )
+  return matches[0]
+
+
+class TestStreamCarriesTypedSignal:
+  """Case r1/r2 (AC2): the event's malformed signal is the typed field; the
+  generic meta channel never carries it."""
+
+  @pytest.mark.asyncio
+  async def test_unparseable_streamed_call_signals_typed_invalid_arguments(self):
+    fake = _FakeLiteLLM([_tool_call_stream([("tc_bad", "read_file", UNTERMINATED)])])
+
+    with patch("litellm.acompletion", new=fake):
+      events = [e async for e in LiteLLMCallable("m").stream(_request())]
+
+    event = _stream_malformed_event(events, "tc_bad")
+    err = event.tool_input_error
+    assert isinstance(err, ToolInputError)
+    assert err.truncated is False, "a tool_calls finish is not a truncation"
+    assert err.error, "the parse error text must be carried"
+    assert err.raw_arguments == UNTERMINATED
+    assert event.tool_input == {}
+    # The old stringly-typed channel is gone from the event.
+    assert not event.meta, (
+      f"the malformed signal must not travel in meta anymore, got {event.meta!r}"
+    )
+
+  @pytest.mark.asyncio
+  async def test_length_finish_unparseable_call_signals_typed_truncation(self):
+    fake = _FakeLiteLLM([
+      _tool_call_stream([("tc_cut", "write_file", UNTERMINATED)], finish_reason="length"),
+    ])
+
+    with patch("litellm.acompletion", new=fake):
+      events = [e async for e in LiteLLMCallable("m").stream(_request())]
+
+    event = _stream_malformed_event(events, "tc_cut")
+    assert isinstance(event.tool_input_error, ToolInputError)
+    assert event.tool_input_error.truncated is True
+    assert event.tool_input_error.raw_arguments == UNTERMINATED
+    assert not event.meta
+
+
+class TestCompleteCarriesTypedSignal:
+  """Case r3 (AC3): complete()'s block carries the typed field, not a meta dict."""
+
+  @pytest.mark.asyncio
+  async def test_unparseable_complete_call_carries_typed_field_not_meta(self):
+    resp = _completion_response([("tc_bad", "read_file", "{not json")])
+
+    with patch("litellm.acompletion", return_value=resp):
+      result = await LiteLLMCallable("m").complete(_request())
+
+    by_id = {b.id: b for b in result.content if isinstance(b, ToolUseBlock)}
+    block = by_id["tc_bad"]
+    assert isinstance(block.tool_input_error, ToolInputError)
+    assert block.tool_input_error.truncated is False
+    assert block.tool_input_error.error
+    assert block.tool_input_error.raw_arguments == "{not json"
+    assert block.input == {}
+    # r3: the signal is the typed field — the generic meta channel is not it.
+    assert block.meta == {}, (
+      f"complete() must not rebuild the malformed signal as a meta dict, got {block.meta!r}"
+    )
+
+  @pytest.mark.asyncio
+  async def test_valid_complete_call_has_no_error_field_and_no_meta(self):
+    resp = _completion_response([("tc_good", "list_dir", '{"path": "/vault"}')])
+
+    with patch("litellm.acompletion", return_value=resp):
+      result = await LiteLLMCallable("m").complete(_request())
+
+    by_id = {b.id: b for b in result.content if isinstance(b, ToolUseBlock)}
+    assert by_id["tc_good"].tool_input_error is None
+    assert by_id["tc_good"].meta == {}
+
+
+class TestOneConstructionSiteShared:
+  """Case r3/r4 (AC1, AC3): the warning and the signal come from ONE helper
+  that both paths call, and the signal is built nowhere else."""
+
+  def test_malformed_signal_is_constructed_in_exactly_one_source_location(self):
+    src = _inspect.getsource(_litellm_module)
+    # _malformed_tool_use is the single construction site; stream() may tag a
+    # parsed-but-length-driven call with the same contract, but complete()
+    # must go through _malformed_tool_use like stream() does — no second
+    # builder.
+    assert src.count("ToolInputError(") == 2, (
+      "expected exactly two ToolInputError( sites: the shared _malformed_tool_use "
+      "builder and the length-boundary tag on parsed stream calls"
+    )
+    assert src.count("_malformed_tool_use(") == 3, (
+      "expected the definition plus exactly two call sites (stream and complete)"
+    )
+    complete_src = _inspect.getsource(LiteLLMCallable.complete)
+    assert "_malformed_tool_use(" in complete_src, (
+      "complete() must build malformed calls through the shared helper"
+    )
+    assert "ToolInputError(" not in complete_src, (
+      "complete() must not construct the contract itself"
+    )
+
+  @pytest.mark.asyncio
+  async def test_warning_text_is_identical_on_stream_and_complete_for_same_input(self, caplog):
+    with caplog.at_level(logging.WARNING):
+      with patch("litellm.acompletion", new=_FakeLiteLLM([
+        _tool_call_stream([("tc_bad", "read_file", UNTERMINATED)]),
+      ])):
+        [e async for e in LiteLLMCallable("m").stream(_request())]
+      with patch("litellm.acompletion", return_value=_completion_response([
+        ("tc_bad", "read_file", UNTERMINATED),
+      ])):
+        await LiteLLMCallable("m").complete(_request())
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2, f"expected one WARNING per path, got {warnings!r}"
+    assert warnings[0] == warnings[1], (
+      "AC3: complete()'s warning must equal the stream-path format — one helper, no second format"
+    )
+    # And it is the message the orchestrator's tool result is built from.
+    assert UNTERMINATED in warnings[0]
+    assert "read_file" in warnings[0]
+
+
+class TestRealProducerToOrchestratorSeam:
+  """obsidian-2sr3 direct-bead seam: the REAL LiteLLMCallable producer feeds
+  the REAL orchestrator. The typed signal, not a hand-shaped dict, is what
+  keeps the malformed call unexecuted and explanatory (AC2)."""
+
+  @pytest.mark.asyncio
+  async def test_unparseable_call_from_real_stream_executes_never_and_answers_invalid_json(self):
+    fake = _FakeLiteLLM([
+      _tool_call_stream([("tc_bad", "read_file", UNTERMINATED)]),
+      _text_stream("Retrying."),
+    ])
+    executor = _RecordingExecutor()
+
+    events = await _run_turn(fake, executor)
+
+    assert events[-1].type == "end"
+    assert executor.blocks == [], "the malformed call must never reach the executor"
+    tool_results = _tool_messages(fake.calls[1])
+    assert "tc_bad" in tool_results
+    result_text = tool_results["tc_bad"].lower()
+    assert "invalid" in result_text and "json" in result_text
+    assert "truncat" not in result_text
+
+  @pytest.mark.asyncio
+  async def test_truncated_call_from_real_stream_executes_never_and_answers_truncation(self):
+    fake = _FakeLiteLLM([
+      _tool_call_stream([("tc_cut", "write_file", UNTERMINATED)], finish_reason="length"),
+      _text_stream("Shorter next time."),
+    ])
+    executor = _RecordingExecutor()
+
+    events = await _run_turn(fake, executor)
+
+    assert events[-1].type == "end"
+    assert executor.blocks == [], "a truncated call must never reach the executor"
+    tool_results = _tool_messages(fake.calls[1])
+    assert "tc_cut" in tool_results
+    assert "truncat" in tool_results["tc_cut"].lower()
+
+
+class TestContractTyping:
+  """Case r4 (AC1): both carriers expose the signal as a typed field."""
+
+  def test_carrier_fields_are_typed(self):
+    assert StreamEvent.model_fields["tool_input_error"].annotation == ToolInputError | None
+    assert ToolUseBlock.model_fields["tool_input_error"].annotation == ToolInputError | None
+    err = ToolInputError(error="boom")
+    assert err.truncated is False and err.raw_arguments == ""
+
+  def test_malformed_path_holds_no_magic_string_reads(self):
+    """r4: zero 'invalid_arguments'/'truncated'/'raw_arguments' magic-key
+    accesses remain on the malformed path in the integration and orchestrator."""
+    integration_src = _inspect.getsource(_litellm_module)
+    orch_src = _inspect.getsource(sys.modules["sr2.orchestrator"])
+    for src, label in ((integration_src, "integrations/litellm.py"), (orch_src, "orchestrator.py")):
+      assert '"invalid_arguments"' not in src, f"magic key left in {label}"
+      assert "'invalid_arguments'" not in src, f"magic key left in {label}"
+      assert '"raw_arguments"' not in src, f"magic key left in {label}"
+      assert "'raw_arguments'" not in src, f"magic key left in {label}"
+      assert 'meta["truncated"]' not in src, f"magic key left in {label}"
+      assert "meta['truncated']" not in src, f"magic key left in {label}"
+      assert '.get("truncated")' not in src, f"magic key read left in {label}"
+      assert ".get('truncated')" not in src, f"magic key read left in {label}"

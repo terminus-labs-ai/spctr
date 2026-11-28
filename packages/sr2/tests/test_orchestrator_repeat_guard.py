@@ -29,7 +29,7 @@ from sr2.config.models import (
     PipelineConfig,
     RepeatGuardConfig,
 )
-from sr2.models import TextBlock, ToolResultBlock, ToolUseBlock
+from sr2.models import TextBlock, ToolInputError, ToolResultBlock, ToolUseBlock
 from sr2.pipeline.token_counting import CharacterTokenCounter
 from sr2.protocols.llm import StreamEvent
 from conftest import (
@@ -208,13 +208,14 @@ def _final_text(events: list[StreamEvent]) -> str:
 
 
 def _malformed_event(call_id: str) -> StreamEvent:
-    """A tool_use event flagged invalid by the LLM integration (obsidian-1fmv)."""
+    """A tool_use event flagged invalid by the LLM integration (obsidian-1fmv,
+    carried on the typed contract since obsidian-2sr3)."""
     return StreamEvent(
         type="tool_use",
         tool_use_id=call_id,
         tool_name="shell",
         tool_input={},
-        meta={"invalid_arguments": True, "error": "Expecting value: line 1 column 1"},
+        tool_input_error=ToolInputError(error="Expecting value: line 1 column 1"),
     )
 
 
