@@ -25,8 +25,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import signal
 import sys
+
+from spctr.subprocess_utils import kill_process_group
 
 #: Environment variables the child is allowed to inherit. Everything else is
 #: dropped: the agent's environment carries bot tokens and API keys, and a
@@ -190,7 +191,11 @@ class CodeExecTool:
                 proc.communicate(code.encode()), timeout=effective_timeout
             )
         except (asyncio.TimeoutError, TimeoutError):
-            await self._kill_process_group(proc)
+            kill_process_group(proc)
+            try:
+                await proc.wait()
+            except ProcessLookupError:
+                pass
             return self._format_result(
                 status="timeout",
                 stdout="",
@@ -200,25 +205,6 @@ class CodeExecTool:
             )
 
         return self._parse_child_result(stdout, stderr, proc.returncode)
-
-    @staticmethod
-    async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
-        """SIGKILL the child's whole process group and reap it.
-
-        The group, not the process: a snippet that spawned helpers would
-        otherwise leave them running after the timeout fired.
-        """
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                proc.kill()
-            except (ProcessLookupError, OSError):
-                pass
-        try:
-            await proc.wait()
-        except ProcessLookupError:
-            pass
 
     def _parse_child_result(
         self, stdout: bytes, stderr: bytes, returncode: int | None
