@@ -930,6 +930,7 @@ class Runtime:
             provenance_store=self._provenance_store,
             memory_store=self._memory_store,
             log_manager=self._session_logs if self._session_logs.enabled else None,
+            skill_catalog_provider=self.skill_registry.catalog,
         )
         self._sessions.add(session)
         return session

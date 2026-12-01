@@ -167,6 +167,13 @@ class SkillRegistry:
         """Return all registered skill names, sorted alphabetically."""
         return sorted(self._skills.keys())
 
+    def catalog(self) -> list[tuple[str, str]]:
+        """Return (name, description) pairs for all skills, sorted by name."""
+        return [
+            (skill.name, skill.description)
+            for skill in sorted(self._skills.values(), key=lambda s: s.name)
+        ]
+
     def find_by_tag(self, tag: str) -> list[Skill]:
         """Find all skills that include the given tag.
 

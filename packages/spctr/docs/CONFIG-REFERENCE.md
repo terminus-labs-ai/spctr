@@ -329,6 +329,7 @@ The first user message with real text is never summarised. A previous summary fa
 | `input` | Current user message | none |
 | `plan` | Plan file resolution | `plans_root` (str), `project` (str) |
 | `topic_area` | Managed topic documents by area identity | `topics_root` (absolute str), `filename` (relative path, glob or directory allowed), `max_tokens` (optional int/null) |
+| `skill_catalog` | Registered-skill catalog (pairs with `load_skill`) | `header` (str, default `""`: no header line), `entry_format` (str, default `"- {name}: {description}"`) |
 | `memory` | Memory store lookup | `scope` (str), `limit` (int), `prefix` (str) |
 | `knowledge` | Knowledge file resolution | `knowledge_root` (str) |
 
@@ -341,6 +342,26 @@ follows from the resolved name, `~/.sr2/knowledge/<project>/`.
 
 The `project:` field keeps its name; it is the one point where an incoming
 area is translated to this resolver's notion of a project.
+
+#### Skill catalog
+
+The `skill_catalog` resolver injects the catalog of registered skills — one
+`entry_format` line per `(name, description)` pair, sorted by name — so the
+agent knows what it can pull in with the `load_skill` tool. The entries come
+from a live provider (`Runtime.skill_registry.catalog`), so a config reload
+that refills the registry is reflected on the next turn. With an empty
+`header` (the default) only the entry lines are emitted; when no provider is
+wired or the catalog is empty, nothing is injected.
+
+```yaml
+- name: system
+  target: system
+  resolvers:
+    - type: skill_catalog
+      config:
+        header: "## Available skills"
+        entry_format: "- {name}: {description}"
+```
 
 #### Topic area documents
 

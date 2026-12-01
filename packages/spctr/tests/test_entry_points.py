@@ -33,6 +33,11 @@ def test_ac4_r1_every_spctr_entry_point_loads_from_spctr_modules() -> None:
         obj = ep.load()  # resolves the module and the attribute
         assert obj is not None
 
+    resolvers = {
+        ep.name for ep in entry_points if ep.group == "sr2.resolvers"
+    }
+    assert "skill_catalog" in resolvers
+
 
 def test_console_script_is_spctr_only() -> None:
     """FR3/dec-280: the console script is ``spctr``; no ``sr2-spectre``

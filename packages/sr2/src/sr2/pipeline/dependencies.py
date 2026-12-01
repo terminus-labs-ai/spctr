@@ -70,3 +70,15 @@ class Dependencies:
     import in core.  spctr's ``RunContext`` is a spctr type — core
     MUST NOT import it.
     """
+    skill_catalog_provider: Callable[[], list[tuple[str, str]]] | None = None
+    """Skill-catalog provider for pipeline components.
+
+    When present, a resolver calls ``provider()`` to retrieve the catalog of
+    loadable skills as ``(name, description)`` pairs.  The harness supplies
+    the concrete provider; core owns only the generic callable contract.
+    When ``None`` (default), no catalog is available and component behaviour
+    is unchanged (regression-safe).
+
+    Mirrors ``run_context_provider``: generic callable, no harness-type
+    import in core.
+    """

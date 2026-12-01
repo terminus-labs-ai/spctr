@@ -492,6 +492,7 @@ class SR2:
         tool_executor: "ToolExecutor | None" = None,
         active_frame_provider: Callable[[str], str | None] | None = None,
         run_context_provider: Callable[[], dict[str, str] | None] | None = None,
+        skill_catalog_provider: Callable[[], list[tuple[str, str]]] | None = None,
         tool_source: "ToolSource | None" = None,
     ) -> None:
         # Normalise: bare LLMCallable → single-entry dict under "default".
@@ -533,6 +534,7 @@ class SR2:
             session_id=self.session_id,
             active_frame_provider=active_frame_provider,
             run_context_provider=run_context_provider,
+            skill_catalog_provider=skill_catalog_provider,
             tool_source=tool_source,
             continuity_consolidator=continuity_consolidator,
             continuity_store=continuity_store,
