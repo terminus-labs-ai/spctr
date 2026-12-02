@@ -380,6 +380,16 @@ def _make_key_bindings() -> KeyBindings:
     return kb
 
 
+def _agent_name(agent: object) -> str:
+    """Best-effort display name for the agent at the prompt.
+
+    Real agents carry ``config.agent.name``; test fakes and mocks may not
+    have a config at all, in which case we fall back to ``spctr``.
+    """
+    name = getattr(getattr(getattr(agent, "config", None), "agent", None), "name", None)
+    return name if isinstance(name, str) and name else "spctr"
+
+
 def _make_prompt_session(completer):
     """Build the PromptSession.  Factored out so tests can monkeypatch it
     without fighting parameterized generic syntax (PromptSession[str])."""
@@ -751,7 +761,10 @@ class REPLInterface:
     async def run(self, agent: "Agent") -> None:
         """Run the interactive REPL loop until quit/EOF."""
         self._running = True
-        self.console.print("[bold cyan]spctr REPL[/bold cyan] — type [dim]/help[/dim] for commands, /quit to exit.")
+        self.console.print(
+            f"[bold cyan]spctr REPL[/bold cyan] — [bold]{_agent_name(agent)}[/bold]"
+            " — type [dim]/help[/dim] for commands, /quit to exit."
+        )
 
         completer = _SlashCompleter(_COMMANDS)
         session = _make_prompt_session(completer)
@@ -1009,7 +1022,8 @@ class REPLInterface:
             msg_count = len(getattr(agent, "history", []))
             est_tokens = estimate_history_stats(getattr(agent, "history", [])).tokens
             self.console.print(
-                f"[dim]— session {session_id[:8]} · {msg_count} msgs · {total_tool_calls} tools"
+                f"[dim]— {_agent_name(agent)}"
+                f" · session {session_id[:8]} · {msg_count} msgs · {total_tool_calls} tools"
                 f" · ~{est_tokens} tok est. —[/dim]"
             )
 
@@ -1103,7 +1117,8 @@ class REPLInterface:
         session_id = getattr(agent, "session_id", "unknown")
         stats = estimate_history_stats(agent.history)
         self.console.print(
-            f"Session {session_id[:8]} · {stats.messages} msgs · ~{stats.tokens} tokens est."
+            f"{_agent_name(agent)}"
+            f" · Session {session_id[:8]} · {stats.messages} msgs · ~{stats.tokens} tokens est."
         )
         if stats.messages > 0:
             by_role = " · ".join(

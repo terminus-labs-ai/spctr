@@ -68,6 +68,7 @@ def _agent(history: list, session_id: str = _SESSION_ID) -> MagicMock:
     agent = MagicMock()
     agent.session_id = session_id
     agent.history = history
+    agent.config.agent.name = "testagent"
     return agent
 
 
@@ -160,7 +161,7 @@ async def test_context_line_one_exact_figures() -> None:
     await interface._handle_command(agent, "/context", None)
 
     text = _plain_text(buf)
-    assert f"Session {_SESSION_ID[:8]} · 3 msgs · ~22 tokens est." in text
+    assert f"testagent · Session {_SESSION_ID[:8]} · 3 msgs · ~22 tokens est." in text
 
 
 @pytest.mark.asyncio
@@ -171,7 +172,7 @@ async def test_context_ignores_extra_arguments() -> None:
 
     await interface._handle_command(agent, "/context", "extra args here")
 
-    assert f"Session {_SESSION_ID[:8]} · 3 msgs · ~22 tokens est." in _plain_text(buf)
+    assert f"testagent · Session {_SESSION_ID[:8]} · 3 msgs · ~22 tokens est." in _plain_text(buf)
 
 
 # ---------------------------------------------------------------------------
@@ -237,7 +238,7 @@ async def test_context_empty_history() -> None:
     await interface._handle_command(agent, "/context", None)
 
     text = _plain_text(buf)
-    assert f"Session {_SESSION_ID[:8]} · 0 msgs · ~0 tokens est." in text
+    assert f"testagent · Session {_SESSION_ID[:8]} · 0 msgs · ~0 tokens est." in text
     assert "By role" not in text
 
 
@@ -264,11 +265,43 @@ async def test_footer_shows_same_estimate_as_context() -> None:
     await interface._stream_turn(agent, "hi")
 
     footer = _plain_text(buf)
-    assert f"— session {_SESSION_ID[:8]} · 3 msgs · 0 tools · ~22 tok est. —" in footer
+    assert f"— testagent · session {_SESSION_ID[:8]} · 3 msgs · 0 tools · ~22 tok est. —" in footer
 
     # Same helper value /context reports for the same history.
     stats = estimate_history_stats(history)
     assert f"~{stats.tokens} tok est." in footer
+
+
+# ---------------------------------------------------------------------------
+# Banner — the agent name is visible before the first turn
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_banner_shows_agent_name(tmp_path, monkeypatch) -> None:
+    """The startup banner names the agent, so it shows before any turn runs."""
+    import asyncio
+
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from spctr.interfaces.repl import _COMMANDS, _SlashCompleter, _make_prompt_session
+
+    monkeypatch.setattr("spctr.interfaces.repl._history_file", lambda: tmp_path / "h")
+    agent = _agent([])
+    interface = REPLInterface()
+    buf = _console_capturing(interface)
+
+    with create_pipe_input() as pipe_input:
+        with create_app_session(input=pipe_input, output=DummyOutput()):
+            task = asyncio.ensure_future(interface.run(agent))
+            pipe_input.send_text("\x04")  # Ctrl-D -> EOF -> loop exits
+            await asyncio.wait_for(task, timeout=5)
+
+    text = _plain_text(buf)
+    assert "spctr REPL" in text
+    assert "testagent" in text
 
 
 # ---------------------------------------------------------------------------
