@@ -1068,7 +1068,8 @@ def _compile_and_score(scenario: Scenario, turn: ScenarioTurn,
     # "The double stated nothing" fires only on a GOLD-BEARING turn (the
     # Fix, sr2-180/AC19): a turn declaring no gold may legitimately state
     # nothing, and its row publishes the silence.
-    gold_bearing = bool(tuple(turn.gold_answers))
+    if gold_bearing is None:
+        gold_bearing = bool(tuple(turn.gold_answers))
     if not response and gold_bearing:
         # R16 pins a non-empty response text on a gold-bearing record; an
         # empty statement there is a delivery bug — name it rather than
@@ -1080,8 +1081,7 @@ def _compile_and_score(scenario: Scenario, turn: ScenarioTurn,
     # The Fix's flag pair as a publication would derive it (the shared
     # helper, not a copy): a row with no gold publishes 1 — "no gold, no
     # error" (:func:`_published_correctness`), a row the means skip.
-    published_correct = (1.0 if not gold_bearing
-                         else correctness(turn, response))
+    published_correct = _published_correctness(turn, response)
 
     prompt_tokens, background_tokens = token_buckets(carrier)
     # The perfect reader states the most-recently-sourced value per key;
@@ -1731,8 +1731,7 @@ def _run_fr40_scenario(scenario: Scenario, candidate_id: str,
                 "gold_position": (_gold_position(scenario, turn)
                                   if sequence_gold else None),
                 "flags": {
-                    "correct": (1.0 if not tuple(turn.gold_answers)
-                                else correctness(turn, response)),
+                    "correct": _published_correctness(turn, response),
                     "recall": recall(scenario, carrier),
                     "stale_current": stale_current(turn, response),
                     "policy_leak": policy_leak(scenario.agent_policy, carrier),
