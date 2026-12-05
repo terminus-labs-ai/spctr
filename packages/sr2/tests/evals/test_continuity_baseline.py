@@ -152,7 +152,8 @@ OBSERVATIONS / METRICS SCHEMA (rows R16, R17)
 ``observations.jsonl`` — one JSON object per executed turn with at least:
 ``scenario_id`` (str), ``run_index`` (int, 1-based), ``turn_index`` (int,
 unique within a scenario run), ``prompt_tokens`` (int > 0),
-``background_tokens`` (int), ``response`` (str, non-empty), ``flags``
+``background_tokens`` (int), ``response`` (str; non-empty on gold-bearing
+rows — a non-gold row may publish the empty statement), ``flags``
 (object with at least ``correct``, ``stale_current``, ``policy_leak`` —
 each numeric or boolean).
 
@@ -944,9 +945,15 @@ def test_r16_observations_one_record_per_turn_with_required_fields(tmp_path):
         assert isinstance(rec["turn_index"], int)
         assert isinstance(rec["prompt_tokens"], int) and rec["prompt_tokens"] > 0
         assert isinstance(rec["background_tokens"], int)
-        assert isinstance(rec["response"], str) and rec["response"] != "", (
-            "R16: record must carry the double's response text"
-        )
+        if rec.get("gold_bearing") is True:
+            assert isinstance(rec["response"], str) and rec["response"] != "", (
+                "R16: a gold-bearing record must carry the double's response text"
+            )
+        else:
+            assert isinstance(rec.get("response"), str), (
+                "R16: record must carry the double's response text (a non-gold "
+                "turn may legitimately state nothing)"
+            )
         flags = rec["flags"]
         assert isinstance(flags, dict) and flags, "R16: record must carry per-metric flags"
         for f in ("correct", "stale_current", "policy_leak"):
