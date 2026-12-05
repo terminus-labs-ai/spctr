@@ -1269,7 +1269,7 @@ def test_ac19_r1_both_arms_score_the_identical_turn_set(tmp_path):
     per_arm = ((baseline, "baseline"), (candidate, "candidate"))
     for sid, scenario in cscenarios.CORPUS.items():
         n = len(scenario.turns)
-        for arm, records in per_arm:
+        for records, arm in per_arm:
             for run in range(1, crunner.RUNS_PER_SCENARIO + 1):
                 turns = sorted(o["turn_index"] for o in records
                                if o["scenario_id"] == sid
