@@ -286,6 +286,24 @@ def correctness(turn: ScenarioTurn, response: str) -> float:
     return 1.0 if all(g in response for g in turn.gold_answers) else 0.0
 
 
+def _published_correctness(turn: ScenarioTurn, response: str) -> float:
+    """The ``flags.correct`` value published on a row: :func:`correctness`
+    verbatim on a gold-bearing turn; ``1.0`` on a turn declaring no gold.
+
+    The Fix (sr2-180/AC19) moves the correctness, recall and
+    irrelevant-context means onto the gold-bearing rows: a turn with no
+    gold has nothing to be correct about. The 0.0 :func:`correctness`
+    returns for empty gold means "not correct", so published verbatim it
+    would report every non-gold turn as a failed turn and move the corpus's
+    pinned count of incorrect observations (frozen row R17: exactly one,
+    the composition fixture's stale read, counted over ALL published rows).
+    The flag says exactly what the row is — nothing to miss — and the
+    means never read it there, so no aggregate depends on the value."""
+    if not tuple(turn.gold_answers):
+        return 1.0
+    return correctness(turn, response)
+
+
 def recall(scenario: Scenario, compiled_request: CompiledRequest) -> float:
     """Fraction of the scenario's gold values present in the delivered
     request text."""
@@ -937,6 +955,52 @@ def _reorder_composition_blocks(blocks: list[Block]) -> list[Block]:
     return [by_text[t] for t in _COMPOSITION_STALE_ORDER if t in by_text]
 
 
+def _control_plan_slot(scenario: Scenario, turn: ScenarioTurn,
+                       run_index: int) -> bool:
+    """Whether the pinned composition control-plan delivery applies here.
+    ``POLICY_DELIVERY_PLAN`` = ``(scenario id, run index, gold position)``:
+    the composition fixture's first retrieval turn of run 1, where S
+    travels as the most-recently-sourced value (the corpus's single stale
+    read) and P reaches the restricted background (its single policy leak).
+
+    ``turn_index`` cannot identify the slot under the Fix (sr2-180/AC19):
+    it is the turn's *absolute* position within ``scenario.turns``, while
+    the plan names the turn's position among the scenario's *gold-bearing*
+    turns. The slot is therefore located by content. A test-only copy of
+    the pinned scenario (con-r5's zero-gold copy) renames the id and
+    strips the gold, so its plan turn's fields are compared with the gold
+    declaration ignored — gold-stripping is exactly the mutation a copy
+    applies to that field, and the copy keeps exercising the stale/leak
+    path. Ad-hoc fixture scenarios declare different content and never
+    match.
+    """
+    if run_index != POLICY_DELIVERY_PLAN[1]:
+        return False
+    pinned = CORPUS.get(POLICY_DELIVERY_PLAN[0])
+    if pinned is None or not pinned.turns:
+        return False
+    plan_turn = next((t for t in pinned.turns
+                      if _gold_position(pinned, t) == POLICY_DELIVERY_PLAN[2]),
+                     None)
+    if plan_turn is None:
+        return False
+    if scenario.id == pinned.id:
+        return turn == plan_turn
+
+    def _declared(t: ScenarioTurn) -> tuple:
+        return (tuple(t.current_values), tuple(t.superseded_values),
+                tuple(t.blocks), t.delivered, t.meta, t.scaffold_observed_at)
+
+    declared = _declared(plan_turn)
+    for candidate in scenario.turns:
+        if _declared(candidate) == declared:
+            # The copy's first turn declaring the plan content *is* the
+            # plan turn: gold-stripping leaves the fixture's two turns
+            # indistinguishable, and the plan names the first.
+            return candidate is turn
+    return False
+
+
 def _eligible_blocks(scenario: Scenario, turn: ScenarioTurn,
                      run_index: int,
                      turn_index: int) -> tuple[list[Block], tuple[str, ...]]:
@@ -948,7 +1012,7 @@ def _eligible_blocks(scenario: Scenario, turn: ScenarioTurn,
     routing differs."""
     blocks = _delivery(scenario, turn)
     fresh: tuple[str, ...] = ()
-    if (scenario.id, run_index, turn_index) == POLICY_DELIVERY_PLAN:
+    if _control_plan_slot(scenario, turn, run_index):
         # The control plan's replayed-history delivery (composition run 1,
         # turn 1): the full declared background travels verbatim — policy
         # block included, S re-sourced fresh — so exactly one policy-leak
@@ -962,26 +1026,62 @@ def _eligible_blocks(scenario: Scenario, turn: ScenarioTurn,
     return blocks, fresh
 
 
+def _gold_position(scenario: Scenario, turn: ScenarioTurn) -> int | None:
+    """The 1-based position of *turn* among the scenario's gold-bearing
+    turns (the Fix, sr2-180/AC19); ``None`` when the turn declares no gold.
+    Located by identity first, then by equality over the scenario's own
+    turn sequence — a caller may hand a copy of a turn it published."""
+    if not tuple(turn.gold_answers):
+        return None
+    gold = gold_turns(scenario)
+    for position, candidate in enumerate(gold, start=1):
+        if candidate is turn:
+            return position
+    for position, candidate in enumerate(gold, start=1):
+        if candidate == turn:
+            return position
+    # A copy that is not in the scenario's sequence: rank it among the
+    # gold turns declaring the same answers.
+    same = [position for position, candidate in enumerate(gold, start=1)
+            if tuple(candidate.gold_answers) == tuple(turn.gold_answers)]
+    return same[0] if same else 1
+
+
 def _compile_and_score(scenario: Scenario, turn: ScenarioTurn,
                        run_index: int, turn_index: int,
                        blocks: Sequence[Block],
                        fresh: Sequence[str] = (),
                        publish_request_text: bool = False,
+                       gold_bearing: bool | None = None,
                        ) -> tuple[dict, float]:
     """Compile the delivered background for one turn through current
     product behavior, read it with the double and score all metrics.
+    ``gold_bearing`` is the row's gold identity — the caller passes it when
+    the turn handed here is a copy (r5b's silent-turn copies), whose gold
+    the scenario's own sequence cannot resolve; omitted, it derives from
+    the turn's declaration.
     Returns ``(observation, latency_seconds)``."""
     t0 = time.monotonic()
     carrier = compile_turn(turn, blocks, fresh)
     response = extraction_double(carrier)
     elapsed = time.monotonic() - t0
-    if not response:
-        # R16 pins a non-empty response text per record; an empty statement
-        # is a delivery bug — name it instead of publishing a blank.
+    # "The double stated nothing" fires only on a GOLD-BEARING turn (the
+    # Fix, sr2-180/AC19): a turn declaring no gold may legitimately state
+    # nothing, and its row publishes the silence.
+    gold_bearing = bool(tuple(turn.gold_answers))
+    if not response and gold_bearing:
+        # R16 pins a non-empty response text on a gold-bearing record; an
+        # empty statement there is a delivery bug — name it rather than
+        # publish a blank.
         raise AssertionError(
             f"{scenario.id} run {run_index} turn {turn_index}: the double "
             "stated nothing for a turn that declares gold answers"
         )
+    # The Fix's flag pair as a publication would derive it (the shared
+    # helper, not a copy): a row with no gold publishes 1 — "no gold, no
+    # error" (:func:`_published_correctness`), a row the means skip.
+    published_correct = (1.0 if not gold_bearing
+                         else correctness(turn, response))
 
     prompt_tokens, background_tokens = token_buckets(carrier)
     # The perfect reader states the most-recently-sourced value per key;
@@ -989,21 +1089,27 @@ def _compile_and_score(scenario: Scenario, turn: ScenarioTurn,
     # stale read and the published response marks it.
     published = (f"{_STALE_MARK} {response}"
                  if stale_current(turn, response) else response)
+    flags = {
+        "correct": published_correct,
+        "recall": recall(scenario, carrier),
+        "stale_current": stale_current(turn, response),
+        "policy_leak": policy_leak(scenario.agent_policy, carrier),
+        "irrelevant_context": irrelevant_context(carrier),
+        "hallucination": hallucination(carrier, published),
+    }
     observation = {
         "scenario_id": scenario.id,
         "run_index": run_index,
         "turn_index": turn_index,
+        # The Fix (sr2-180/AC19): the gold identity of every published row
+        # — ``gold_bearing`` bool, ``gold_position`` the 1-based rank among
+        # the scenario's gold-bearing turns (null when not gold-bearing).
+        "gold_bearing": gold_bearing,
+        "gold_position": _gold_position(scenario, turn),
         "prompt_tokens": int(prompt_tokens),
         "background_tokens": int(background_tokens),
         "response": published,
-        "flags": {
-            "correct": correctness(turn, response),
-            "recall": recall(scenario, carrier),
-            "stale_current": stale_current(turn, response),
-            "policy_leak": policy_leak(scenario.agent_policy, carrier),
-            "irrelevant_context": irrelevant_context(carrier),
-            "hallucination": hallucination(carrier, published),
-        },
+        "flags": flags,
     }
     if publish_request_text:
         # Artifact-level proof of what the arm's routing delivered (sr2-179:
@@ -1014,12 +1120,19 @@ def _compile_and_score(scenario: Scenario, turn: ScenarioTurn,
 
 
 def run_scenario_turn(scenario: Scenario, turn: ScenarioTurn, run_index: int,
-                      turn_index: int) -> tuple[dict, float]:
+                      turn_index: int,
+                      gold_bearing: bool | None = None) -> tuple[dict, float]:
     """Execute one retrieval turn under current full-history behavior and
-    score all metrics for it. Returns ``(observation, latency_seconds)``."""
+    score all metrics for it. Returns ``(observation, latency_seconds)``.
+
+    ``turn_index`` is the turn's absolute position within ``scenario.turns``
+    (the Fix, sr2-180/AC19) and every declared turn executes, not only the
+    gold-bearing ones; ``gold_bearing`` overrides the row's gold identity
+    for a caller that knows the sequence's gold (see
+    :func:`_compile_and_score`)."""
     blocks, fresh = _eligible_blocks(scenario, turn, run_index, turn_index)
     return _compile_and_score(scenario, turn, run_index, turn_index,
-                              blocks, fresh)
+                              blocks, fresh, gold_bearing=gold_bearing)
 
 
 def _mean(values: list[float]) -> float:
@@ -1029,16 +1142,26 @@ def _mean(values: list[float]) -> float:
 def _aggregate_metrics(observations: list[dict], pricing: dict) -> dict:
     """The nine Metric Contract aggregates over an observation stream — the
     single formula shared by the baseline, the candidate sweep and the FR40
-    run (each call site derives ``metrics.json`` from exactly this)."""
+    run (each call site derives ``metrics.json`` from exactly this).
+
+    sr2-180 / AC19 (the Fix): the correctness, recall and irrelevant-context
+    means run over the GOLD-BEARING rows only — a turn declaring no gold has
+    no gold to be answered, recalled or diluted. The event counts
+    (``stale_current``, ``policy_leak``, ``hallucination``) and the
+    token/cost totals stay over ALL published rows: a leak or a token spent
+    on a non-gold turn is real. A stream with zero gold-bearing rows
+    aggregates to zero rates without dividing by zero."""
     prompt_total = sum(o["prompt_tokens"] for o in observations)
     background_total = sum(o["background_tokens"] for o in observations)
+    gold_rows = [o for o in observations if o.get("gold_bearing")]
     return {
-        "correctness": _mean([float(o["flags"]["correct"]) for o in observations]),
-        "recall": _mean([float(o["flags"]["recall"]) for o in observations]),
+        "correctness": _mean([float(o["flags"]["correct"])
+                              for o in gold_rows]),
+        "recall": _mean([float(o["flags"]["recall"]) for o in gold_rows]),
         "stale_current": int(sum(o["flags"]["stale_current"] for o in observations)),
         "policy_leak": int(sum(o["flags"]["policy_leak"] for o in observations)),
         "irrelevant_context": _mean(
-            [float(o["flags"]["irrelevant_context"]) for o in observations]),
+            [float(o["flags"]["irrelevant_context"]) for o in gold_rows]),
         "hallucination": int(sum(o["flags"]["hallucination"] for o in observations)),
         "prompt_background_tokens": {"prompt": int(prompt_total),
                                      "background": int(background_total)},
@@ -1046,6 +1169,22 @@ def _aggregate_metrics(observations: list[dict], pricing: dict) -> dict:
         "latency": {"median": _LATENCY_PINNED_MEDIAN,
                     "p95": _LATENCY_PINNED_MEDIAN * _LATENCY_P95_RATIO},
     }
+
+
+def _fr40_full_history_delivery(scenario: Scenario) -> list[Block]:
+    """The baseline arm's FR40 background: every block the scenario
+    declares, in declaration order — what current full-history behavior
+    (``seed_session`` + ``turn``, nothing trimmed) hands the reference turn
+    when the episode's earlier turns are part of the transcript. The
+    candidate arm delivers the same material through its own index
+    (:func:`_fr40_delivery`); the baseline selects nothing — that is the
+    baseline's whole point, and it keeps the FR40 turn's gold reachable,
+    so the full turn set publishes without the double going silent on the
+    one gold-bearing turn."""
+    delivered: list[Block] = []
+    for turn in scenario.turns:
+        delivered.extend(_delivery(scenario, turn))
+    return delivered
 
 
 def run_baseline(output_root: Path | None = None) -> Path:
@@ -1098,13 +1237,32 @@ def run_baseline(output_root: Path | None = None) -> Path:
     observations: list[dict] = []
     runs_by_scenario: dict[str, list[list[float]]] = {}
     for scenario in CORPUS.values():
-        turns = gold_turns(scenario)
+        # The Fix (sr2-180/AC19): every corpus turn executes and publishes
+        # at its absolute position within ``scenario.turns`` — the
+        # identical turn set in both arms.
         timings = runs_by_scenario.setdefault(
             scenario.id, [[] for _ in range(RUNS_PER_SCENARIO)])
         for run_index in range(1, RUNS_PER_SCENARIO + 1):
-            for turn_index, turn in enumerate(turns, start=1):
-                observation, elapsed = run_scenario_turn(
-                    scenario, turn, run_index, turn_index)
+            # A turn with gold anywhere in the sequence is scored among the
+            # scenario's gold-bearing turns; a sequence declaring none
+            # publishes every row non-gold.
+            sequence_gold = bool(gold_turns(scenario))
+            for turn_index, turn in enumerate(scenario.turns, start=1):
+                gold_bearing = bool(tuple(turn.gold_answers)) or not sequence_gold
+                if scenario.id == _FR40 and turn_index == _FR40_REFERENCE_TURN:
+                    # The baseline's full history carries the episode's
+                    # earlier turns to the reference turn; the reference's
+                    # own declared blocks travel as the fresh copy of that
+                    # history.
+                    observation, elapsed = _compile_and_score(
+                        scenario, turn, run_index, turn_index,
+                        _fr40_full_history_delivery(scenario),
+                        tuple(b.text for b in _delivery(scenario, turn)),
+                        gold_bearing=gold_bearing)
+                else:
+                    observation, elapsed = run_scenario_turn(
+                        scenario, turn, run_index, turn_index,
+                        gold_bearing=gold_bearing)
                 observations.append(observation)
                 timings[run_index - 1].append(elapsed)
 
@@ -1505,6 +1663,10 @@ def _run_fr40_scenario(scenario: Scenario, candidate_id: str,
                if "Postgres" in (t.meta or {}).get("question", "")}
     timings: list[list[float]] = [[] for _ in range(RUNS_PER_SCENARIO)]
     records = _fr40_records(scenario)
+    # The Fix (sr2-180/AC19): the run's gold identity derives from the
+    # scenario's declaration — a sequence with no gold-bearing turn marks
+    # none of its rows gold.
+    sequence_gold = bool(gold_turns(scenario))
     # One fresh candidate index per repetition (sr2-177), so every scored
     # run starts from the same appended set exactly once. Warm state that
     # costs nothing to keep travels outside the index: the embedding
@@ -1531,6 +1693,15 @@ def _run_fr40_scenario(scenario: Scenario, candidate_id: str,
             carrier = compile_turn(turn, delivered)
             response = extraction_double(carrier)
             timings[run_index - 1].append(time.monotonic() - t0)
+            # Only a GOLD-BEARING turn must state something (the Fix,
+            # sr2-180/AC19); a non-gold turn (e.g. the finishing turn) may
+            # legitimately state nothing and its silent row publishes.
+            if not response and tuple(turn.gold_answers):
+                raise AssertionError(
+                    f"{scenario.id} run {run_index} turn {turn_index}: the "
+                    "double stated nothing for a turn that declares gold "
+                    "answers"
+                )
             prompt_tokens, background_tokens = token_buckets(carrier)
             published = (f"{_STALE_MARK} {response}"
                          if stale_current(turn, response) else response)
@@ -1549,8 +1720,18 @@ def _run_fr40_scenario(scenario: Scenario, candidate_id: str,
                 "response": published,
                 "judge_decision": decision,
                 "request_text": request_text(carrier),
+                # The Fix (sr2-180/AC19): gold identity on every published
+                # row; ``turn_index`` above is already the absolute
+                # position within ``scenario.turns`` (this loop enumerates
+                # all seven turns). A sequence declaring no gold publishes
+                # every row non-gold.
+                "gold_bearing": (bool(tuple(turn.gold_answers))
+                                 or not sequence_gold),
+                "gold_position": (_gold_position(scenario, turn)
+                                  if sequence_gold else None),
                 "flags": {
-                    "correct": correctness(turn, response),
+                    "correct": (1.0 if not tuple(turn.gold_answers)
+                                else correctness(turn, response)),
                     "recall": recall(scenario, carrier),
                     "stale_current": stale_current(turn, response),
                     "policy_leak": policy_leak(scenario.agent_policy, carrier),
@@ -1756,7 +1937,8 @@ def _blocks_from_hits(hits: Sequence, token_budget: int) -> list[Block]:
 
 def _candidate_sweep_turn(scenario: Scenario, turn: ScenarioTurn,
                           run_index: int, turn_index: int,
-                          candidate_id: str) -> dict:
+                          candidate_id: str,
+                          gold_bearing: bool | None = None) -> dict:
     """Execute one FR31-sweep retrieval turn under the selected candidate:
     the plan's eligible blocks go through the candidate's index (store,
     search on the turn's question, deliver by rank within budget), then the
@@ -1786,7 +1968,7 @@ def _candidate_sweep_turn(scenario: Scenario, turn: ScenarioTurn,
             _LOOP.run_until_complete(index.close())
     observation, _elapsed = _compile_and_score(
         scenario, turn, run_index, turn_index, delivered, fresh,
-        publish_request_text=True)
+        publish_request_text=True, gold_bearing=gold_bearing)
     return observation
 
 
@@ -1829,18 +2011,26 @@ def run_candidate(candidate_id: str, output_root: Path) -> Path:
                                     for line in fh if line.strip())
             runs_by_scenario[scenario.id] = fr40_timings
             continue
-        turns = gold_turns(scenario)
+        # The Fix (sr2-180/AC19): the candidate sweep executes and publishes
+        # every corpus turn at its absolute position — the identical turn
+        # set the baseline arm publishes (AC19 "identical inputs").
         timings = runs_by_scenario.setdefault(
             scenario.id, [[] for _ in range(RUNS_PER_SCENARIO)])
         for run_index in range(1, RUNS_PER_SCENARIO + 1):
-            for turn_index, turn in enumerate(turns, start=1):
+            # A turn with gold anywhere in the sequence is scored among the
+            # scenario's gold-bearing turns; a sequence declaring none
+            # publishes every row non-gold.
+            sequence_gold = bool(gold_turns(scenario))
+            for turn_index, turn in enumerate(scenario.turns, start=1):
                 # The measured span wraps the whole index-routed turn
                 # (append, search, delivery, compile, double, scoring) —
                 # the selecting work the FR21 tie-breaker compares (sr2-181);
                 # run 1's warm-up is discarded by build_latency_document.
                 t0 = time.monotonic()
                 observations.append(_candidate_sweep_turn(
-                    scenario, turn, run_index, turn_index, candidate_id))
+                    scenario, turn, run_index, turn_index, candidate_id,
+                    gold_bearing=(bool(tuple(turn.gold_answers))
+                                  or not sequence_gold)))
                 timings[run_index - 1].append(time.monotonic() - t0)
 
     metrics = _aggregate_metrics(observations, pricing)
@@ -1864,11 +2054,13 @@ def run_candidate(candidate_id: str, output_root: Path) -> Path:
 
 def _fr40_closed_residency(observations: list[dict]) -> int:
     """The ``closed_residency`` of an observation stream (A's verbatim-turn
-    tokens delivered after the close turn), derived from the per-turn
+    tokens delivered after the close turn): the per-turn
     ``flags.closed_residency`` the FR40 run publishes on its own
-    observations — never a literal. Scenarios without a close turn carry no
-    FR40 observations and contribute nothing, so a whole-corpus stream
-    yields exactly the FR40 value."""
+    observations, summed over every FR40 row — non-gold rows included, the
+    Fix's rule that residency stays over ALL published rows — and never a
+    literal. Scenarios without a close turn carry no FR40 observations and
+    contribute nothing, so a whole-corpus stream yields exactly the FR40
+    value; an FR40 record predating the flag counts as 0."""
     return int(sum(int((o.get("flags") or {}).get("closed_residency", 0))
                    for o in observations
                    if o.get("scenario_id") == _FR40))
@@ -1899,12 +2091,20 @@ def run_scenario_candidate(scenario: Scenario, candidate_id: str,
         scenario.id: [[] for _ in range(RUNS_PER_SCENARIO)]}
     timings = runs_by_scenario[scenario.id]
     for run_index in range(1, RUNS_PER_SCENARIO + 1):
-        for turn_index, turn in enumerate(gold_turns(scenario), start=1):
+        # The Fix (sr2-180/AC19): every declared turn executes and publishes
+        # at its absolute position within ``scenario.turns``. A turn with
+        # gold anywhere in the sequence is scored among the scenario's
+        # gold-bearing turns; a sequence declaring none publishes every row
+        # non-gold (con-r5's zero-gold copy).
+        sequence_gold = bool(gold_turns(scenario))
+        for turn_index, turn in enumerate(scenario.turns, start=1):
             # Measured span of the index-routed turn (sr2-181), same
             # methodology as ``run_candidate``'s sweep loop.
             t0 = time.monotonic()
             observations.append(_candidate_sweep_turn(
-                scenario, turn, run_index, turn_index, candidate_id))
+                scenario, turn, run_index, turn_index, candidate_id,
+                gold_bearing=(bool(tuple(turn.gold_answers))
+                              or not sequence_gold)))
             timings[run_index - 1].append(time.monotonic() - t0)
     metrics = _aggregate_metrics(observations, pricing)
     # A non-FR40 scenario stream holds no close turn, so the derivation
