@@ -1243,12 +1243,13 @@ def run_baseline(output_root: Path | None = None) -> Path:
         timings = runs_by_scenario.setdefault(
             scenario.id, [[] for _ in range(RUNS_PER_SCENARIO)])
         for run_index in range(1, RUNS_PER_SCENARIO + 1):
-            # A turn with gold anywhere in the sequence is scored among the
-            # scenario's gold-bearing turns; a sequence declaring none
-            # publishes every row non-gold.
+            # The row's gold identity is the AND of the turn's own
+            # declaration and the sequence's (sr2-180/AC19): a sequence
+            # declaring no gold publishes every row non-gold, and a lone
+            # non-gold turn in a gold sequence publishes non-gold too.
             sequence_gold = bool(gold_turns(scenario))
             for turn_index, turn in enumerate(scenario.turns, start=1):
-                gold_bearing = bool(tuple(turn.gold_answers)) or not sequence_gold
+                gold_bearing = bool(tuple(turn.gold_answers)) and sequence_gold
                 if scenario.id == _FR40 and turn_index == _FR40_REFERENCE_TURN:
                     # The baseline's full history carries the episode's
                     # earlier turns to the reference turn; the reference's
@@ -1726,7 +1727,7 @@ def _run_fr40_scenario(scenario: Scenario, candidate_id: str,
                 # all seven turns). A sequence declaring no gold publishes
                 # every row non-gold.
                 "gold_bearing": (bool(tuple(turn.gold_answers))
-                                 or not sequence_gold),
+                                 and sequence_gold),
                 "gold_position": (_gold_position(scenario, turn)
                                   if sequence_gold else None),
                 "flags": {
@@ -2017,9 +2018,10 @@ def run_candidate(candidate_id: str, output_root: Path) -> Path:
         timings = runs_by_scenario.setdefault(
             scenario.id, [[] for _ in range(RUNS_PER_SCENARIO)])
         for run_index in range(1, RUNS_PER_SCENARIO + 1):
-            # A turn with gold anywhere in the sequence is scored among the
-            # scenario's gold-bearing turns; a sequence declaring none
-            # publishes every row non-gold.
+            # The row's gold identity is the AND of the turn's own
+            # declaration and the sequence's (sr2-180/AC19): a sequence
+            # declaring no gold publishes every row non-gold, and a lone
+            # non-gold turn in a gold sequence publishes non-gold too.
             sequence_gold = bool(gold_turns(scenario))
             for turn_index, turn in enumerate(scenario.turns, start=1):
                 # The measured span wraps the whole index-routed turn
@@ -2030,7 +2032,7 @@ def run_candidate(candidate_id: str, output_root: Path) -> Path:
                 observations.append(_candidate_sweep_turn(
                     scenario, turn, run_index, turn_index, candidate_id,
                     gold_bearing=(bool(tuple(turn.gold_answers))
-                                  or not sequence_gold)))
+                                  and sequence_gold)))
                 timings[run_index - 1].append(time.monotonic() - t0)
 
     metrics = _aggregate_metrics(observations, pricing)
@@ -2092,10 +2094,11 @@ def run_scenario_candidate(scenario: Scenario, candidate_id: str,
     timings = runs_by_scenario[scenario.id]
     for run_index in range(1, RUNS_PER_SCENARIO + 1):
         # The Fix (sr2-180/AC19): every declared turn executes and publishes
-        # at its absolute position within ``scenario.turns``. A turn with
-        # gold anywhere in the sequence is scored among the scenario's
-        # gold-bearing turns; a sequence declaring none publishes every row
-        # non-gold (con-r5's zero-gold copy).
+        # at its absolute position within ``scenario.turns``. The row's gold
+        # identity is the AND of the turn's own declaration and the
+        # sequence's: a sequence declaring no gold publishes every row
+        # non-gold (con-r5's zero-gold copy), and a lone non-gold turn in a
+        # gold sequence publishes non-gold too.
         sequence_gold = bool(gold_turns(scenario))
         for turn_index, turn in enumerate(scenario.turns, start=1):
             # Measured span of the index-routed turn (sr2-181), same
@@ -2104,7 +2107,7 @@ def run_scenario_candidate(scenario: Scenario, candidate_id: str,
             observations.append(_candidate_sweep_turn(
                 scenario, turn, run_index, turn_index, candidate_id,
                 gold_bearing=(bool(tuple(turn.gold_answers))
-                              or not sequence_gold)))
+                              and sequence_gold)))
             timings[run_index - 1].append(time.monotonic() - t0)
     metrics = _aggregate_metrics(observations, pricing)
     # A non-FR40 scenario stream holds no close turn, so the derivation

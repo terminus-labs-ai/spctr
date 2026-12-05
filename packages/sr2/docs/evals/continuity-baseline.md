@@ -101,6 +101,34 @@ The single incorrect observation is the stale read in
 delivery carries P (the policy-tagged string), which is the single
 policy-leak event. Every other observation states the current gold value.
 
+## Observation rows: gold identity (sr2-180 / AC19)
+
+Both arms — the baseline (`run_baseline`) and the candidate sweep
+(`run_candidate`, per scenario `run_scenario_candidate`) — publish
+**every** corpus turn, not only the gold-bearing ones: each row carries
+`gold_bearing` (bool), `gold_position` (the 1-based rank among the
+scenario's gold-bearing turns, `null` on non-gold rows) and
+`turn_index` (the turn's absolute position within `scenario.turns`). The
+row's gold identity is the AND of the turn's own declaration and the
+sequence's: a turn publishes gold-bearing only when it declares gold
+answers AND the scenario declares gold somewhere — a sequence declaring
+no gold publishes every row non-gold (the con-r5 zero-gold copy), and a
+lone non-gold turn inside a gold-bearing sequence (e.g. the FR40
+finishing turn) publishes non-gold as well. A gold-bearing turn that
+states nothing still fails the harness (`_compile_and_score`'s
+"the double stated nothing" assertion); a non-gold turn stating nothing
+is legitimate and its silent row publishes.
+
+### Aggregate scope by metric
+
+- `correctness`, `recall`, `irrelevant_context`: mean over the **gold-bearing rows only** — a turn declaring no gold has no gold to be answered, recalled or diluted; a stream with zero gold-bearing rows aggregates to zero rates without dividing by zero.
+- `stale_current`, `policy_leak`, `hallucination` (event counts) and the `prompt_background_tokens` / `cost` totals: over **all published rows** — a leak or a token spent on a non-gold turn is real.
+- `closed_residency`: the FR40-scoped flag sum (A's verbatim-turn tokens delivered after the FR40 close turn, per-turn `flags.closed_residency` summed over the FR40 rows, non-gold rows included, never a literal) — defined only for the FR40 scenario; for the sweep it is 0.
+
+The tables above are the committed pre-Fix publication (60 rows, every
+row gold-bearing, so the gold-only means coincide with the all-row
+means); they are retained as the published run of record.
+
 ## Latency disclosure: pinned constants in `metrics.json`, measured wall clock in `latency.json`
 
 The published `latency.median` = 0.02 and `latency.p95` = 0.03 are
