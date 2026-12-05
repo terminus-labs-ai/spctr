@@ -1334,13 +1334,17 @@ def test_ac19_con_r1b_candidate_and_baseline_publish_identical_fr40_turn_set(tmp
         _require(isinstance(o["gold_bearing"], bool),
                  f"gold_bearing must be a bool; got {o['gold_bearing']!r}")
 
+    def _key_sort(t: tuple) -> tuple:
+        # Total ordering: a null gold_position sorts before any int.
+        return (t[0], t[1], (t[2] is None, t[2] if t[2] is not None else 0))
+
     def _keys(rows: list[dict]) -> set:
         return {(r["scenario_id"], r["run_index"], r["gold_position"])
                 for r in rows}
 
     _require(_keys(cand) == _keys(base),
              "con-r1b: the arms score different turn sets for the scenario; "
-             f"baseline {sorted(_keys(base))}, candidate {sorted(_keys(cand))}")
+             f"baseline {sorted(_keys(base), key=lambda t: _key_sort(t))}, candidate {sorted(_keys(cand), key=lambda t: _key_sort(t))}")
     for rows, arm in ((cand, "candidate"), (base, "baseline")):
         for run_index in range(1, 6):
             turns = sorted(r["turn_index"] for r in rows

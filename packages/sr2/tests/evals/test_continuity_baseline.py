@@ -1222,6 +1222,20 @@ def _scored_key_set(records: list[dict]) -> set:
             for o in records}
 
 
+def _null_safe_key(repr_str: str) -> tuple:
+    """Total ordering over ``repr((scenario_id, run_index, gold_position))``
+    strings: a null ``gold_position`` sorts before any int, so the message
+    sort never hits ``TypeError: '<' not supported between
+    instances of 'int' and 'NoneType'``."""
+    m = re.match(r"^\('([^']*)', (\d+), (.*)\)$", repr_str)
+    if not m:
+        return (repr_str, 0, 0)
+    sid, run, pos = m.group(1), int(m.group(2)), m.group(3)
+    if pos == "None":
+        return (sid, run, (True, 0))
+    return (sid, run, (False, int(pos)))
+
+
 def test_ac19_r1_both_arms_score_the_identical_turn_set(tmp_path):
     """con-r1: per scenario and run, the scored key set
     ``(scenario_id, run_index, gold_position)`` is identical across arms,
@@ -1247,8 +1261,8 @@ def test_ac19_r1_both_arms_score_the_identical_turn_set(tmp_path):
     cand_keys = _scored_key_set(candidate)
     assert base_keys == cand_keys, (
         "con-r1: the arms score different turn sets; only in baseline: "
-        f"{sorted(map(repr, base_keys - cand_keys))[:6]}, only in candidate: "
-        f"{sorted(map(repr, cand_keys - base_keys))[:6]}"
+        f"{sorted(map(repr, base_keys - cand_keys), key=_null_safe_key)[:6]}, only in candidate: "
+        f"{sorted(map(repr, cand_keys - base_keys), key=_null_safe_key)[:6]}"
     )
     # The absolute-index identity, per scenario and run, in both arms:
     # the published turn indices are exactly the positions 1..len(turns).
@@ -1369,19 +1383,22 @@ def test_ac19_r4_non_gold_rows_excluded_from_means_counted_in_totals(tmp_path):
     ``closed_residency``."""
     pricing = crunner.load_pricing()
     records = [
-        {"run_index": 1, "turn_index": 1, "prompt_tokens": 10,
+        {"run_index": 1, "turn_index": 1, "scenario_id": FR40_ID,
+         "prompt_tokens": 10,
          "background_tokens": 100,
          "flags": {"correct": 1.0, "recall": 1.0, "stale_current": 0,
                    "policy_leak": 0, "irrelevant_context": 0.0,
                    "hallucination": 0, "closed_residency": 0},
          "gold_bearing": True, "gold_position": 1},
-        {"run_index": 1, "turn_index": 2, "prompt_tokens": 20,
+        {"run_index": 1, "turn_index": 2, "scenario_id": FR40_ID,
+         "prompt_tokens": 20,
          "background_tokens": 200,
          "flags": {"correct": 0.0, "recall": 0.0, "stale_current": 1,
                    "policy_leak": 1, "irrelevant_context": 0.5,
                    "hallucination": 1, "closed_residency": 7},
          "gold_bearing": False, "gold_position": None},
-        {"run_index": 1, "turn_index": 3, "prompt_tokens": 30,
+        {"run_index": 1, "turn_index": 3, "scenario_id": FR40_ID,
+         "prompt_tokens": 30,
          "background_tokens": 300,
          "flags": {"correct": 1.0, "recall": 0.5, "stale_current": 0,
                    "policy_leak": 0, "irrelevant_context": 1.0,
