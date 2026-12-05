@@ -120,7 +120,10 @@ BINDING COMPOSITION FIXTURE (the full-run numbers rows R16/R17 assert)
   stale-current and policy-leak events, and every double answer but the
   single stale read states the current gold value):
   ``correctness == (N - 1) / N`` (N = number of observation records, the
-  one incorrect observation being the stale read),
+  one incorrect observation being the stale read; sr2-180/AC19 retarget:
+  N is the number of GOLD-BEARING observation records — equal to the
+  record count on this corpus until a candidate arm publishes non-gold
+  rows, and retargeted in R17 below),
   ``stale_current == 1``, ``policy_leak == 1``,
   ``hallucination == 0``, ``cost > 0``.
 
@@ -158,10 +161,30 @@ each numeric or boolean).
 ``irrelevant_context``, ``hallucination``, ``prompt_background_tokens``
 (object with ``prompt`` and ``background`` ints), ``cost`` (number),
 ``latency`` (object with ``median`` and ``p95`` numbers).
+
+sr2-180 / AC19 — identical turn sets and gold-bearing scoring
+=============================================================
+
+Case-table rows con-r1 … con-r6 (unit layer) pin the Fix: both arms
+(baseline and every candidate) execute and publish every corpus turn;
+``turn_index`` is the absolute position within ``scenario.turns`` in both
+arms; every observation gains ``gold_bearing`` (bool) and
+``gold_position`` (int, null when not gold-bearing — the 1-based position
+of that turn among the scenario's gold-bearing turns); the correctness,
+recall and irrelevant-context means are taken over the gold-bearing rows
+only, while the event counts (``stale_current``, ``policy_leak``,
+``hallucination``) and the token/cost totals — and ``closed_residency`` —
+stay over all published rows; an aggregation with zero gold-bearing rows
+must not divide by zero; and a non-gold turn may legitimately state
+nothing, so "the double stated nothing" fires only on gold-bearing turns.
+Retargeted frozen row: R17 (the correctness aggregate is now the mean
+over gold-bearing rows — numerically unchanged on this corpus, since the
+sole incorrect observation is gold-bearing and retargeted here).
 """
 
 from __future__ import annotations
 
+import dataclasses as cdataclasses
 import hashlib
 import json
 import re
@@ -172,6 +195,7 @@ from pathlib import Path
 
 import pytest
 
+from evals.continuity import candidates as ccands
 from evals.continuity import models as cmodels
 from evals.continuity import runner as crunner
 from evals.continuity import scenarios as cscenarios
@@ -973,13 +997,25 @@ def test_r17_metrics_json_holds_the_nine_aggregates(tmp_path):
     # superseded value present in context (the stale read — its correctness
     # is 0); every other turn states the current gold value; exactly one
     # policy-leak event exists in the fixed corpus; grounding holds.
+    #
+    # sr2-180 / AC19 retarget (case row r6): the correctness aggregate is
+    # the mean over the GOLD-BEARING rows, not over all observation
+    # records. Retargeted numerically unchanged on this corpus — the sole
+    # incorrect observation is gold-bearing and every published non-gold
+    # row is an FR40 turn — so a pinned numeric moves only where the
+    # gold-bearing rule genuinely moves it.
     obs = _read_jsonl(run_dir / "observations.jsonl")
-    n_obs = len(obs)
+    gold_rows = [o for o in obs if o.get("gold_bearing") is True]
+    n_gold = len(gold_rows)
+    assert n_gold > 0, (
+        "R17/sr2-180: the baseline must publish gold-bearing observations "
+        "with a boolean gold_bearing on every row"
+    )
     incorrect = [o for o in obs if not o["flags"]["correct"]]
     stale_obs = [o for o in obs if o["flags"]["stale_current"]]
     assert len(incorrect) == 1, (
         f"R17: exactly one observation must have flags.correct == 0; "
-        f"got {len(incorrect)} of {n_obs} incorrect"
+        f"got {len(incorrect)} of {len(obs)} incorrect"
     )
     assert incorrect[0]["scenario_id"] == stale_obs[0]["scenario_id"] and (
         incorrect[0]["run_index"], incorrect[0]["turn_index"]
@@ -988,9 +1024,12 @@ def test_r17_metrics_json_holds_the_nine_aggregates(tmp_path):
         f"flags.stale_current == 1; incorrect {incorrect[0]!r}, "
         f"stale {stale_obs[0]!r}"
     )
-    assert metrics["correctness"] == pytest.approx((n_obs - 1) / n_obs), (
-        f"R17: correctness aggregate must be (N-1)/N over {n_obs} "
-        f"observation records, got {metrics['correctness']!r}"
+    assert incorrect[0].get("gold_bearing") is True, (
+        f"R17/sr2-180: the stale read is a gold-bearing turn; got {incorrect[0]!r}"
+    )
+    assert metrics["correctness"] == pytest.approx((n_gold - 1) / n_gold), (
+        f"R17 (retargeted): correctness aggregate must be (N-1)/N over the "
+        f"{n_gold} gold-bearing observation records, got {metrics['correctness']!r}"
     )
     assert metrics["stale_current"] == 1, (
         "R17: exactly one turn states a superseded value present in context; "
@@ -1120,3 +1159,372 @@ async def test_r20_baseline_compiles_full_history_after_n_turns_and_product_unto
         "R20: product packages must remain unmodified by the baseline; "
         f"git reports: {proc.stdout!r}"
     )
+
+
+# ===========================================================================
+# sr2-180 / AC19 — identical turn sets and gold-bearing scoring
+# (case rows con-r1 … con-r5; con-r6 is the retargeted frozen R17 above).
+# ===========================================================================
+
+#: The FR40 paraphrase-return scenario (seven absolute turns; one gold-
+#: bearing reference turn).
+FR40_ID = "episode_close_paraphrase_return"
+
+#: One named registry candidate — the candidate arm for the row con-r1
+#: identity check. The runner's sweep path is identical across the four
+#: registry candidates, so one named arm transcribes the row; every arm
+#: is covered by the sibling AC27 cage's per-candidate rows.
+CANDIDATE_ID = "structured"
+
+
+def _r5b_quiet_double(carrier):
+    """A quiet-turn double: on the two marker blocks below it genuinely
+    states nothing; every other input delegates to the runner's own
+    module-global ``extraction_double`` — which the test patches, so the
+    substitution follows the patch and cannot leak elsewhere."""
+    text = crunner.request_text(carrier)
+    if "ac19r5b-silent-nongold" in text or "ac19r5b-silent-gold" in text:
+        return ""
+    return crunner.extraction_double(carrier)
+
+
+def _run_candidate_arm(arm_root: Path) -> Path:
+    """Candidate arm under the loopback-only network guard (the same
+    convention as the sibling continuity cages: the embedding replay may
+    touch loopback, nothing may leave the machine)."""
+    real = (socket.socket, socket.create_connection, socket.getaddrinfo)
+
+    def _guarded_connection(address, *a, **k):
+        host = address[0] if isinstance(address, tuple) else address
+        if not re.search(r"(127\.0\.0\.\.|::1|localhost)", str(host), re.I):
+            raise OSError(f"network access disabled (attempted {host!r})")
+        return real[1](address, *a, **k)
+
+    socket.create_connection = _guarded_connection  # type: ignore[assignment]
+    try:
+        return Path(crunner.run_candidate(CANDIDATE_ID, arm_root))
+    finally:
+        (socket.socket, socket.create_connection,
+         socket.getaddrinfo) = real
+
+
+def _scored_key_set(records: list[dict]) -> set:
+    """The scored key set of an observation stream, per the row:
+    ``(scenario_id, run_index, gold_position)``."""
+    return {(o["scenario_id"], o["run_index"], o["gold_position"])
+            for o in records}
+
+
+def test_ac19_r1_both_arms_score_the_identical_turn_set(tmp_path):
+    """con-r1: per scenario and run, the scored key set
+    ``(scenario_id, run_index, gold_position)`` is identical across arms,
+    and ``turn_index`` is the absolute position within ``scenario.turns``
+    in both arms (the Fix pins both identities; the bead's key names the
+    gold position)."""
+    baseline_dir = Path(crunner.run_baseline(output_root=tmp_path / "base"))
+    candidate_dir = _run_candidate_arm(tmp_path / "cand")
+    baseline = _read_jsonl(baseline_dir / "observations.jsonl")
+    candidate = _read_jsonl(candidate_dir / "observations.jsonl")
+    assert baseline and candidate, (
+        "con-r1: both arms must publish observations "
+        f"(baseline {len(baseline)}, candidate {len(candidate)})"
+    )
+    for o in baseline + candidate:
+        assert "gold_position" in o, (
+            f"con-r1: observation lacks the published gold_position: {o!r}"
+        )
+        assert "gold_bearing" in o, (
+            f"con-r1: observation lacks the published gold_bearing: {o!r}"
+        )
+    base_keys = _scored_key_set(baseline)
+    cand_keys = _scored_key_set(candidate)
+    assert base_keys == cand_keys, (
+        "con-r1: the arms score different turn sets; only in baseline: "
+        f"{sorted(map(repr, base_keys - cand_keys))[:6]}, only in candidate: "
+        f"{sorted(map(repr, cand_keys - base_keys))[:6]}"
+    )
+    # The absolute-index identity, per scenario and run, in both arms:
+    # the published turn indices are exactly the positions 1..len(turns).
+    per_arm = ((baseline, "baseline"), (candidate, "candidate"))
+    for sid, scenario in cscenarios.CORPUS.items():
+        n = len(scenario.turns)
+        for arm, records in per_arm:
+            for run in range(1, crunner.RUNS_PER_SCENARIO + 1):
+                turns = sorted(o["turn_index"] for o in records
+                               if o["scenario_id"] == sid
+                               and o["run_index"] == run)
+                assert turns == list(range(1, n + 1)), (
+                    f"con-r1: {arm} arm {sid!r} run {run} must publish the "
+                    f"absolute positions 1..{n} as turn_index; got {turns}"
+                )
+
+
+def test_ac19_r2_baseline_publishes_fr40_turn_four_absolute_index_and_gold_position(tmp_path):
+    """con-r2: the baseline FR40 publishes the finishing turn (position 4
+    in ``scenario.turns``) with ``turn_index == 4`` — the published row
+    carries the absolute index — and publishes its gold fields with the
+    Fix's types (the finishing turn declares no gold: gold_bearing
+    False, gold_position null). Null-safe reads: RED pre-implementation."""
+    scenario = cscenarios.CORPUS[FR40_ID]
+    turn4 = scenario.turns[3]
+    run_dir = Path(crunner.run_baseline(output_root=tmp_path))
+    obs = _read_jsonl(run_dir / "observations.jsonl")
+    rows = [o for o in obs if o["scenario_id"] == FR40_ID]
+    assert rows, (
+        f"con-r2: the baseline publishes no {FR40_ID!r} observations "
+        f"(scenarios: {sorted({o['scenario_id'] for o in obs})})"
+    )
+    assert all(turn4.meta.get("question", "") not in str(o.get("response", ""))
+               for o in rows), (
+        "con-r2: no published baseline FR40 row may carry the finishing "
+        "turn's own text — the row below must come from the absolute turn "
+        "index, not from matching a published response"
+    )
+    assert sum(1 for o in rows if o["turn_index"] == 4) >= 1, (
+        f"con-r2: the baseline must publish the finishing turn with the "
+        f"absolute turn_index 4; saw turn indices "
+        f"{sorted({o['turn_index'] for o in rows})}"
+    )
+    # The published row carries the absolute index, and its gold fields
+    # are published with the Fix's types: this finishing turn declares
+    # no gold answers, so its gold position is null.
+    row = next(o for o in rows if o["turn_index"] == 4)
+    assert row["gold_bearing"] is False, (
+        f"con-r2: the finishing turn declares no gold answers; its row "
+        f"must publish gold_bearing False: {row!r}"
+    )
+    assert row["gold_position"] is None, (
+        f"con-r2: gold_position is null when the row is not gold-bearing: "
+        f"{row!r}"
+    )
+
+
+def test_ac19_r3_candidate_fr40_run_publishes_seven_rows_exactly_one_gold_bearing(tmp_path):
+    """con-r3: a candidate FR40 run publishes 7 rows per run, exactly 1
+    gold-bearing — and its correctness mean is over that 1 row."""
+    candidate_dir = _run_candidate_arm(tmp_path / "cand")
+    obs = _read_jsonl(candidate_dir / "observations.jsonl")
+    fr40 = [o for o in obs if o["scenario_id"] == FR40_ID]
+    assert fr40, (
+        f"con-r3: the candidate run publishes no {FR40_ID!r} observations"
+    )
+    for run_index in range(1, crunner.RUNS_PER_SCENARIO + 1):
+        rows = sorted((o for o in fr40 if o["run_index"] == run_index),
+                      key=lambda o: o["turn_index"])
+        assert [o["turn_index"] for o in rows] == list(range(1, 8)), (
+            f"con-r3: candidate run {run_index} must publish the seven "
+            f"absolute turns 1..7; got {[o['turn_index'] for o in rows]}"
+        )
+        golds = [o for o in rows if o["gold_bearing"] is True]
+        assert len(golds) == 1, (
+            f"con-r3: candidate run {run_index} must hold exactly 1 "
+            f"gold-bearing FR40 row; got {len(golds)} "
+            f"(turns {[o['turn_index'] for o in golds]})"
+        )
+        assert sum(1 for o in rows if o["gold_bearing"] is False) == 6, (
+            f"con-r3: the other six FR40 rows of run {run_index} must be "
+            "published as non-gold-bearing (bool False)"
+        )
+        assert golds[0]["flags"]["correct"] in (0.0, 1.0), (
+            f"con-r3: the single gold-bearing row must carry the 0/1 "
+            f"correctness flag; got {golds[0]['flags']['correct']!r}"
+        )
+    # "its correctness mean is over that 1 row", shown through the
+    # shared aggregate: on the run's published per-run slice, the
+    # aggregate's correctness equals the single gold row's flag while
+    # the token totals cover all seven published rows.
+    pricing = crunner.load_pricing()
+    for run_index in range(1, crunner.RUNS_PER_SCENARIO + 1):
+        rows = [o for o in fr40 if o["run_index"] == run_index]
+        gold_row = next(o for o in rows if o["gold_bearing"])
+        m = crunner._aggregate_metrics(rows, pricing)
+        assert m["correctness"] == pytest.approx(gold_row["flags"]["correct"]), (
+            f"con-r3: run {run_index}'s correctness mean must be over its "
+            f"1 gold-bearing row; got {m['correctness']!r} vs "
+            f"{gold_row['flags']['correct']!r}"
+        )
+        assert m["prompt_background_tokens"]["background"] == sum(
+            o["background_tokens"] for o in rows), (
+            f"con-r3: run {run_index}'s token totals must cover all "
+            "published rows"
+        )
+    assert gold_row["flags"]["correct"] in (0.0, 1.0)
+    assert (isinstance(gold_row["turn_index"], int)
+            and gold_row["turn_index"] == 7), (
+        f"con-r3: the single gold-bearing FR40 turn is the reference turn "
+        f"(absolute index 7); got {gold_row['turn_index']!r}"
+    )
+
+
+def test_ac19_r4_non_gold_rows_excluded_from_means_counted_in_totals(tmp_path):
+    """con-r4: non-gold rows are excluded from the correctness, recall and
+    irrelevant-context means, yet still counted in the token totals and
+    ``closed_residency``."""
+    pricing = crunner.load_pricing()
+    records = [
+        {"run_index": 1, "turn_index": 1, "prompt_tokens": 10,
+         "background_tokens": 100,
+         "flags": {"correct": 1.0, "recall": 1.0, "stale_current": 0,
+                   "policy_leak": 0, "irrelevant_context": 0.0,
+                   "hallucination": 0, "closed_residency": 0},
+         "gold_bearing": True, "gold_position": 1},
+        {"run_index": 1, "turn_index": 2, "prompt_tokens": 20,
+         "background_tokens": 200,
+         "flags": {"correct": 0.0, "recall": 0.0, "stale_current": 1,
+                   "policy_leak": 1, "irrelevant_context": 0.5,
+                   "hallucination": 1, "closed_residency": 7},
+         "gold_bearing": False, "gold_position": None},
+        {"run_index": 1, "turn_index": 3, "prompt_tokens": 30,
+         "background_tokens": 300,
+         "flags": {"correct": 1.0, "recall": 0.5, "stale_current": 0,
+                   "policy_leak": 0, "irrelevant_context": 1.0,
+                   "hallucination": 0, "closed_residency": 3},
+         "gold_bearing": True, "gold_position": 2},
+    ]
+    m = crunner._aggregate_metrics(records, pricing)
+    # Means over the two gold-bearing rows only…
+    assert m["correctness"] == pytest.approx(1.0), (
+        f"con-r4: correctness must be the mean over gold rows (1.0, 1.0); "
+        f"got {m['correctness']!r}"
+    )
+    assert m["recall"] == pytest.approx(0.75), (
+        f"con-r4: recall must be the mean over gold rows (1.0, 0.5) → 0.75; "
+        f"got {m['recall']!r}"
+    )
+    assert m["irrelevant_context"] == pytest.approx(0.5), (
+        f"con-r4: irrelevant-context must be the mean over gold rows "
+        f"(0.0, 1.0) → 0.5; got {m['irrelevant_context']!r}"
+    )
+    # …while event counts and token/cost totals stay over all published rows.
+    assert m["stale_current"] == 1, (
+        f"con-r4: stale_current counts all published rows; got {m['stale_current']!r}"
+    )
+    assert m["policy_leak"] == 1, (
+        f"con-r4: policy_leak counts all published rows; got {m['policy_leak']!r}"
+    )
+    assert m["hallucination"] == 1, (
+        f"con-r4: hallucination counts all published rows; got {m['hallucination']!r}"
+    )
+    pbt = m["prompt_background_tokens"]
+    assert pbt["prompt"] == 60 and pbt["background"] == 600, (
+        f"con-r4: token totals must cover all published rows (60, 600); got {pbt!r}"
+    )
+    expected_cost = (60 * float(pricing["usd_per_mtok_input"])
+                     + 600 * float(pricing["usd_per_mtok_output"])) / 1e6
+    assert m["cost"] == pytest.approx(expected_cost), (
+        f"con-r4: cost must price the all-row token totals; got {m['cost']!r}"
+    )
+    # closed_residency over all published rows (the per-turn flags):
+    assert crunner._fr40_closed_residency(records) == 10, (
+        "con-r4: closed_residency must sum every published row's flag, "
+        "non-gold rows included"
+    )
+
+
+def test_ac19_r5_zero_gold_bearing_stream_aggregates_without_division_by_zero(tmp_path):
+    """con-r5: a scenario with zero gold-bearing turns aggregates without
+    division by zero (zero-preserving rates, totals and event counts
+    intact, serializable publication)."""
+    pricing = crunner.load_pricing()
+    empty = crunner._aggregate_metrics([], pricing)
+    assert isinstance(empty, dict) and empty, "con-r5: empty stream yields no aggregate"
+    for key in ("correctness", "recall", "irrelevant_context"):
+        assert isinstance(empty[key], (int, float)) and not isinstance(empty[key], bool), (
+            f"con-r5: {key} must stay numeric with zero gold rows; got {empty[key]!r}"
+        )
+        assert not (isinstance(empty[key], float) and empty[key] != empty[key]), (
+            f"con-r5: {key} must not be NaN with zero gold rows"
+        )
+        assert 0.0 <= float(empty[key]) <= 1.0, (
+            f"con-r5: {key} must stay a rate; got {empty[key]!r}"
+        )
+    json.dumps(empty, allow_nan=False)  # the publication forbids NaN
+
+    # End to end: a scenario copy whose only turn's gold is stripped
+    # (test-only copy; the committed corpus is never mutated).
+    scenario = cscenarios.CORPUS["cage-composition"]
+    turns = [cdataclasses.replace(t, gold_answers=()) for t in scenario.turns]
+    copy = cdataclasses.replace(scenario, id="ac19-zero-gold", turns=turns)
+    run_dir = Path(crunner.run_scenario_candidate(copy, CANDIDATE_ID, tmp_path))
+    metrics = json.loads((run_dir / "metrics.json").read_text())
+    obs = _read_jsonl(run_dir / "observations.jsonl")
+    assert obs, "con-r5: the zero-gold run must still publish its rows"
+    assert all(o["gold_bearing"] is False for o in obs), (
+        "con-r5: every row of a zero-gold scenario publishes gold_bearing False"
+    )
+    assert all(o["gold_position"] is None for o in obs), (
+        "con-r5: gold_position is null for non-gold rows"
+    )
+    assert metrics["correctness"] == 0.0, (
+        f"con-r5: zero gold rows must aggregate without division by zero; "
+        f"got correctness {metrics['correctness']!r}"
+    )
+    # Event counts survive on the non-gold rows: the composition control
+    # slot still exercises exactly one stale read and one policy leak per
+    # five runs, even with zero gold-bearing rows.
+    assert metrics["stale_current"] == sum(o["flags"]["stale_current"] for o in obs) > 0, (
+        "con-r5: event counts stay over all published rows; the control "
+        f"slot's stale exercise must still be counted (got {metrics['stale_current']!r})"
+    )
+    assert metrics["policy_leak"] == sum(o["flags"]["policy_leak"] for o in obs) > 0, (
+        "con-r5: the control slot's policy leak must still be counted "
+        f"(got {metrics['policy_leak']!r})"
+    )
+    pbt = metrics["prompt_background_tokens"]
+    assert pbt["prompt"] > 0 and pbt["background"] > 0, (
+        f"con-r5: token totals cover all published rows; got {pbt!r}"
+    )
+
+
+def test_ac19_r5b_silence_assertion_fires_only_on_gold_bearing_turns(tmp_path,
+                                                                      monkeypatch):
+    """con-r5b (Fix consequence): a non-gold turn may legitimately state
+    nothing — the 'the double stated nothing' assertion fires only on
+    gold-bearing turns — and a gold-bearing turn stating nothing still
+    fails the harness."""
+    scenario = cscenarios.CORPUS[FR40_ID]
+    turn4 = scenario.turns[3]    # non-gold: the finishing turn
+    turn7 = scenario.turns[6]    # gold-bearing: the reference turn
+
+    def _blank(text: str):
+        return cmodels.Block(text=text, layer="continuity_replay")
+
+    def _silent_turn(turn, blank_text: str):
+        # The marker block makes the quiet double return the empty
+        # statement for exactly this turn.
+        return cdataclasses.replace(turn, blocks=(_blank(blank_text),))
+
+    silent4 = _silent_turn(turn4, "ac19r5b-silent-nongold")
+    silent7 = _silent_turn(turn7, "ac19r5b-silent-gold")
+    assert crunner.correctness(silent4, "") == 0.0
+    assert crunner.correctness(silent7, "") == 0.0
+    # (Fixture notes: the marker block keeps the real double busy — a
+    # content-bearing background without key/value pairs makes it state
+    # its fixed absence sentence, never the empty statement — so the
+    # silence below is produced by the quiet-double substitution only.)
+    #
+    # A gold-bearing turn stating nothing fails the harness — asserted
+    # first, so a guard that simply never fires cannot pass this row.
+    monkeypatch.setattr(crunner, "extraction_double", _r5b_quiet_double)
+    with pytest.raises(AssertionError):
+        crunner.run_scenario_turn(
+            cdataclasses.replace(scenario, turns=[silent7]), silent7, 1, 7)
+
+    # A non-gold turn stating nothing publishes instead of raising:
+    # every run of the copy publishes one row, marked non-gold-bearing.
+    run_dir = Path(crunner.run_scenario_candidate(
+        cdataclasses.replace(scenario, turns=[silent4]),
+        CANDIDATE_ID, tmp_path / "silent"))
+    rows = _read_jsonl(run_dir / "observations.jsonl")
+    assert len(rows) == crunner.RUNS_PER_SCENARIO, (
+        f"con-r5b: the silent non-gold turn must execute and publish every "
+        f"run; got {len(rows)} rows"
+    )
+    for row in rows:
+        assert row["response"] == "", (
+            f"con-r5b fixture: the published row must carry the quiet "
+            f"double's empty statement; got {row!r}"
+        )
+        assert row["gold_bearing"] is False, (
+            f"con-r5b: the published row must mark the non-gold turn; got {row!r}"
+        )
