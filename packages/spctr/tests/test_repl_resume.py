@@ -333,9 +333,14 @@ def test_listing_rows_shape_and_marker():
 
 def test_listing_converts_utc_last_activity_to_local(monkeypatch):
     # A UTC-aware last_activity renders in local time (the InMemory path).
-    # Pin the zone: the old expectation fed _local() a *naive* 13:00, which
-    # astimezone() echoes unchanged, so the row only matched on UTC hosts.
-    monkeypatch.setenv("TZ", "America/New_York")
+    # Pin the zone with a POSIX TZ string ("EST5EDT"): glibc parses it
+    # without any zoneinfo file, so the test stays hermetic on minimal
+    # environments where America/New_York does not exist and
+    # astimezone(tz=None) silently falls back to UTC (the sr2-180
+    # baseline red). The earlier expectation fed _local() a *naive*
+    # 13:00, which astimezone() echoes unchanged, so the row only
+    # matched on UTC hosts.
+    monkeypatch.setenv("TZ", "EST5EDT")
     time.tzset()
     try:
         _lines, rows = render_session_listing(
