@@ -29,8 +29,28 @@ class TestSanitizeFilename:
     def test_nested_path_stripped(self) -> None:
         assert sanitize_filename("a/b.png") == "b.png"
 
+    def test_backslash_traversal_stripped(self) -> None:
+        """AC3-r6: `\\` is a separator too — naive Path(name).name keeps it all."""
+        assert sanitize_filename("..\\x.png") == "x.png"
+
+    def test_backslash_nested_path_stripped(self) -> None:
+        assert sanitize_filename("a\\b\\x.png") == "x.png"
+
+    def test_mixed_separators_stripped(self) -> None:
+        assert sanitize_filename("..\\a/../x.png") == "x.png"
+
     def test_empty_falls_back(self) -> None:
         assert sanitize_filename("") == "attachment"
+
+    def test_dotdot_falls_back(self) -> None:
+        """AC3-r5: a name that sanitizes to empty never yields an empty name."""
+        assert sanitize_filename("..") == "attachment"
+
+    def test_root_separator_falls_back(self) -> None:
+        assert sanitize_filename("/") == "attachment"
+
+    def test_backslash_only_falls_back(self) -> None:
+        assert sanitize_filename("\\") == "attachment"
 
 
 class TestUniqueDestination:
@@ -50,6 +70,31 @@ class TestUniqueDestination:
         d = tmp_path / "inbox" / "author"
         unique_destination(d, "x.png")
         assert d.is_dir()
+
+    def test_earlier_file_is_never_touched(self, tmp_path: Path) -> None:
+        """AC3-r4's invariant: resolving a collision leaves the old bytes."""
+        first = tmp_path / "x.png"
+        first.write_bytes(b"original-bytes")
+        second = unique_destination(tmp_path, "x.png")
+        assert second == tmp_path / "x-1.png"
+        assert first.read_bytes() == b"original-bytes"
+
+    def test_claim_is_exclusive_against_a_racing_writer(self, tmp_path: Path) -> None:
+        """The returned name is created by this call, so a race cannot share it.
+
+        A concurrent writer that wins the plain name first makes this call
+        hand back ``x-1.png`` instead; either way exactly one file per name.
+        """
+        claimed = unique_destination(tmp_path, "x.png")
+        # The claim exists on disk already (0-byte placeholder), so a second
+        # resolution for the same name cannot land on it.
+        assert claimed.exists()
+        assert claimed.stat().st_size == 0
+        assert unique_destination(tmp_path, "x.png") == tmp_path / "x-1.png"
+
+    def test_no_extension_name_suffixes(self, tmp_path: Path) -> None:
+        (tmp_path / "attachment").write_bytes(b"a")
+        assert unique_destination(tmp_path, "attachment") == tmp_path / "attachment-1"
 
 
 class TestAttachmentPromptBlock:
@@ -75,6 +120,20 @@ class TestAttachmentPromptBlock:
         block = attachment_prompt_block([ref])
         assert "dump.bin | NOT SAVED (download failed: timeout)" in block
         assert "999 bytes" in block
+
+    def test_over_cap_ref_names_size_and_cap(self) -> None:
+        """AC4-r1's rendering: filename, its size and the cap in one line."""
+        ref = AttachmentRef(
+            filename="huge.zip",
+            size=31457280,
+            content_type="application/zip",
+            path=None,
+            skipped_reason="over size cap: 31457280 bytes > 25 MB cap",
+        )
+        block = attachment_prompt_block([ref])
+        assert "huge.zip | NOT SAVED" in block
+        assert "31457280 bytes" in block
+        assert "25 MB cap" in block
 
 
 class _FakeResponse:
@@ -110,23 +169,77 @@ class _FakeSession:
         return _FakeResponse(self._data)
 
 
+class _FailingSession:
+    """Fake session whose request raises — stands in for an HTTP error or timeout."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def get(self, url: str) -> "_FailingResponse":
+        return _FailingResponse(self._error)
+
+
+class _FailingResponse:
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def raise_for_status(self) -> None:
+        raise self._error
+
+    async def read(self) -> bytes:  # pragma: no cover - unreachable in tests
+        return b""
+
+    async def __aenter__(self) -> "_FailingResponse":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
 class TestDownloadAttachment:
-    def test_writes_bytes_exclusively(self, tmp_path: Path) -> None:
-        dest = tmp_path / "f.bin"
+    def test_fetches_then_saves_under_the_requested_name(self, tmp_path: Path) -> None:
+        async def run() -> Path:
+            return await download_attachment(
+                _FakeSession(b"abc"), "http://x/f.bin", tmp_path, "f.bin"
+            )
 
-        async def run() -> None:
-            await download_attachment(_FakeSession(b"abc"), "http://x/f.bin", dest)
-
-        asyncio.run(run())
+        dest = asyncio.run(run())
+        assert dest == tmp_path / "f.bin"
         assert dest.read_bytes() == b"abc"
 
-    def test_never_overwrites_existing(self, tmp_path: Path) -> None:
-        dest = tmp_path / "f.bin"
-        dest.write_bytes(b"original")
+    def test_zero_byte_body_lands_as_empty_file(self, tmp_path: Path) -> None:
+        """AC4-r4: an empty body is a successful download, not an error."""
+
+        async def run() -> Path:
+            return await download_attachment(
+                _FakeSession(b""), "http://x/empty.bin", tmp_path, "empty.bin"
+            )
+
+        dest = asyncio.run(run())
+        assert dest.exists()
+        assert dest.stat().st_size == 0
+
+    def test_existing_name_is_never_overwritten(self, tmp_path: Path) -> None:
+        """The inbox persists: a repeat name saves alongside, bytes intact."""
+        (tmp_path / "f.bin").write_bytes(b"original")
+
+        async def run() -> Path:
+            return await download_attachment(
+                _FakeSession(b"new"), "http://x/f.bin", tmp_path, "f.bin"
+            )
+
+        dest = asyncio.run(run())
+        assert dest == tmp_path / "f-1.bin"
+        assert dest.read_bytes() == b"new"
+        assert (tmp_path / "f.bin").read_bytes() == b"original"
+
+    def test_failed_download_leaves_no_file_behind(self, tmp_path: Path) -> None:
+        """AC4-r5: a fetch that raises must not claim a name or leave a stub."""
+        session = _FailingSession(RuntimeError("boom"))
 
         async def run() -> None:
-            await download_attachment(_FakeSession(b"new"), "http://x/f.bin", dest)
+            await download_attachment(session, "http://x/f.bin", tmp_path, "f.bin")
 
-        with pytest.raises(FileExistsError):
+        with pytest.raises(RuntimeError):
             asyncio.run(run())
-        assert dest.read_bytes() == b"original"
+        assert list(tmp_path.iterdir()) == []

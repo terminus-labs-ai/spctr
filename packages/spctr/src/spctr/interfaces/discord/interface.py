@@ -65,7 +65,6 @@ from spctr.interfaces.media import (
   attachment_prompt_block,
   download_attachment,
   sanitize_filename,
-  unique_destination,
 )
 from spctr.workspace import resolve_workspace_root
 
@@ -770,14 +769,15 @@ class DiscordInterface:
     return resolve_workspace_root() / "inbox" / "discord"
 
   async def _download_attachments(self, message: Any) -> list[AttachmentRef]:
-    """Download the message's attachments into the inbox (spc-1143 FR 1).
+    """Download the message's attachments into the inbox (spc-1144 FR 1/6).
 
     Files land under ``<inbox>/<sanitized author>/<sanitized filename>``
-    with ``-1``/``-2`` suffixes on collision (never overwrite). Each
-    download is individually guarded: an HTTP error, timeout or missing
-    URL logs a warning and yields a skipped ref; the remaining
-    attachments and the turn itself always proceed. The size cap
-    (``max_attachment_mb``) is enforced in spc-1144.
+    with ``-1``/``-2`` suffixes on collision (never overwrite — the inbox
+    persists across messages). Each attachment is individually guarded:
+    one over ``max_attachment_mb`` is skipped without any HTTP request
+    and names its size and the cap; an HTTP error, timeout or missing
+    URL yields a skipped ref. Both log a warning, and the remaining
+    attachments and the turn itself always proceed.
     """
     attachments = self._message_attachments(message)
     if not attachments:
@@ -814,53 +814,57 @@ class DiscordInterface:
           )
         )
         continue
-      dest = unique_destination(author_dir, filename)
-      collision_budget = 5  # bounded: a pathological writer cannot hang the turn
-      while True:
-        try:
-          async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=60)
-          ) as session:
-            await download_attachment(session, str(url), dest)
-          refs.append(
-            AttachmentRef(
-              filename=filename,
-              size=size,
-              content_type=content_type,
-              path=dest,
-              skipped_reason=None,
-            )
+      # FR 6: the size cap is decided from the advertised size alone, so
+      # an oversized file is never fetched. ``size`` missing or 0 is not
+      # over cap — a 0-byte attachment still downloads (AC4-r4).
+      max_bytes = self.config.max_attachment_mb * 1024 * 1024
+      if size > max_bytes:
+        reason = (
+          f"over size cap: {size} bytes > "
+          f"{self.config.max_attachment_mb} MB cap"
+        )
+        logger.warning(
+          "Attachment %s %s; skipping without download", filename, reason
+        )
+        refs.append(
+          AttachmentRef(
+            filename=filename,
+            size=size,
+            content_type=content_type,
+            path=None,
+            skipped_reason=reason,
           )
-          break
-        except FileExistsError:
-          # Another writer claimed the name between the existence check
-          # and the exclusive create; re-resolve (unique_destination only
-          # returns names that do not exist yet) and retry, bounded.
-          if collision_budget <= 0:
-            refs.append(
-              AttachmentRef(
-                filename=filename,
-                size=size,
-                content_type=content_type,
-                path=None,
-                skipped_reason="destination collision",
-              )
-            )
-            break
-          collision_budget -= 1
-          dest = unique_destination(author_dir, filename)
-        except Exception as exc:
-          logger.warning("Attachment %s failed to download: %s", filename, exc)
-          refs.append(
-            AttachmentRef(
-              filename=filename,
-              size=size,
-              content_type=content_type,
-              path=None,
-              skipped_reason=f"download failed: {exc}",
-            )
+        )
+        continue
+      # The download claims its own name at the moment the bytes arrive
+      # (exclusive create), so a failed fetch leaves no stub behind and a
+      # saved file — from this message or an earlier one — is never
+      # overwritten.
+      try:
+        async with aiohttp.ClientSession(
+          timeout=aiohttp.ClientTimeout(total=60)
+        ) as session:
+          dest = await download_attachment(session, str(url), author_dir, filename)
+        refs.append(
+          AttachmentRef(
+            filename=filename,
+            size=size,
+            content_type=content_type,
+            path=dest,
+            skipped_reason=None,
           )
-          break
+        )
+      except Exception as exc:
+        logger.warning("Attachment %s failed to download: %s", filename, exc)
+        refs.append(
+          AttachmentRef(
+            filename=filename,
+            size=size,
+            content_type=content_type,
+            path=None,
+            skipped_reason=f"download failed: {exc}",
+          )
+        )
     return refs
 
   def _command_context(self, channel_id: int) -> CommandContext:
