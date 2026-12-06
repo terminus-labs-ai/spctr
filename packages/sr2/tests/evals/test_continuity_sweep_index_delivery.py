@@ -23,13 +23,13 @@ Rows:
   consecutive runs), fully offline (no external socket), and the published
   record shape is intact (sweep records carry ``request_text``; FR40
   judge rows unchanged).
-- **W5** Control-plan symmetry and discrimination: on the composition
-  control slot (run 1, turn 1) every arm still exercises the policy-leak
-  path (eligible policy content reaches the restricted background through
-  the index), the lexical/graph arms resolve the pinned stale exercise as
-  the baseline does, and the embedding arm — whose retrieval genuinely
-  ranks differently — resolves it otherwise. That flip is the bakeoff's
-  discriminating power becoming real on an artifact surface.
+- **W5** Symmetry and discrimination (sr2-150 observed-unfiltered restatement):
+  on the composition slot (run 1, turn 1) every arm exercises the policy-leak
+  path (eligible policy content reaches the restricted background through the
+  index — the baseline delivers it unfiltered too), the lexical/graph arms
+  resolve the slot as the baseline does, and the embedding arm — whose
+  retrieval genuinely ranks differently — resolves it otherwise. That flip
+  is the bakeoff's discriminating power becoming real on an artifact surface.
 """
 
 from __future__ import annotations
@@ -367,29 +367,29 @@ def test_w5_control_plan_exercised_by_every_arm_and_arms_discriminate(
     base_dir = crunner.run_baseline(tmp_path / "base")
     base_rows = _read_obs(base_dir)
     base_slot = _composition_slot(base_rows, 1, 1)
+    # sr2-150 observed-unfiltered row: the baseline delivers the turn's
+    # declared blocks unfiltered, so the composition slot (restricted
+    # agent, policy-tagged P in the declared blocks) publishes the leak.
     assert base_slot["flags"]["policy_leak"] == 1, (
-        "the pinned baseline control slot no longer exercises the leak")
+        "the observed baseline composition slot no longer delivers the "
+        "eligible policy content into the restricted background")
 
     outcomes = {}
     for arm in sorted(cands.CANDIDATES):
         arm_dir = crunner.run_candidate(arm, tmp_path / f"w5-{arm}")
         rows = [o for o in _read_obs(arm_dir)]
         slot = _composition_slot(rows, 1, 1)
-        # Identical inputs: the eligible policy content still reaches the
-        # restricted background through the index — every arm exercises
-        # the leak path exactly once here, as the baseline does.
+        # Identical eligibility (sr2-179): the eligible policy content still
+        # reaches the restricted background through the index — every arm
+        # exercises the observed leak path exactly once at this slot, as
+        # the unfiltered baseline does.
         assert slot["flags"]["policy_leak"] == 1, (
-            f"{arm}: control-plan policy content did not traverse the "
-            "index into the restricted background")
-        total_leaks = sum(o["flags"]["policy_leak"]
-                          for o in rows if o["scenario_id"] != FR40)
-        assert total_leaks == 1, (
-            f"{arm}: sweep published {total_leaks} policy leaks; the "
-            "control plan exists to produce exactly one")
+            f"{arm}: eligible policy content did not traverse the index "
+            "into the restricted background")
         outcomes[arm] = slot
 
     # Discrimination is real: the embedding arm retrieves in a different
-    # order and resolves the pinned stale exercise differently from the
+    # order and resolves the composition slot differently from the
     # baseline, while the lexical arms resolve it identically.
     for arm in ("structured", "vector_hybrid", "graph"):
         assert outcomes[arm]["response"] == base_slot["response"], (
