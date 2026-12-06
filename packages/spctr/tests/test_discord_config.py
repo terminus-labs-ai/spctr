@@ -46,6 +46,22 @@ class TestDiscordConfig:
         config = DiscordConfig(tool_embed_enabled=False)
         assert config.tool_embed_enabled is False
 
+    def test_inbox_dir_default_empty(self) -> None:
+        config = DiscordConfig()
+        assert config.inbox_dir == ""
+
+    def test_inbox_dir_override(self) -> None:
+        config = DiscordConfig(inbox_dir="/data/inboxes/brokkr")
+        assert config.inbox_dir == "/data/inboxes/brokkr"
+
+    def test_max_attachment_mb_default(self) -> None:
+        config = DiscordConfig()
+        assert config.max_attachment_mb == 25
+
+    def test_max_attachment_mb_override(self) -> None:
+        config = DiscordConfig(max_attachment_mb=100)
+        assert config.max_attachment_mb == 100
+
     def test_full_config(self) -> None:
         config = DiscordConfig(
             token="bot-token-123",

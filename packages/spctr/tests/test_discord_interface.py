@@ -1311,3 +1311,194 @@ async def test_slash_retry_with_no_history_reports_nothing() -> None:
     run.assert_not_awaited()
     sent = mock_adapter.interaction_send.call_args[0][1]
     assert "Nothing to retry" in sent
+
+
+# ---------------------------------------------------------------------------
+# Inbound attachment ingest (spc-1143)
+# ---------------------------------------------------------------------------
+
+class _FakeResponse:
+    """Fake aiohttp response serving fixed bytes."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    def raise_for_status(self) -> None:
+        pass
+
+    async def read(self) -> bytes:
+        return self._data
+
+    async def __aenter__(self) -> "_FakeResponse":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
+class _FakeSession:
+    """Fake aiohttp.ClientSession — patched over the real one, no network."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        pass
+
+    async def __aenter__(self) -> "_FakeSession":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+    def get(self, url: str) -> _FakeResponse:
+        return _FakeResponse(b"attachment-bytes")
+
+
+def _make_capturing_agent() -> tuple[MagicMock, list[str]]:
+    """Mock agent whose stream_message records the prompt text it receives."""
+    agent = MagicMock()
+    agent.history = []
+    agent.session_id = "discord-attach-test"
+    captured: list[str] = []
+
+    async def _stream(text: str) -> Any:
+        captured.append(text)
+        yield AgentTextDelta(text="ok")
+        yield AgentDone(tool_calls_executed=0)
+
+    agent.stream_message = _stream
+    return agent, captured
+
+
+def _make_attachment(
+    filename: str = "crash.log",
+    size: int = 1234,
+    content_type: str = "text/plain",
+    url: str = "https://cdn.discordapp.com/attachments/1/crash.log",
+) -> MagicMock:
+    att = MagicMock()
+    att.filename = filename
+    att.size = size
+    att.content_type = content_type
+    att.url = url
+    return att
+
+
+def _make_message_with_attachments(
+    content: str,
+    attachments: list[MagicMock] | None,
+    author_name: str = "gui",
+    channel_id: int = 12345,
+) -> MagicMock:
+    """Mock discord.Message with a real list of attachment mocks."""
+    message = MagicMock()
+    message.content = content
+    # A real list — the ingest only treats list/tuple as attachments.
+    message.attachments = attachments if attachments is not None else []
+
+    channel = MagicMock()
+    channel.id = channel_id
+    message.channel = channel
+
+    author = MagicMock()
+    author.name = author_name
+    author.display_name = author_name
+    message.author = author
+    return message
+
+
+@pytest.mark.asyncio
+async def test_attachment_prompt_names_path_size_type(tmp_path) -> None:
+    """A text+attachment turn downloads the file and names it in the prompt."""
+    agent, captured = _make_capturing_agent()
+    interface, _ = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(tmp_path / "inbox")), agent
+    )
+
+    msg = _make_message_with_attachments(
+        "why does this happen?", [_make_attachment()]
+    )
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+    ):
+        await interface._process_message(msg)
+
+    expected = tmp_path / "inbox" / "gui" / "crash.log"
+    assert expected.read_bytes() == b"attachment-bytes"
+    prompt = captured[0]
+    assert str(expected) in prompt
+    assert "crash.log | 1234 bytes | text/plain" in prompt
+
+
+@pytest.mark.asyncio
+async def test_attachment_only_with_mention_triggers_turn(tmp_path) -> None:
+    """An attachment-only message with a mention triggers a turn (FR 2)."""
+    agent, captured = _make_capturing_agent()
+    interface, mock_adapter = await _started_interface(
+        DiscordConfig(token="t", mention_only=True, inbox_dir=str(tmp_path / "inbox")),
+        agent,
+    )
+
+    msg = _make_message_with_attachments("<@11111>", [_make_attachment()])
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+    ):
+        await interface._process_message(msg)
+
+    assert mock_adapter.send_message.called
+    assert "crash.log" in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_attachment_without_mention_no_turn_no_download(tmp_path) -> None:
+    """A non-responding context with an attachment: no turn, no download."""
+    agent, captured = _make_capturing_agent()
+    interface, mock_adapter = await _started_interface(
+        DiscordConfig(token="t", mention_only=True, inbox_dir=str(tmp_path / "inbox")),
+        agent,
+    )
+
+    msg = _make_message_with_attachments("", [_make_attachment()])
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+    ):
+        await interface._process_message(msg)
+
+    assert not mock_adapter.send_message.called
+    assert captured == []
+    assert not (tmp_path / "inbox").exists()
+
+
+@pytest.mark.asyncio
+async def test_default_inbox_resolves_under_workspace_root(
+    tmp_path, monkeypatch
+) -> None:
+    """With no inbox_dir override, files land under SR2_WORKSPACE/inbox/discord."""
+    monkeypatch.setenv("SR2_WORKSPACE", str(tmp_path / "ws"))
+    agent, _ = _make_capturing_agent()
+    interface, _ = await _started_interface(DiscordConfig(token="t"), agent)
+
+    msg = _make_message_with_attachments("take a look", [_make_attachment()])
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+    ):
+        await interface._process_message(msg)
+
+    assert (tmp_path / "ws" / "inbox" / "discord" / "gui" / "crash.log").exists()
+
+
+@pytest.mark.asyncio
+async def test_attachment_without_url_is_skipped_turn_proceeds(tmp_path) -> None:
+    """A missing URL logs a skip in the prompt block; the turn still runs."""
+    agent, captured = _make_capturing_agent()
+    interface, mock_adapter = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(tmp_path / "inbox")), agent
+    )
+
+    broken = _make_attachment(filename="broken.bin", url="")
+    msg = _make_message_with_attachments("what is this?", [broken])
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+    ):
+        await interface._process_message(msg)
+
+    assert mock_adapter.send_message.called
+    assert "broken.bin | NOT SAVED" in captured[0]

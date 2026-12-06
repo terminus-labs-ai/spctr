@@ -28,6 +28,8 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import aiohttp
+
 from spctr.core import RunContext, RunMode
 from spctr.events import AgentTextDelta, AgentToolResult, AgentToolStart
 from spctr.interfaces.common import render_progress_message, render_tool_line
@@ -58,6 +60,14 @@ from spctr.interfaces.discord.handler import (
   split_for_retry,
 )
 from spctr.interfaces.discord.session_map import SessionMap
+from spctr.interfaces.media import (
+  AttachmentRef,
+  attachment_prompt_block,
+  download_attachment,
+  sanitize_filename,
+  unique_destination,
+)
+from spctr.workspace import resolve_workspace_root
 
 if TYPE_CHECKING:
   from spctr.agent import Agent
@@ -668,7 +678,12 @@ class DiscordInterface:
       return
 
     content = getattr(message, "content", "")
-    if not content:
+    # spc-1143: attachment metadata is read before the empty-content bail
+    # (FR 3), and an attachment-only message must reach the mention checks
+    # (FR 2) — bail only when there is neither text nor a real attachment
+    # list. Test doubles that are bare MagicMocks count as no attachments.
+    attachments = self._message_attachments(message)
+    if not content and not attachments:
       return
 
     bot_id = self._adapter.bot_id
@@ -716,11 +731,134 @@ class DiscordInterface:
         message, channel_id, channel_obj
       )
 
+      # spc-1143: the respond decision has passed, so download any
+      # attachments and name them in the prompt before the turn runs
+      # (FR 1/FR 3). Skipped or failed attachments are noted, never fatal.
+      refs = await self._download_attachments(message)
+      if refs:
+        block = attachment_prompt_block(refs)
+        content = f"{content}\n\n{block}" if content else block
+
       # Regular message — process through the agent (cancellable via /stop)
       await self._run_agent(content, target_channel_id)
     finally:
       self._schedules_turn_close(schedules_token)
       self._reminders_turn_close(reminders_token)
+
+  @staticmethod
+  def _message_attachments(message: Any) -> list[Any]:
+    """Return the message's real attachments, or [] when none.
+
+    discord.py exposes ``Message.attachments`` as a list; any other
+    value (missing attribute, a MagicMock on a test double) counts as
+    no attachments so the spc-1143 ingest never fires spuriously.
+    """
+    raw = getattr(message, "attachments", None)
+    if isinstance(raw, (list, tuple)):
+      return list(raw)
+    return []
+
+  def _inbox_dir(self) -> Path:
+    """Resolve the attachment inbox directory (spc-1143 FR 5).
+
+    ``config.inbox_dir`` wins when set; the default lives under the
+    agent workspace root so file tools can reach it. Created on demand
+    by the download path, not here.
+    """
+    if self.config.inbox_dir:
+      return Path(self.config.inbox_dir).expanduser()
+    return resolve_workspace_root() / "inbox" / "discord"
+
+  async def _download_attachments(self, message: Any) -> list[AttachmentRef]:
+    """Download the message's attachments into the inbox (spc-1143 FR 1).
+
+    Files land under ``<inbox>/<sanitized author>/<sanitized filename>``
+    with ``-1``/``-2`` suffixes on collision (never overwrite). Each
+    download is individually guarded: an HTTP error, timeout or missing
+    URL logs a warning and yields a skipped ref; the remaining
+    attachments and the turn itself always proceed. The size cap
+    (``max_attachment_mb``) is enforced in spc-1144.
+    """
+    attachments = self._message_attachments(message)
+    if not attachments:
+      return []
+
+    author = getattr(message, "author", None)
+    raw_name = (
+      getattr(author, "display_name", None)
+      or getattr(author, "name", None)
+      or str(getattr(author, "id", "unknown"))
+      if author is not None
+      else "unknown"
+    )
+    author_dir = self._inbox_dir() / sanitize_filename(str(raw_name))
+
+    refs: list[AttachmentRef] = []
+    for att in attachments:
+      filename = sanitize_filename(str(getattr(att, "filename", "") or "attachment"))
+      size = int(getattr(att, "size", 0) or 0)
+      content_type = str(getattr(att, "content_type", "") or "application/octet-stream")
+      url = getattr(att, "url", None)
+      if not url:
+        logger.warning("Attachment %s has no URL; skipping", filename)
+        refs.append(
+          AttachmentRef(
+            filename=filename,
+            size=size,
+            content_type=content_type,
+            path=None,
+            skipped_reason="no download URL",
+          )
+        )
+        continue
+      dest = unique_destination(author_dir, filename)
+      collision_budget = 5  # bounded: a pathological writer cannot hang the turn
+      while True:
+        try:
+          async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=60)
+          ) as session:
+            await download_attachment(session, str(url), dest)
+          refs.append(
+            AttachmentRef(
+              filename=filename,
+              size=size,
+              content_type=content_type,
+              path=dest,
+              skipped_reason=None,
+            )
+          )
+          break
+        except FileExistsError:
+          # Another writer claimed the name between the existence check
+          # and the exclusive create; re-resolve (unique_destination only
+          # returns names that do not exist yet) and retry, bounded.
+          if collision_budget <= 0:
+            refs.append(
+              AttachmentRef(
+                filename=filename,
+                size=size,
+                content_type=content_type,
+                path=None,
+                skipped_reason="destination collision",
+              )
+            )
+            break
+          collision_budget -= 1
+          dest = unique_destination(author_dir, filename)
+        except Exception as exc:
+          logger.warning("Attachment %s failed to download: %s", filename, exc)
+          refs.append(
+            AttachmentRef(
+              filename=filename,
+              size=size,
+              content_type=content_type,
+              path=None,
+              skipped_reason=f"download failed: {exc}",
+            )
+          )
+          break
+    return refs
 
   def _command_context(self, channel_id: int) -> CommandContext:
     """Build a CommandContext, enriched with live model info when available.
