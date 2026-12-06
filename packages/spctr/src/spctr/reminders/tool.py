@@ -331,12 +331,16 @@ class ReminderTool:
         rows = [
             reminder
             for reminder in await self._store._scan_async()
-            if reminder.status == "pending"
-            or (
-                reminder.status == "failed"
-                and _ts(reminder.due_at) >= cutoff
+            if reminder.agent == origin.agent
+            and (
+                reminder.status == "pending"
+                or (
+                    reminder.status == "failed"
+                    and _ts(reminder.due_at) >= cutoff
+                )
             )
         ]
+        rows.sort(key=lambda r: (r.due_at, r.id))
         if not rows:
             return "No reminders."
         lines = []
