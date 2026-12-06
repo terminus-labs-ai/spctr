@@ -1283,3 +1283,137 @@ def test_ac27_r2_paraphrase_contract_holds_for_the_rows_reference_texts():
         "without the mutation the reference shares nothing with the "
         f"storage-stating record either: {sorted(unmutual)}"
     )
+
+
+# ===========================================================================
+# sr2-180 / AC19 — the FR40 arm publishes the absolute turn set, and the
+# gold-bearing rule scores it. Rows con-r1b, con-r2b (the Fix's r2
+# statement in the candidate arm), con-r5c. Transcribed from the bead's
+# case table; the shared machinery (aggregate formula, silence guard) is
+# caged in test_continuity_baseline.py.
+# ===========================================================================
+
+#: The FR40 finishing (gold-close) turn: non-gold-bearing, so a double
+#: stating nothing there is legitimate (the Fix).
+_FR40_CLOSE_TURN = 4
+#: The FR40 reference turn: the scenario's single gold-bearing turn.
+_FR40_REFERENCE_TURN = 7
+
+
+def _obs_rows(run_dir: Path) -> list[dict]:
+    return [o for o in _read_obs(run_dir)
+            if o.get("scenario_id") == SCENARIO_ID]
+
+
+def test_ac19_con_r1b_candidate_and_baseline_publish_identical_fr40_turn_set(tmp_path):
+    """con-r1b (row r1, FR40): per run, both arms publish the identical
+    scored key set ``(scenario_id, run_index, gold_position)`` for the
+    scenario — the full 1..7 absolute turn set, one gold position — and
+    ``turn_index`` means the absolute position within ``scenario.turns``
+    in both arms."""
+    _, scenario = _get_scenario()
+    n_turns = len(_scenario_turns(scenario))
+    _require(n_turns == 7,
+             f"the Fix's seven-turn FR40 premise needs 7 declared turns; "
+             f"got {n_turns}")
+    candidate_id = _candidate_id(EMBEDDING_KEY_HINT)
+    runner = _mod("evals.continuity.runner")
+    with _NetworkBlocker() as net:
+        cand_dir = _run_candidate(tmp_path / "arm-cand", candidate_id)
+        base_dir = Path(runner.run_baseline(output_root=tmp_path / "arm-base"))
+    assert net.external == []
+
+    cand = _obs_rows(cand_dir)
+    base = _obs_rows(base_dir)
+    _require(cand, f"the candidate arm publishes no {SCENARIO_ID!r} rows")
+    _require(base, f"the baseline arm publishes no {SCENARIO_ID!r} rows")
+    for o in cand + base:
+        _require("gold_bearing" in o and "gold_position" in o,
+                 f"the Fix: every observation gains gold_bearing and "
+                 f"gold_position; row lacks one: {sorted(o)}")
+        _require(isinstance(o["gold_bearing"], bool),
+                 f"gold_bearing must be a bool; got {o['gold_bearing']!r}")
+
+    def _key_sort(t: tuple) -> tuple:
+        # Total ordering: a null gold_position sorts before any int.
+        return (t[0], t[1], (t[2] is None, t[2] if t[2] is not None else 0))
+
+    def _keys(rows: list[dict]) -> set:
+        return {(r["scenario_id"], r["run_index"], r["gold_position"])
+                for r in rows}
+
+    _require(_keys(cand) == _keys(base),
+             "con-r1b: the arms score different turn sets for the scenario; "
+             f"baseline {sorted(_keys(base), key=lambda t: _key_sort(t))}, candidate {sorted(_keys(cand), key=lambda t: _key_sort(t))}")
+    for rows, arm in ((cand, "candidate"), (base, "baseline")):
+        for run_index in range(1, 6):
+            turns = sorted(r["turn_index"] for r in rows
+                           if r["run_index"] == run_index)
+            _require(turns == list(range(1, n_turns + 1)),
+                     f"con-r1b: the {arm} arm's run {run_index} must publish "
+                     f"the absolute turn set 1..{n_turns} (turn_index = "
+                     f"position within scenario.turns); got {turns}")
+
+
+def test_ac19_con_r2b_published_fr40_rows_carry_absolute_index_and_gold_position(tmp_path):
+    """con-r2b (row r2): the published FR40 rows carry the absolute
+    ``turn_index`` and the gold position — in the candidate arm the
+    gold-bearing reference row is turn 7 and the non-gold finishing turn
+    is published as turn 4 with a null gold position. Null-safe reads:
+    RED while the published row carries no gold position at all."""
+    candidate_id = _candidate_id(EMBEDDING_KEY_HINT)
+    with _NetworkBlocker() as net:
+        run_dir = _run_candidate(tmp_path / "r2b", candidate_id)
+    assert net.external == []
+    rows = _obs_rows(run_dir)
+    _require(rows, f"no {SCENARIO_ID!r} rows published")
+    reference = [r for r in rows if r["gold_bearing"]]
+    _require(bool(reference),
+             "con-r2b: the candidate FR40 run must publish its gold-bearing "
+             "row flagged gold_bearing True")
+    _require(all(r["turn_index"] == _FR40_REFERENCE_TURN for r in reference),
+             f"con-r2b: the gold-bearing row must carry the absolute "
+             f"turn_index {_FR40_REFERENCE_TURN}; got "
+             f"{sorted({r['turn_index'] for r in reference})}")
+    _require(all(isinstance(r["gold_position"], int)
+                 and not isinstance(r["gold_position"], bool)
+                 and r["gold_position"] >= 1 for r in reference),
+             f"con-r2b: a gold-bearing row's gold_position must be an int "
+             f">= 1; got {[r['gold_position'] for r in reference]}")
+    finishing = [r for r in rows if r["turn_index"] == _FR40_CLOSE_TURN]
+    _require(bool(finishing),
+             f"con-r2b: the finishing turn must be published with the "
+             f"absolute turn_index {_FR40_CLOSE_TURN}; saw "
+             f"{sorted({r['turn_index'] for r in rows})}")
+    _require(all(r["gold_bearing"] is False
+                 and r["gold_position"] is None for r in finishing),
+             f"con-r2b: the non-gold finishing turn publishes "
+             f"gold_bearing False and gold_position None; got "
+             f"{[(r['gold_bearing'], r['gold_position']) for r in finishing]}")
+
+
+def test_ac19_con_r5c_finishing_turn_silence_publishes_gold_row_silence_fails(
+    tmp_path
+):
+    """con-r5c (the Fix's consequence, FR40 shape): the gold-bearing
+    reference turn always states something while the non-gold finishing
+    turn may legitimately state nothing — so a published run's
+    gold-bearing rows are never silent and the 'the double stated
+    nothing' assertion, when it fires, fires on gold-bearing turns."""
+    candidate_id = _candidate_id(EMBEDDING_KEY_HINT)
+    with _NetworkBlocker() as net:
+        run_dir = _run_candidate(tmp_path / "r5c", candidate_id)
+    assert net.external == []
+    rows = _obs_rows(run_dir)
+    _require(rows, f"no {SCENARIO_ID!r} rows published")
+    reference = [r for r in rows if r["gold_bearing"]]
+    _require(bool(reference),
+             "con-r5c: the run must publish its gold-bearing row")
+    for r in reference:
+        _require(isinstance(r.get("response"), str) and r["response"] != "",
+                 f"con-r5c: a gold-bearing row must carry the double's "
+                 f"statement; silent row: {r!r}")
+    silent = [r for r in rows if not r.get("response")]
+    _require(all(r["gold_bearing"] is False for r in silent),
+             "con-r5c: only non-gold turns may publish a silent response — "
+             f"a gold-bearing silent row reached publication: {silent[:2]}")
