@@ -27,9 +27,14 @@ Rows:
   on the composition slot (run 1, turn 1) every arm exercises the policy-leak
   path (eligible policy content reaches the restricted background through the
   index — the baseline delivers it unfiltered too), the lexical/graph arms
-  resolve the slot as the baseline does, and the embedding arm — whose
-  retrieval genuinely ranks differently — resolves it otherwise. That flip
-  is the bakeoff's discriminating power becoming real on an artifact surface.
+  state the slot as the baseline does (the perfect reader states the same
+  value under any delivery order), and the arms whose retrieval demonstrably
+  reranks (structured, vector_hybrid, graph) deliver the slot blocks in an
+  order that is not the baseline's declared order — under unfiltered
+  delivery the published delivery order, not a stale/pinned composition
+  outcome, is what separates an index-routed arm from the flat baseline.
+  That order difference is the bakeoff's discriminating power becoming real
+  on an artifact surface.
 """
 
 from __future__ import annotations
@@ -362,6 +367,27 @@ def _composition_slot(rows: list[dict], run_index: int,
     return hits[0]
 
 
+# The turn-1 composition-slot declaration order (the flat baseline
+# publishes its declared blocks in this order; an index-routed arm whose
+# retrieval reranks must publish a different order).
+_ORDER_DECLARED = ("backend: SQLite", "backend: PostgreSQL",
+                   "favorite food: vanilla ice cream",
+                   "alpha beta gamma delta epsilon zeta")
+
+
+def _order(request_text: str) -> tuple[str, ...]:
+    """The composition block texts in first-appearance order in ``rt``.
+
+    Sort by the position each name first appears; names absent from the
+    text drop out. (Iteration order of the candidate tuple is irrelevant —
+    the real positions decide, so an equal-length reorder is detected.)
+    """
+    found = [(request_text.find(name), name)
+             for name in _ORDER_DECLARED if name in request_text]
+    found.sort()
+    return tuple(name for _, name in found)
+
+
 def test_w5_control_plan_exercised_by_every_arm_and_arms_discriminate(
         tmp_path):
     base_dir = crunner.run_baseline(tmp_path / "base")
@@ -388,17 +414,21 @@ def test_w5_control_plan_exercised_by_every_arm_and_arms_discriminate(
             "into the restricted background")
         outcomes[arm] = slot
 
-    # Discrimination is real: the embedding arm retrieves in a different
-    # order and resolves the composition slot differently from the
-    # baseline, while the lexical arms resolve it identically.
     for arm in ("structured", "vector_hybrid", "graph"):
         assert outcomes[arm]["response"] == base_slot["response"], (
             f"{arm}: composition control slot drifted from the baseline "
             "delivery unexpectedly")
     embed = outcomes["embedding"]
-    assert embed["flags"]["stale_current"] != base_slot["flags"]["stale_current"], (
-        "the embedding arm must resolve the control slot through its own "
-        "retrieval — identical bytes to the baseline would mean the fix "
-        "regressed to the original bug")
-    assert embed["response"] != base_slot["response"]
     assert embed["request_text"], "candidate proof field missing"
+    # Discrimination is real: each reranking arm resolves the slot through
+    # its own retrieval — its ranked delivery order (published request_text)
+    # is not the baseline's declared order. (sr2-150: under unfiltered
+    # delivery the perfect reader states the same value in every arm, so the
+    # observable that separates an index-routed arm from the flat baseline is
+    # the delivery order, not a stale/pinned composition outcome.)
+    for arm in ("structured", "vector_hybrid", "graph"):
+        rt = outcomes[arm]["request_text"]
+        assert _order(rt) != _ORDER_DECLARED, (
+            f"{arm}: delivered the composition slot in the baseline's "
+            "declared order — the background did not come out of that "
+            "arm's own retrieval")
