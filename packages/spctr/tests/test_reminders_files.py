@@ -153,6 +153,8 @@ def _due_file(path: Path) -> None:
         "status: pending\n"
         "channel: '42'\n"
         "topic: reminders\n"
+        "requester_id: '8'\n"
+        "requester_mention: '@8'\n"
         "platform: zulip\n"
         "---\n"
         "\n"
