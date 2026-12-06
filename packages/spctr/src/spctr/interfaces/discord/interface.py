@@ -797,7 +797,10 @@ class DiscordInterface:
     for att in attachments:
       filename = sanitize_filename(str(getattr(att, "filename", "") or "attachment"))
       size = int(getattr(att, "size", 0) or 0)
-      content_type = str(getattr(att, "content_type", "") or "application/octet-stream")
+      # Show the type as received (FR 7 / dec-1128): a present-but-empty
+      # content_type passes through as-is; the octet-stream default applies
+      # only when the attribute is absent.
+      content_type = str(getattr(att, "content_type", "application/octet-stream"))
       url = getattr(att, "url", None)
       if not url:
         logger.warning("Attachment %s has no URL; skipping", filename)

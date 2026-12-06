@@ -493,6 +493,8 @@ discord:
   thinking_message: "⏳ Thinking..."
   auto_thread: false
   channel_areas: {}
+  inbox_dir: ""
+  max_attachment_mb: 25
 ```
 
 | Field | Type | Default | Description |
@@ -512,6 +514,8 @@ discord:
 | `thinking_message` | str | `"⏳ Thinking..."` | The placeholder sent to the channel when a turn starts, before the model call; the answer replaces it by edit, and the in-progress message shows it until streamed text arrives |
 | `auto_thread` | bool | `false` | Start a thread for each new conversation |
 | `channel_areas` | dict[str, str] | `{}` | Channel ID (as a **string**) to area name. Overrides the name derived from the channel. `""` means "this channel has no area". Keyed on the **parent** channel for threads |
+| `inbox_dir` | str | `""` | Directory where inbound message attachments are saved before the agent's turn runs. `""` means the default `<workspace_root>/inbox/discord/`, created on demand |
+| `max_attachment_mb` | int | `25` | Size cap for a single inbound attachment, in MiB; larger attachments are skipped and named in the prompt block. **Declared-only:** cap enforcement lands with the hardening slice (spc-1144) |
 
 `users`, `guilds`, and `channels` are conjunctive access filters for both
 inbound messages and native slash commands. An empty filter is unrestricted.

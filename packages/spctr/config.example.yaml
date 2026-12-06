@@ -235,3 +235,5 @@ pipeline:
 #   auto_thread: false      # open a thread per new conversation
 #   channel_areas:          # string channel ID -> area; "" = no area; else the channel name
 #     "123456789": ""
+#   inbox_dir: ""           # where inbound attachments are saved; "" = <workspace_root>/inbox/discord
+#   max_attachment_mb: 25   # declared-only: cap enforcement lands with the hardening slice (spc-1144)

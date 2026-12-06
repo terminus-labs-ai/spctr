@@ -1468,6 +1468,43 @@ async def test_attachment_without_mention_no_turn_no_download(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_empty_content_type_shown_as_received(tmp_path) -> None:
+    """A present-but-empty content_type is shown as received (AC1-r2).
+
+    No sniffing, no application/octet-stream substitution: the prompt
+    block shows the empty type verbatim and the download proceeds.
+    """
+    agent, captured = _make_capturing_agent()
+    interface, mock_adapter = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(tmp_path / "inbox")), agent
+    )
+
+    msg = _make_message_with_attachments(
+      "what type is this?", [_make_attachment(content_type="")]
+    )
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+    ):
+        await interface._process_message(msg)
+
+    expected = tmp_path / "inbox" / "gui" / "crash.log"
+    assert expected.read_bytes() == b"attachment-bytes"
+    prompt = captured[0]
+    # The line ends with the empty type: "... bytes | " shown as received.
+    assert "crash.log | 1234 bytes | \n" in f"{prompt}\n"
+    assert "octet-stream" not in prompt
+    # No error was reported to the channel and the reply arrived normally.
+    texts = [
+      str(call.args[0]) if call.args else ""
+      for call in mock_adapter.send_message.call_args_list
+    ]
+    assert not any(
+      "failed" in t.lower() or "error" in t.lower() for t in texts
+    )
+    assert mock_adapter.send_message.called
+
+
+@pytest.mark.asyncio
 async def test_default_inbox_resolves_under_workspace_root(
     tmp_path, monkeypatch
 ) -> None:
