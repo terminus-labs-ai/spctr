@@ -766,13 +766,21 @@ agent:
     timezone: America/Phoenix
     poll_seconds: 30.0
     zulip_topic: reminders
-    # store_path: ~/.sr2/state/{agent}/reminders.sqlite   # default
+    # store_path: ~/.sr2/reminders/{agent}   # default (directory)
 ```
 
 One switch enables BOTH the `reminder` tool and the delivery loop; disabled
 (the default) registers neither. `timezone` is required (nonempty) when
 enabled and renders all reminder times. `store_path` supports `~` and
 `${VAR}`; `{agent}` is substituted with the agent name at wiring time.
+
+The store is a DIRECTORY holding one `<id>.md` file per reminder (spc-1138,
+harbinger FR 39): YAML frontmatter between `---` fences carries the schedule
+store's shape (`next_run_at`, `status`, `channel`, `topic`, plus the
+delivery details) and the body is the reminder text. An existing sqlite
+store at the old default (`state/{agent}/reminders.sqlite`) migrates once
+on first start — its rows become files and the sqlite file is renamed
+`reminders.sqlite.migrated-<stamp>` in place, never deleted.
 
 ### Delivery is per platform (spc-176)
 
