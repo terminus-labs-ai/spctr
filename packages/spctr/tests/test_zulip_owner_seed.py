@@ -23,9 +23,11 @@ Rows (the case table of
 The seed's fetch is pinned at the fake-Zulip seam — the boundary this module
 has always substituted — on the two facts FR 38 states as a bounded window:
 one fetch per unrecorded topic, carrying the ``owner_window`` count. The
-client's own wire shape (``anchor: "newest"``, ``num_before``) is pinned
-against a loopback Zulip server in
-``test_zulip_topic_ownership.py::test_client_topic_window_wire_shape``.
+seed's seam is the client's newest-first window fetch spelled
+``num_before`` (the real ``ZulipClient``'s ``get_topic_messages`` carries
+exactly that keyword; ``test_seed_window_through_real_client_and_wire_shape``
+runs the same seam through the real client, so one client signature satisfies
+both sides).
 
 Real: ``ZulipInterface``'s owner gate, the claim rules of
 ``classify_topic_opener`` / ``_claimed_owner``, the ``mention_only`` gate.
@@ -153,19 +155,37 @@ class _FakeZulip:
             f"(channel {channel_id}, topic {topic!r})"
         )
 
+    async def get_topic_window(
+            self, channel_id: int, topic: str, *, num_before: int) -> dict:
+        # The seed's bounded window read (FR 38): the ONE declared seam —
+        # the client's newest-first topic fetch carrying ``num_before`` as
+        # a keyword (the real ``ZulipClient``'s ``get_topic_messages``
+        # spells it exactly so, so one client signature satisfies the fake
+        # side and the real-client row in
+        # test_zulip_topic_ownership.py together). The script holds the
+        # full topic; the fake applies the bound the read carries.
+        self.window_calls.append(((channel_id, topic),
+                                  {"num_before": num_before}))
+        if self._window_fails:
+            raise ZulipTransportError("synthetic window fetch failure")
+        messages = list(self._topics.get((channel_id, topic)) or [])
+        bound = num_before if isinstance(num_before, int) else None
+        if bound is not None:
+            messages = messages[-bound:] if bound > 0 else []
+        return {"messages": messages}
+
     async def get_topic_messages(self, channel_id: int, topic: str,
                                  **query: Any) -> dict:
-        # The seed's bounded window and the Session's cold-topic restore
-        # share this seam (spc-1137: the seed fetches the newest
-        # ``owner_window`` entries, FR 37 caps the restore at the newest
-        # ``history_restore_limit``). The script holds the full topic; the
-        # fake applies whichever bound the read carries.
+        # The Session's cold-topic restore read (FR 37), capped at the
+        # newest ``history_restore_limit``. Recorded with the seed's window
+        # calls, so "one fetch per unrecorded topic" stays assertable while
+        # the restore stays a distinct, unbounded-shape read.
         self.window_calls.append(((channel_id, topic), dict(query)))
         if self._window_fails:
             raise ZulipTransportError("synthetic window fetch failure")
         messages = list(self._topics.get((channel_id, topic)) or [])
         bound = next((query[name] for name in
-                      ("num_before", "owner_window", "history_restore_limit")
+                      ("num_before", "history_restore_limit")
                       if isinstance(query.get(name), int)), None)
         if bound is not None:
             messages = messages[-bound:] if bound > 0 else []
@@ -256,11 +276,17 @@ async def test_ac19_6_later_edi_mention_seeds_other_and_miranda_is_silent():
         f"{mir._topic_owners.get(_key())!r}")
     assert ma.turns == [] and ma.creations == 0
     assert client.sends == []
-    # One bounded window fetch for the unrecorded topic, sized by config.
+    # One bounded window fetch for the unrecorded topic, sized by config:
+    # FR 38 fixes the window SIZE and the newest-first direction, not the
+    # argument spelling — the bound is however the client expresses it.
     queries = _window_queries(client, _key())
     assert len(queries) == 1, f"expected one seed fetch: {queries!r}"
-    assert queries[0].get("owner_window") == mir._config.owner_window, (
-        f"the seed fetch must carry the configured owner_window: {queries!r}")
+    bound = next((query[name] for query in queries for name in
+                  ("num_before", "owner_window")
+                  if isinstance(query.get(name), int)), None)
+    assert bound == mir._config.owner_window, (
+        f"the seed fetch must be bounded by the configured owner_window "
+        f"({mir._config.owner_window}): {queries!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -380,8 +406,11 @@ async def test_seed_window_count_comes_from_config_and_is_cached():
 
     queries = _window_queries(client, _key())
     assert len(queries) == 1, f"one seed fetch per topic: {queries!r}"
-    assert queries[0].get("owner_window") == 13, (
-        f"the seed fetch must carry owner_window=13: {queries!r}")
+    bound = next((query[name] for query in queries for name in
+                  ("num_before", "owner_window")
+                  if isinstance(query.get(name), int)), None)
+    assert bound == 13, (
+        f"the seed fetch must be bounded by owner_window=13: {queries!r}")
     assert mir._topic_owners[_key()] is TopicOwner.UNOWNED
 
 

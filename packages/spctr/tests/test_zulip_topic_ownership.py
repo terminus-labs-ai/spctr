@@ -112,9 +112,11 @@ class _FakeClient:
 
     spc-1137 (FR 38) moved the seed of an unrecorded topic from the opener
     to the topic's newest ``owner_window`` messages. The seed is therefore
-    the BOUNDED history read — one carrying ``num_before`` /
-    ``owner_window`` — which this fake counts into ``opener_calls``, fails
-    on ``opener_fails`` and answers with the topic's newest ``bound``
+    the BOUNDED window read ``get_topic_window(num_before=...)`` — spelled
+    to mirror the real client's ``get_topic_messages`` keyword, so one
+    client signature serves both the fake side and the real-client row
+    below. This fake counts it into ``opener_calls``, fails it on
+    ``opener_fails`` and answers with the topic's newest ``num_before``
     messages; the unbounded history read stays the Session's cold-topic
     probe, answered (empty) exactly as before. The opener read keeps its
     single-first-message shape: the seed no longer uses it, and its shape
@@ -142,23 +144,27 @@ class _FakeClient:
         messages = self._topics.get((channel_id, topic)) or []
         return {"messages": messages[:1]}
 
+    async def get_topic_window(
+            self, channel_id: int, topic: str, *, num_before: int) -> dict:
+        # The seed's window read (FR 38): counted, failed and answered like
+        # the opener read — newest-``num_before`` entries of the topic.
+        # Spelled ``num_before`` to mirror the real ``ZulipClient``'s
+        # ``get_topic_messages`` keyword, so ONE client signature satisfies
+        # this fake side and the real-client row
+        # (test_owner_seed_window_through_real_client) together.
+        key = (channel_id, topic)
+        self.opener_calls.append(key)
+        if self._opener_fails:
+            raise ZulipTransportError("synthetic seed failure")
+        messages = list(self._topics.get(key) or [])
+        if isinstance(num_before, int):
+            messages = messages[-num_before:] if num_before > 0 else []
+        return {"messages": messages}
+
     async def get_topic_messages(self, channel_id: int, topic: str,
                                  **query: Any) -> dict:
-        key = (channel_id, topic)
-        bound = next((query[name] for name in ("num_before", "owner_window")
-                      if isinstance(query.get(name), int)), None)
-        if bound is not None:
-            # The seed's window read (FR 38): counted, failed and answered
-            # like the opener read, newest-``bound`` entries of the topic.
-            self.opener_calls.append(key)
-            if self._opener_fails:
-                raise ZulipTransportError("synthetic seed failure")
-            messages = list(self._topics.get(key) or [])
-            if bound is not None:
-                messages = messages[-bound:] if bound > 0 else []
-            return {"messages": messages}
         # The Session's cold-topic history probe — unchanged.
-        self.history_calls.append(key)
+        self.history_calls.append((channel_id, topic))
         return {"messages": []}
 
     async def send_message(self, **kwargs: Any) -> int:
@@ -969,9 +975,17 @@ async def test_owner_seed_window_through_real_client(zulip_endpoint):
     assert iface._topic_owners[(CHANNEL, TOPIC)] is TopicOwner.OTHER
     assert dropped is True
     assert len(requests) == 1, f"one bounded seed fetch: {requests!r}"
-    assert requests[0]["query"]["anchor"] == "newest", (
+    query = requests[0]["query"]
+    # Same wire shape as the real client's newest-first window read: the
+    # seed fetches the topic's newest window — ``num_before`` messages back
+    # from the newest — never the opener read's ``anchor: oldest``.
+    assert query["anchor"] == "newest", (
         f"the seed fetches the topic's newest window, not its opener: "
-        f"{requests[0]['query']!r}")
+        f"{query!r}")
+    assert query["num_before"] == str(
+        ZulipConfig(zuliprc="/x").owner_window), (
+        f"the seed window is bounded by the configured owner_window: "
+        f"{query!r}")
 
 
 # ---------------------------------------------------------------------------
