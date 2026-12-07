@@ -6,6 +6,7 @@ and download_attachment (against a fake aiohttp session — no network).
 from __future__ import annotations
 
 import asyncio
+import math
 import sys
 from pathlib import Path
 
@@ -23,6 +24,52 @@ from spctr.interfaces.media import (
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from aiohttp_session_support import FakeSession  # noqa: E402
+
+
+class _CountingAsyncIterator:
+    """Async-only wrapper counting every chunk the consumer receives.
+
+    No ``__iter__``: a synchronous ``for`` over it must raise ``TypeError``,
+    like the real aiohttp contract the shared double mirrors.
+    """
+
+    def __init__(self, inner: object, session: "_CountingFakeSession") -> None:
+        self._inner = inner
+        self._session = session
+
+    def __aiter__(self) -> "_CountingAsyncIterator":
+        return self
+
+    async def __anext__(self) -> bytes:
+        chunk = await self._inner.__anext__()  # type: ignore[union-attr]
+        self._session.delivered_chunks += 1
+        return chunk
+
+
+class _CountingFakeSession(FakeSession):
+    """Local spc-1147 AC5 double: counts chunks delivered through the loop.
+
+    Subclasses the shared ``FakeSession`` and wraps its
+    ``iter_chunked`` result so every chunk the production
+    ``download_attachment`` write loop consumes via ``__anext__`` is
+    counted — delivered chunks, not merely the chunks the fake could
+    produce.
+    """
+
+    def __init__(self, data: bytes = b"", **kwargs: object) -> None:
+        super().__init__(data, **kwargs)
+        self.delivered_chunks = 0
+
+    def get(self, url: str) -> "object":
+        resp = super().get(url)
+        content = resp.content  # type: ignore[union-attr]
+        real_iter_chunked = content.iter_chunked
+
+        def counted_iter_chunked(n: int) -> _CountingAsyncIterator:
+            return _CountingAsyncIterator(real_iter_chunked(n), self)
+
+        resp.content.iter_chunked = counted_iter_chunked  # type: ignore[union-attr]
+        return resp
 
 
 class TestSanitizeFilename:
@@ -351,13 +398,18 @@ class TestDownloadAttachment:
 
         The payload spans two full production ``CHUNK_SIZE`` chunks plus a
         remainder, so the real ``iter_chunked(CHUNK_SIZE)`` contract of the
-        shared double delivers three chunks through the download path.
+        shared double delivers three chunks through the download path. The
+        counting double pins that chunk COUNT, not just the bytes: a
+        single-giant-chunk delivery would reassemble byte-identical but
+        must fail the exact-count assertion.
         """
         payload = bytes(range(256)) * ((2 * CHUNK_SIZE // 256) + 1)
 
+        session = _CountingFakeSession(payload)
+
         async def run() -> Path:
             return await download_attachment(
-                FakeSession(payload),
+                session,
                 "http://x/big.bin",
                 tmp_path,
                 "big.bin",
@@ -367,3 +419,8 @@ class TestDownloadAttachment:
         assert dest == tmp_path / "big.bin"
         assert dest.read_bytes() == payload
         assert len(payload) > 2 * CHUNK_SIZE  # genuinely multi-chunk
+        # spc-1147 AC5: the production write loop consumed exactly ceil of
+        # CHUNK_SIZE-sized chunks — with this payload, three.
+        assert session.delivered_chunks == math.ceil(len(payload) / CHUNK_SIZE)
+        assert session.delivered_chunks == 3
+        assert session.delivered_chunks > 1
