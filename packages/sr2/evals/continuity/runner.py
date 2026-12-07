@@ -577,12 +577,17 @@ def _tree_hash(dirpath: Path) -> str:
 
 
 def _results_relpath() -> str:
-    """The publication root's repo-root-relative path (Git never lists
-    untracked files individually, so results/-only churn from a published
-    run is invisible to ``git status --porcelain`` — but a run dir under
-    a pathspec that also covers corpus inputs still shows up as a
-    collapsed ``??`` line, so the evals-dir probe below asks for the
-    corpus inputs explicitly)."""
+    """The publication root's repo-root-relative path.
+
+    Note (sr2-187): the earlier claim that "Git never lists untracked
+    files individually" was wrong — while the root contains tracked
+    siblings, Git DOES list each new untracked run dir individually
+    (``?? <run-dir>/``) for whole-tree porcelain probes. The root is
+    gitignored per sr2-187, so whole-tree status stays clean; this
+    module's corpus probe excludes the root explicitly regardless.
+    (The evals-dir probe below still asks for the corpus inputs
+    explicitly: under a pathspec that also covers corpus inputs, a run
+    dir would show up as a collapsed ``??`` line.)"""
     return (_PKG_DIR / "results").relative_to(_REPO_ROOT).as_posix()
 
 

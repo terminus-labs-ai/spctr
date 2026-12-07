@@ -71,6 +71,16 @@ removed by retention, so a local re-run under a different run id cannot
 delete this committed directory; if Git is unavailable the retention
 step removes nothing and logs a warning.
 
+The publication root `evals/continuity/results/` is gitignored (sr2-187):
+while the root holds a tracked sibling, Git lists each new untracked run
+dir individually (`?? <run-id>/`), so local run churn used to dirty
+whole-tree porcelain cleanliness gates. Ignoring the root keeps the tree
+clean; committed publications such as the one above remain tracked
+(gitignore never untracks), and a republish must add them explicitly
+with `git add -f evals/continuity/results/<run-id>/`. The sr2-186
+run-id probe's exclusion of the publication root stays module code,
+unchanged.
+
 For comparison, the same corpus replayed at the previous source state
 (pricing background tokens at the output rate) produced observations
 byte-identical to this run and a `metrics.json` differing only in
