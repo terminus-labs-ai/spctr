@@ -8,3 +8,9 @@ dist/
 build/
 .pytest_cache/
 .mypy_cache/
+# sr2-187: a default-root run_baseline() publishes <run-id>/ under the
+# results root; while the root holds a tracked sibling, Git lists each new
+# untracked run dir individually, dirtying porcelain cleanliness gates.
+# Ignoring the root keeps the tree clean; committed publications stay
+# tracked and republishes need `git add -f`.
+evals/continuity/results/

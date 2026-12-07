@@ -111,7 +111,7 @@ class TestAttachmentPromptBlock:
             path=Path("/tmp/inbox/gui/crash.log"),
             skipped_reason=None,
         )
-        block = attachment_prompt_block([ref])
+        block = attachment_prompt_block([ref], header="Attachments:")
         assert "- /tmp/inbox/gui/crash.log | crash.log | 1234 bytes | text/plain" in block
 
     def test_skipped_ref_names_reason(self) -> None:
@@ -122,7 +122,7 @@ class TestAttachmentPromptBlock:
             path=None,
             skipped_reason="download failed: timeout",
         )
-        block = attachment_prompt_block([ref])
+        block = attachment_prompt_block([ref], header="Attachments:")
         assert "dump.bin | NOT SAVED (download failed: timeout)" in block
         assert "999 bytes" in block
 
@@ -135,10 +135,31 @@ class TestAttachmentPromptBlock:
             path=None,
             skipped_reason="over size cap: 31457280 bytes > 25 MB cap",
         )
-        block = attachment_prompt_block([ref])
+        block = attachment_prompt_block([ref], header="Attachments:")
         assert "huge.zip | NOT SAVED" in block
         assert "31457280 bytes" in block
         assert "25 MB cap" in block
+
+    def test_header_lands_first_line_verbatim(self) -> None:
+        """spc-1145: the header is caller-supplied config text, not a literal."""
+        ref = AttachmentRef(
+            filename="crash.log",
+            size=1234,
+            content_type="text/plain",
+            path=Path("/tmp/inbox/gui/crash.log"),
+            skipped_reason=None,
+        )
+        block = attachment_prompt_block([ref], header="Anhang:")
+        assert block.splitlines()[0] == "Anhang:"
+        assert "Attachments:" not in block
+
+    def test_requires_a_header(self) -> None:
+        """No default header literal survives in media.py (mandate)."""
+        import inspect
+
+        with pytest.raises(TypeError):
+            attachment_prompt_block([])  # type: ignore[call-arg]
+        assert "Attachments:" not in inspect.getsource(attachment_prompt_block)
 
 
 class _FailingSession:

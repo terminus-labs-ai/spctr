@@ -237,3 +237,4 @@ pipeline:
 #     "123456789": ""
 #   inbox_dir: ""           # where inbound attachments are saved; "" = <workspace_root>/inbox/discord
 #   max_attachment_mb: 25   # declared-only: cap enforcement lands with the hardening slice (spc-1144)
+#   attachments_header: "Attachments:"  # first line of the attachments block in the agent's prompt

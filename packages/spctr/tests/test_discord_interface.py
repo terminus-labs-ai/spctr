@@ -1405,6 +1405,48 @@ async def test_attachment_prompt_names_path_size_type(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_attachments_header_default_names_block_in_prompt(tmp_path) -> None:
+    """Default config renders the block under the 'Attachments:' header."""
+    agent, captured = _make_capturing_agent()
+    interface, _ = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(tmp_path / "inbox")), agent
+    )
+
+    msg = _make_message_with_attachments("check this", [_make_attachment()])
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+    ):
+        await interface._process_message(msg)
+
+    prompt = captured[0]
+    assert "Attachments:" in prompt
+
+
+@pytest.mark.asyncio
+async def test_attachments_header_override_lands_in_prompt(tmp_path) -> None:
+    """spc-1145: the block header is config text, varied per deployment."""
+    agent, captured = _make_capturing_agent()
+    interface, _ = await _started_interface(
+        DiscordConfig(
+            token="t",
+            inbox_dir=str(tmp_path / "inbox"),
+            attachments_header="Dateien:",
+        ),
+        agent,
+    )
+
+    msg = _make_message_with_attachments("check this", [_make_attachment()])
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+    ):
+        await interface._process_message(msg)
+
+    prompt = captured[0]
+    assert "Dateien:" in prompt
+    assert "Attachments:" not in prompt
+
+
+@pytest.mark.asyncio
 async def test_attachment_only_with_mention_triggers_turn(tmp_path) -> None:
     """An attachment-only message with a mention triggers a turn (FR 2)."""
     agent, captured = _make_capturing_agent()
