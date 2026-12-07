@@ -64,6 +64,8 @@ from spctr.interfaces.media import (
   AttachmentRef,
   attachment_prompt_block,
   download_attachment,
+  image_blocks_for,
+  is_image_content_type,
   sanitize_filename,
 )
 from spctr.workspace import resolve_workspace_root
@@ -733,13 +735,26 @@ class DiscordInterface:
       # spc-1143: the respond decision has passed, so download any
       # attachments and name them in the prompt before the turn runs
       # (FR 1/FR 3). Skipped or failed attachments are noted, never fatal.
+      # spc-1149: when the active model has vision, image attachments also
+      # ride the turn as base64 image content parts.
       refs = await self._download_attachments(message)
+      images = self._vision_image_blocks(refs)
       if refs:
-        block = attachment_prompt_block(refs, header=self.config.attachments_header)
+        image_count = sum(
+          1
+          for ref in refs
+          if ref.path is not None and is_image_content_type(ref.content_type)
+        )
+        block = attachment_prompt_block(
+          refs,
+          header=self.config.attachments_header,
+          vision=self._active_model_vision(),
+          image_count=image_count,
+        )
         content = f"{content}\n\n{block}" if content else block
 
       # Regular message — process through the agent (cancellable via /stop)
-      await self._run_agent(content, target_channel_id)
+      await self._run_agent(content, target_channel_id, images)
     finally:
       self._schedules_turn_close(schedules_token)
       self._reminders_turn_close(reminders_token)
@@ -867,6 +882,30 @@ class DiscordInterface:
         )
     return refs
 
+  def _active_model_vision(self) -> bool:
+    """Whether the active model accepts image content parts (spc-1149).
+
+    Read from the whole-config source's active ``ModelConfig.vision``.
+    Any other config path (plain source, tests) has no model metadata and
+    answers False — the pre-vision behavior.
+    """
+    if isinstance(self._config_source, DiscordConfigView):
+      mc = self._config_source.source.current.active_model_config
+      if mc is not None:
+        return bool(mc.vision)
+    return False
+
+  def _vision_image_blocks(self, refs: list[AttachmentRef]) -> list[Any]:
+    """ImageBlocks for saved image attachments when the model has vision.
+
+    Empty when vision is off (the spc-1143 text-only behavior) or when no
+    saved attachment is an image. Never raises: load failures are skipped
+    inside :func:`image_blocks_for`.
+    """
+    if not self._active_model_vision():
+      return []
+    return image_blocks_for(refs)
+
   def _command_context(self, channel_id: int) -> CommandContext:
     """Build a CommandContext, enriched with live model info when available.
 
@@ -893,7 +932,12 @@ class DiscordInterface:
       area=area,
     )
 
-  async def _run_agent(self, content: str, channel_id: int) -> None:
+  async def _run_agent(
+    self,
+    content: str,
+    channel_id: int,
+    images: list[Any] | None = None,
+  ) -> None:
     """Run one agent turn as a cancellable task so /stop can abort it.
 
     The turn runs as a tracked ``asyncio.Task`` keyed by channel. If /stop
@@ -906,7 +950,9 @@ class DiscordInterface:
     set around ``_process_message`` reaches the tool the model calls
     over here.
     """
-    task = asyncio.ensure_future(self._process_through_agent(content, channel_id))
+    task = asyncio.ensure_future(
+      self._process_through_agent(content, channel_id, images)
+    )
     self._active_runs[channel_id] = task
     try:
       await task
@@ -1190,6 +1236,7 @@ class DiscordInterface:
     self,
     content: str,
     channel_id: int,
+    images: list[Any] | None = None,
   ) -> None:
     """Route a message through the Agent and stream the response.
 
@@ -1199,16 +1246,27 @@ class DiscordInterface:
     Args:
         content: The user's message text.
         channel_id: Discord channel ID.
+        images: Base64 image blocks riding this turn as vision content
+            (spc-1149); None or empty for text-only turns.
     """
     if self._adapter is None or self._agent is None:
       return
 
     session = self._session_map.get_or_create(channel_id)
 
-    # Append user message to channel history
-    session.history.append(
-      {"role": "user", "content": [{"type": "text", "text": content}]}
-    )
+    # Append user message to channel history. Image blocks are stored on
+    # the turn so later restores replay them into the model request
+    # (spc-1149); the increment itself is text-only.
+    turn_blocks: list[dict[str, Any]] = [{"type": "text", "text": content}]
+    for image in images or []:
+      turn_blocks.append(
+        {
+          "type": "image",
+          "media_type": image.media_type,
+          "data": image.data,
+        }
+      )
+    session.history.append({"role": "user", "content": turn_blocks})
 
     # Send initial placeholder message for streaming
     thinking_msg = await self._adapter.send_message(
@@ -1562,7 +1620,7 @@ class DiscordInterface:
     Args:
         session: The ChannelSession containing serialized history.
     """
-    from sr2.models import Message, TextBlock
+    from sr2.models import ImageBlock, Message, TextBlock
 
     # Agent.history is a getter-only property (delegates to Session) — never
     # assign to it. Setting session_id rebuilds a fresh Session (empty
@@ -1577,5 +1635,13 @@ class DiscordInterface:
       for block in entry.get("content", []):
         if block.get("type") == "text":
           blocks.append(TextBlock(text=block.get("text", "")))
+        elif block.get("type") == "image":
+          # spc-1149: stored image attachments replay as vision content.
+          blocks.append(
+            ImageBlock(
+              media_type=block.get("media_type", "image/png"),
+              data=block.get("data", ""),
+            )
+          )
       if blocks:
         self._agent.history.append(Message(role=role, content=blocks))

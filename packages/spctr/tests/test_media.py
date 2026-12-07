@@ -6,17 +6,22 @@ and download_attachment (against a fake aiohttp session — no network).
 from __future__ import annotations
 
 import asyncio
+import base64
 import math
 import sys
 from pathlib import Path
 
 import pytest
 
+from sr2.models import ImageBlock
+
 from spctr.interfaces.media import (
   CHUNK_SIZE,
   AttachmentRef,
   attachment_prompt_block,
   download_attachment,
+  image_blocks_for,
+  is_image_content_type,
   sanitize_filename,
   unique_destination,
 )
@@ -424,3 +429,105 @@ class TestDownloadAttachment:
         assert session.delivered_chunks == math.ceil(len(payload) / CHUNK_SIZE)
         assert session.delivered_chunks == 3
         assert session.delivered_chunks > 1
+
+
+# ---------------------------------------------------------------------------
+# Vision passthrough (spc-1149): image refs become base64 ImageBlocks, and
+# the prompt block carries a capability note in both directions.
+# ---------------------------------------------------------------------------
+
+def _image_ref(tmp_path: Path, name: str = "pose.png", data: bytes = b"png-bytes") -> AttachmentRef:
+    path = tmp_path / name
+    path.write_bytes(data)
+    return AttachmentRef(
+        filename=name,
+        size=len(data),
+        content_type="image/png",
+        path=path,
+        skipped_reason=None,
+    )
+
+
+def _text_ref() -> AttachmentRef:
+    return AttachmentRef(
+        filename="crash.log",
+        size=10,
+        content_type="text/plain",
+        path=Path("/tmp/inbox/gui/crash.log"),
+        skipped_reason=None,
+    )
+
+
+class TestIsImageContentType:
+    def test_image_types_match(self) -> None:
+        assert is_image_content_type("image/png")
+        assert is_image_content_type("image/jpeg")
+
+    def test_non_images_do_not(self) -> None:
+        assert not is_image_content_type("text/plain")
+        assert not is_image_content_type("application/octet-stream")
+
+    def test_case_insensitive(self) -> None:
+        assert is_image_content_type("Image/PNG")
+
+
+class TestImageBlocksFor:
+    def test_saved_image_ref_loads_as_block(self, tmp_path: Path) -> None:
+        ref = _image_ref(tmp_path)
+        blocks = image_blocks_for([ref])
+        assert len(blocks) == 1
+        assert isinstance(blocks[0], ImageBlock)
+        assert blocks[0].media_type == "image/png"
+        assert base64.b64decode(blocks[0].data) == b"png-bytes"
+
+    def test_non_image_refs_are_skipped(self, tmp_path: Path) -> None:
+        assert image_blocks_for([_text_ref()]) == []
+
+    def test_skipped_refs_are_skipped(self) -> None:
+        ref = AttachmentRef(
+            filename="x.png", size=1, content_type="image/png",
+            path=None, skipped_reason="no download URL",
+        )
+        assert image_blocks_for([ref]) == []
+
+    def test_unreadable_file_is_skipped_not_raised(self, tmp_path: Path) -> None:
+        ref = AttachmentRef(
+            filename="gone.png", size=1, content_type="image/png",
+            path=tmp_path / "gone.png", skipped_reason=None,
+        )
+        assert image_blocks_for([ref]) == []
+
+    def test_multiple_images_keep_order(self, tmp_path: Path) -> None:
+        refs = [
+            _image_ref(tmp_path, "a.png", b"first"),
+            _text_ref(),
+            _image_ref(tmp_path, "b.png", b"second"),
+        ]
+        blocks = image_blocks_for(refs)
+        assert [base64.b64decode(b.data) for b in blocks] == [b"first", b"second"]
+
+
+class TestPromptBlockVisionNotes:
+    def test_vision_model_with_images_notes_pixels_visible(self, tmp_path: Path) -> None:
+        block = attachment_prompt_block(
+            [_image_ref(tmp_path)], header="Attachments:", vision=True, image_count=1
+        )
+        assert "vision content" in block
+        assert "you can see the pixels" in block
+
+    def test_non_vision_model_notes_pixels_invisible(self, tmp_path: Path) -> None:
+        block = attachment_prompt_block(
+            [_image_ref(tmp_path)], header="Attachments:", vision=False, image_count=1
+        )
+        assert "no vision" in block
+        assert "cannot see their pixels" in block
+
+    def test_no_images_adds_no_note(self, tmp_path: Path) -> None:
+        block = attachment_prompt_block(
+            [_text_ref()], header="Attachments:", vision=True, image_count=0
+        )
+        assert "pixels" not in block
+
+    def test_vision_kwargs_default_off(self, tmp_path: Path) -> None:
+        block = attachment_prompt_block([_image_ref(tmp_path)], header="Attachments:")
+        assert "pixels" not in block
