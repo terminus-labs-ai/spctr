@@ -1,6 +1,6 @@
 {
   "correctness": 1.0,
-  "cost": 0.14826,
+  "cost": 0.03312,
   "hallucination": 0,
   "irrelevant_context": 0.37052568945760994,
   "latency": {

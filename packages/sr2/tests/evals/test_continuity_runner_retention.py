@@ -38,8 +38,8 @@ from evals.continuity import runner as crunner
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESULTS_ROOT = REPO_ROOT / "evals" / "continuity" / "results"
 TRACKED_PUBLISHED_DIR = RESULTS_ROOT / (
-    "46db4b826a2f64a993bf4a1431360b6f32b2a31e55556227898e81deb4e2f32a"
-    "+5154f3b6233078493e1a2fca1451d5b9601acb5a"
+    "632a16c6f04533b8afec389c569d5515c3256794"
+    "+87e75fcb838af14ef35a3a8cbc1d9c5e3f1f286617007163a7e311043e837712"
 )
 
 # Two untracked stale run dirs, ordered by mtime (A older than B).

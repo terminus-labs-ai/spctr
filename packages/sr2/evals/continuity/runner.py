@@ -377,11 +377,11 @@ def token_buckets(compiled_request: CompiledRequest) -> tuple[int, int]:
 
 
 def cost(prompt_tokens: int, background_tokens: int, pricing: dict) -> float:
-    """Tokens × pinned price table: prompt counts priced at
-    ``usd_per_mtok_input``, background counts at ``usd_per_mtok_output``,
-    per megatoken."""
-    return (prompt_tokens * float(pricing["usd_per_mtok_input"])
-            + background_tokens * float(pricing["usd_per_mtok_output"])) / 1e6
+    """Tokens × pinned price table: prompt and background counts are both
+    compiled-request input and priced at ``usd_per_mtok_input``, per
+    megatoken."""
+    return ((prompt_tokens + background_tokens)
+            * float(pricing["usd_per_mtok_input"])) / 1e6
 
 
 def latency_stats(runs: Sequence[Sequence[float]]) -> dict:
