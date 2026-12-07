@@ -173,10 +173,10 @@ selecting work the tie-breaker exists to compare.
 For refresh context, the `latency.json` committed with this run (scored
 runs 2–5, run 1 discarded as warm-up) measured:
 
-- measured median: **0.000299 s**
-- measured p95: **0.000500 s**
+- measured median: **0.000417 s**
+- measured p95: **0.001126 s**
 
-The pinned median is ~67× the measured median (0.02 / 0.000299) and the
-pinned p95 is ~60× the measured p95 (0.03 / 0.000500); they document the
+The pinned median is ~48× the measured median (0.02 / 0.000417) and the
+pinned p95 is ~27× the measured p95 (0.03 / 0.001126); they document the
 metric shape, not this checkout's wall clock. Read the live figures
 from the run dir's `latency.json` instead.
