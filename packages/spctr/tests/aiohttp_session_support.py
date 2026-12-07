@@ -41,9 +41,9 @@ class FakeSession:
     """Fake aiohttp session serving fixed bytes — no network.
 
     ``data`` may be omitted when the class stands in for the real
-    ``aiohttp.ClientSession`` under ``patch``: the constructor then ignores
-    its arguments (production passes a ``timeout=`` keyword) and ``get``
-    serves the module default bytes.
+    ``aiohttp.ClientSession`` under ``patch``: extra keyword arguments
+    (production passes ``timeout=``) are ignored and ``get`` serves the
+    module default bytes.
     """
 
     def __init__(self, data: bytes = b"attachment-bytes", **kwargs: object) -> None:
