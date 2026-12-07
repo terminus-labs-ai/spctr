@@ -17,11 +17,14 @@ leaves nothing behind.
 """
 from __future__ import annotations
 
+import base64
 import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from sr2.models import ImageBlock
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +108,13 @@ def unique_destination(directory: Path, filename: str) -> Path:
         return candidate
 
 
-def attachment_prompt_block(refs: list[AttachmentRef], *, header: str) -> str:
+def attachment_prompt_block(
+  refs: list[AttachmentRef],
+  *,
+  header: str,
+  vision: bool = False,
+  image_count: int = 0,
+) -> str:
     """Render the attachments block appended to the agent's prompt.
 
     ``header`` is the block's first line. It is text sent to the model,
@@ -117,6 +126,12 @@ def attachment_prompt_block(refs: list[AttachmentRef], *, header: str) -> str:
     One line per reference: the absolute saved path, filename, byte
     size and content type — or, for a skipped/failed attachment, its
     filename, size, content type and the reason it was not saved.
+
+    spc-1149: ``vision`` adds a capability line. When the active model
+    accepts image content parts and ``image_count`` images ride the turn,
+    the agent is told the pixels are visible; when the model has no
+    vision, it is told the images are bytes on disk only, so it describes
+    them from metadata instead of hallucinating a look.
     """
     lines = [header]
     for ref in refs:
@@ -130,6 +145,17 @@ def attachment_prompt_block(refs: list[AttachmentRef], *, header: str) -> str:
                 f"- {ref.filename} | NOT SAVED ({ref.skipped_reason}) | "
                 f"{ref.size} bytes | {ref.content_type}"
             )
+    if vision and image_count:
+        lines.append(
+            f"- {image_count} image attachment(s) are attached to this turn "
+            "as vision content: you can see the pixels directly."
+        )
+    elif image_count:
+        lines.append(
+            f"- {image_count} image attachment(s) are saved on disk but this "
+            "model has no vision: you cannot see their pixels. Describe them "
+            "from filename/metadata only, or ask another agent with eyes."
+        )
     return "\n".join(lines)
 
 
@@ -158,3 +184,33 @@ async def download_attachment(session: Any, url: str, directory: Path, filename:
             dest.unlink(missing_ok=True)
             raise
     return dest
+
+
+def is_image_content_type(content_type: str) -> bool:
+    """True when ``content_type`` names an image the model could look at."""
+    return content_type.lower().startswith("image/")
+
+
+def image_blocks_for(refs: list[AttachmentRef]) -> list[ImageBlock]:
+    """Load every saved image attachment as a base64 ``ImageBlock`` (spc-1149).
+
+    Only refs with a saved path and an ``image/`` content type qualify. A
+    file that vanished between download and load, or whose bytes cannot be
+    read, is skipped with a warning — vision is best-effort on top of the
+    text prompt block, never fatal to the turn.
+    """
+    blocks: list[ImageBlock] = []
+    for ref in refs:
+        if ref.path is None or not is_image_content_type(ref.content_type):
+            continue
+        try:
+            data = ref.path.read_bytes()
+        except OSError as exc:
+            logger.warning(
+                "Attachment %s unreadable for vision: %s", ref.filename, exc
+            )
+            continue
+        blocks.append(
+            ImageBlock(media_type=ref.content_type, data=base64.b64encode(data).decode("ascii"))
+        )
+    return blocks

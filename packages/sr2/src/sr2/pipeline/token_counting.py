@@ -6,6 +6,7 @@ import json
 
 from sr2.models import (
     ContentBlock,
+    ImageBlock,
     Message,
     TextBlock,
     ThinkingBlock,
@@ -32,6 +33,11 @@ class CharacterTokenCounter:
                 total_chars += self._chars(block.content)
             elif isinstance(block, (TextBlock, ThinkingBlock)):
                 total_chars += len(block.text)
+            elif isinstance(block, ImageBlock):
+                # spc-1149: base64 data dominates the wire payload; count the
+                # encoded length (the hub's chars/4 estimate sees the same
+                # bytes via json.dumps).
+                total_chars += len(block.media_type) + len(block.data)
             elif isinstance(block, ToolUseBlock):
                 total_chars += len(block.name) + len(json.dumps(block.input))
             elif isinstance(block, ToolResultBlock):

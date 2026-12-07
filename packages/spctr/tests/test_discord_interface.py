@@ -950,7 +950,7 @@ async def test_slash_ask_anchors_then_routes_to_agent() -> None:
 
     anchor = mock_adapter.interaction_send.call_args[0][1]
     assert "what is the weather?" in anchor
-    proc.assert_awaited_once_with("what is the weather?", 42)
+    proc.assert_awaited_once_with("what is the weather?", 42, None)
 
 
 @pytest.mark.asyncio
@@ -1009,7 +1009,7 @@ async def test_allowed_slash_applies_config_and_executes() -> None:
         await interface._handle_slash("ask", "hi", _make_mock_interaction(73))
 
     apply.assert_called_once()
-    process.assert_awaited_once_with("hi", 73)
+    process.assert_awaited_once_with("hi", 73, None)
 
 
 @pytest.mark.asyncio
@@ -1040,7 +1040,7 @@ async def test_native_slash_uses_real_shared_parent_channel_gate() -> None:
         await interface._handle_slash("ask", "allowed", allowed_thread)
         await interface._handle_slash("ask", "denied", denied_thread)
 
-    process.assert_awaited_once_with("allowed", 999)
+    process.assert_awaited_once_with("allowed", 999, None)
     assert adapter.interaction_send.await_count == 2
 
 
@@ -1999,3 +1999,142 @@ async def test_failed_download_does_not_claim_the_name_a_retry_would_need(
     assert sorted(p.name for p in (inbox / "gui").iterdir()) == ["x.png"]
     assert (inbox / "gui" / "x.png").read_bytes() == b"recovered-bytes"
     assert "x.png | NOT SAVED" not in captured[1]
+
+
+# ---------------------------------------------------------------------------
+# Vision passthrough (spc-1149): image attachments ride the turn as base64
+# content parts when the active model has vision, and are stored on the
+# channel turn so restores replay them.
+# ---------------------------------------------------------------------------
+
+import base64 as _b64  # noqa: E402
+
+from spctr.config import AgentConfig, ModelConfig, SpctrConfig  # noqa: E402
+from spctr.config_source import SpctrConfigSource  # noqa: E402
+from spctr.interfaces.discord.config_source import DiscordConfigView  # noqa: E402
+from sr2.models import ImageBlock, TextBlock  # noqa: E402
+
+
+def _spctr_vision(active_vision: bool, inbox: str = "/tmp/spc-1149-inbox") -> SpctrConfig:
+    return SpctrConfig(
+        agent=AgentConfig(name="t"),
+        models={
+            "default": ModelConfig(
+                model="GLM-5.3-Flash-EXL3",
+                base_url="http://relay/v1",
+                vision=active_vision,
+            ),
+        },
+        pipeline={"layers": []},
+        discord=DiscordConfig(token="t", inbox_dir=inbox),
+    )
+
+
+def _view_interface_with_vision(
+    active_vision: bool, agent: Any, inbox: str = "/tmp/spc-1149-inbox"
+) -> DiscordInterface:
+    source = SpctrConfigSource.static(_spctr_vision(active_vision, inbox))
+    interface = DiscordInterface(config_source=DiscordConfigView(source))
+    interface._agent = agent
+    interface._adapter = _make_mock_adapter()
+    return interface
+
+
+def _image_attachment(
+    filename: str = "pose0.85_00065_.png",
+    size: int = 141_312,
+    content_type: str = "image/png",
+) -> MagicMock:
+    return _make_attachment(
+        filename=filename,
+        size=size,
+        content_type=content_type,
+        url="https://cdn.discordapp.com/attachments/1/pose.png",
+    )
+
+
+@pytest.mark.asyncio
+async def test_vision_model_stores_image_blocks_on_the_turn(tmp_path) -> None:
+    """A vision model's image turn carries stored image blocks in history."""
+    agent, captured = _make_capturing_agent()
+    interface = _view_interface_with_vision(True, agent, str(tmp_path / "inbox"))
+
+    msg = _make_message_with_attachments(
+        "what is this?", [_image_attachment()]
+    )
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
+    ):
+        await interface._process_message(msg)
+
+    session = interface._session_map.get_or_create(12345)
+    turn = session.history[0]
+    kinds = [b["type"] for b in turn["content"]]
+    assert "image" in kinds
+    image_block = next(b for b in turn["content"] if b["type"] == "image")
+    assert image_block["media_type"] == "image/png"
+    assert _b64.b64decode(image_block["data"]) == b"attachment-bytes"
+    # The prompt still names the saved path for the file tools.
+    assert "pose0.85_00065_.png" in captured[0]
+    # And the capability note says the pixels are visible.
+    assert "you can see the pixels" in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_non_vision_model_stores_no_image_blocks(tmp_path) -> None:
+    """Without the vision flag, behavior is exactly spc-1143's text-only."""
+    agent, captured = _make_capturing_agent()
+    interface = _view_interface_with_vision(False, agent, str(tmp_path / "inbox"))
+
+    msg = _make_message_with_attachments(
+        "what is this?", [_image_attachment()]
+    )
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
+    ):
+        await interface._process_message(msg)
+
+    session = interface._session_map.get_or_create(12345)
+    turn = session.history[0]
+    assert all(b["type"] == "text" for b in turn["content"])
+    assert "cannot see their pixels" in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_vision_off_by_default_on_plain_config(tmp_path) -> None:
+    """A plain DiscordConfig (no model metadata) never enables vision."""
+    agent, _ = _make_capturing_agent()
+    interface, _ = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(tmp_path / "inbox")), agent
+    )
+    assert interface._active_model_vision() is False
+    assert interface._vision_image_blocks([]) == []
+
+
+@pytest.mark.asyncio
+async def test_restore_history_rebuilds_image_blocks(tmp_path) -> None:
+    """Stored image blocks come back as ImageBlocks on the agent's history."""
+    agent = MagicMock()
+    agent.history = []
+    agent.session_id = "discord-vision-restore"
+
+    interface = _view_interface_with_vision(True, agent)
+    session = interface._session_map.get_or_create(12345)
+    session.history.append(
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "what is this?"},
+                {"type": "image", "media_type": "image/png", "data": "aGVsbG8="},
+            ],
+        }
+    )
+
+    interface._restore_history(session)
+
+    assert len(agent.history) == 1
+    msg = agent.history[0]
+    assert msg.role == "user"
+    assert isinstance(msg.content[0], TextBlock)
+    assert isinstance(msg.content[1], ImageBlock)
+    assert msg.content[1].data == "aGVsbG8="
