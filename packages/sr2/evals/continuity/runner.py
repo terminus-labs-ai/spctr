@@ -576,7 +576,43 @@ def _tree_hash(dirpath: Path) -> str:
     return h.hexdigest()
 
 
+def _results_relpath() -> str:
+    """The publication root's repo-root-relative path (Git never lists
+    untracked files individually, so results/-only churn from a published
+    run is invisible to ``git status --porcelain`` — but a run dir under
+    a pathspec that also covers corpus inputs still shows up as a
+    collapsed ``??`` line, so the evals-dir probe below asks for the
+    corpus inputs explicitly)."""
+    return (_PKG_DIR / "results").relative_to(_REPO_ROOT).as_posix()
+
+
+def _corpus_relpaths() -> tuple[str, ...]:
+    """The corpus input files (repo-root-relative, sorted): every file
+    under ``evals/continuity`` except the publication root — the
+    scenarios, models, delivery, pricing and equivalent corpus members
+    (sr2-186, option (a))."""
+    results_rel = _results_relpath()
+    relpaths: list[str] = []
+    for p in sorted(_PKG_DIR.rglob("*")):
+        if not p.is_file() or "__pycache__" in p.parts:
+            continue
+        rel = p.relative_to(_REPO_ROOT).as_posix()
+        if rel == results_rel or rel.startswith(results_rel + "/"):
+            continue
+        relpaths.append(rel)
+    return tuple(relpaths)
+
+
 def _dirty(relpath: str) -> bool:
+    """Whether *relpath* differs from HEAD in the worktree — with the
+    publication root excluded (sr2-186, option (a)): publishing a run
+    under the default root must never dirty the probe of the very tree
+    whose corpus part the run id names. Corpus members are still probed;
+    when *relpath* is (or contains) the publication root, everything it
+    names is publication churn, so the probe reports clean."""
+    if relpath in ("evals/continuity", _results_relpath()):
+        return bool(_git_output("status", "--porcelain",
+                                "--", *_corpus_relpaths()))
     proc = subprocess.run(["git", "status", "--porcelain", "--", relpath],
                           cwd=_REPO_ROOT, capture_output=True, text=True)
     return proc.returncode != 0 or bool(proc.stdout.strip())
@@ -586,7 +622,17 @@ def run_id() -> str:
     """``<corpus-git-sha>+<sr2-git-sha>`` — the versioned-corpus identity
     (Metric Contract). Each part is the checkout's HEAD when its directory
     is committed; in a dirty worktree it is the SHA-256 tree hash of that
-    directory (a dirty worktree legitimately hashes away from HEAD)."""
+    directory (a dirty worktree legitimately hashes away from HEAD).
+
+    sr2-186 (owner ruling, option (a)): the corpus dirtiness probe covers
+    the corpus inputs only — the publication root
+    ``evals/continuity/results/`` is excluded, so publishing a run never
+    moves the identity of its own next publication (untracked publication
+    churn is invisible to the probe, and the tree hash of the corpus
+    inputs is a function of the corpus alone). Not via gitignore: the
+    exclusion belongs to this module. When the two parts coincide (a
+    clean single-HEAD checkout), the sr2 part resolves to the hash so the
+    id keeps two distinct parts."""
     head = _git_output("rev-parse", "HEAD") or _tree_hash(_REPO_ROOT)
     corpus = head if not _dirty("evals/continuity") else _tree_hash(_PKG_DIR)
     sr2 = head if not _dirty("src/sr2") else _tree_hash(
