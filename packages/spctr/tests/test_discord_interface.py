@@ -1414,7 +1414,7 @@ async def test_attachments_header_default_names_block_in_prompt(tmp_path) -> Non
 
     msg = _make_message_with_attachments("check this", [_make_attachment()])
     with patch(
-        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
     ):
         await interface._process_message(msg)
 
@@ -1437,7 +1437,7 @@ async def test_attachments_header_override_lands_in_prompt(tmp_path) -> None:
 
     msg = _make_message_with_attachments("check this", [_make_attachment()])
     with patch(
-        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
     ):
         await interface._process_message(msg)
 
