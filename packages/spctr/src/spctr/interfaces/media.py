@@ -5,14 +5,15 @@ Zulip increments (spc-1142). Covers the attachment reference record,
 filename sanitization, collision-safe destination resolution, the
 prompt block shown to the agent, and the async download itself.
 
-Scope note (spc-1142 slice 2, spc-1144): sanitization strips every
-directory component — ``/`` and, because Discord clients arrive from
-Windows too, ``\\`` — and falls back to ``attachment`` for a name that
-sanitizes to empty or to pure dots. There is deliberately no extension
-allowlist and no case folding. Destination claiming creates the file
-exclusively, so a saved file is never overwritten even by a concurrent
-writer, and the download claims its name only once the bytes have
-arrived, so a failed fetch leaves nothing behind.
+Scope note (spc-1142 slice 2, spc-1144, spc-1147): sanitization strips
+every directory component — ``/`` and, because Discord clients arrive
+from Windows too, ``\\`` — and falls back to ``attachment`` for a name
+that sanitizes to empty or to pure dots. There is deliberately no
+extension allowlist and no case folding. Destination claiming creates
+the file exclusively, so a saved file is never overwritten even by a
+concurrent writer; the download claims its name before streaming begins
+and deletes the claimed file if the stream fails, so a failed fetch
+leaves nothing behind.
 """
 from __future__ import annotations
 
@@ -23,6 +24,12 @@ from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# How much of the response body to buffer and write per chunk. The body
+# is streamed to disk in chunks of this size (spc-1147) so a large
+# attachment never accumulates in memory; it is a performance seam, not
+# a configurable behavior.
+CHUNK_SIZE = 64 * 1024
 
 
 @dataclass
@@ -129,18 +136,25 @@ def attachment_prompt_block(refs: list[AttachmentRef], *, header: str) -> str:
 async def download_attachment(session: Any, url: str, directory: Path, filename: str) -> Path:
     """Download ``url`` into ``directory`` as ``filename``; return the saved path.
 
-    The bytes are fetched first, so a failing download leaves no stub file
-    behind; only then is the destination claimed through
-    :func:`unique_destination` (an exclusive create), and the bytes written
-    into it. A name already on disk — an earlier message's attachment, since
-    the inbox persists — is therefore never overwritten, and a 0-byte body
-    is a successful download of an empty file. Raises on HTTP errors and
-    timeouts — callers translate exceptions into a skipped ``AttachmentRef``.
+    The destination is claimed first through :func:`unique_destination`
+    (an exclusive create); the response body is then streamed into it in
+    chunks of :data:`CHUNK_SIZE`, never buffered whole. A name already on
+    disk — an earlier message's attachment, since the inbox persists — is
+    therefore never overwritten, and a 0-byte body is a successful
+    download of an empty file. If the stream fails after the claim (HTTP
+    errors fail earlier, at ``raise_for_status``, before any claim), the
+    claimed partial file is deleted so a failed download leaves no trace
+    behind. Raises on HTTP errors and timeouts — callers translate
+    exceptions into a skipped ``AttachmentRef``.
     """
     async with session.get(url) as resp:
         resp.raise_for_status()
-        data = await resp.read()
-    dest = unique_destination(directory, filename)
-    with open(dest, "wb") as fh:
-        fh.write(data)
+        dest = unique_destination(directory, filename)
+        try:
+            with open(dest, "wb") as fh:
+                for chunk in resp.content.iter_chunked(CHUNK_SIZE):
+                    fh.write(chunk)
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
     return dest

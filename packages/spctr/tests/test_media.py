@@ -157,15 +157,27 @@ class TestAttachmentPromptBlock:
         assert "Attachments:" not in inspect.getsource(attachment_prompt_block)
 
 
-class _FakeResponse:
-    def __init__(self, data: bytes) -> None:
+class _FakeContent:
+    """Emulates aiohttp's ``resp.content`` chunked-read surface."""
+
+    def __init__(self, data: bytes, chunk_size: int = 2) -> None:
         self._data = data
+        self._chunk_size = chunk_size
+
+    def iter_chunked(self, n: int):
+        for i in range(0, len(self._data), self._chunk_size):
+            yield self._data[i : i + self._chunk_size]
+        return self._data[:0]
+
+
+class _FakeResponse:
+    def __init__(self, data: bytes, chunk_size: int = 2) -> None:
+        self._data = data
+        self._chunk_size = chunk_size
+        self.content = _FakeContent(data, chunk_size)
 
     def raise_for_status(self) -> None:
         pass
-
-    async def read(self) -> bytes:
-        return self._data
 
     async def __aenter__(self) -> "_FakeResponse":
         return self
@@ -177,8 +189,9 @@ class _FakeResponse:
 class _FakeSession:
     """Fake aiohttp session serving fixed bytes — no network."""
 
-    def __init__(self, data: bytes = b"file-bytes") -> None:
+    def __init__(self, data: bytes = b"file-bytes", chunk_size: int = 2) -> None:
         self._data = data
+        self._chunk_size = chunk_size
 
     async def __aenter__(self) -> "_FakeSession":
         return self
@@ -187,7 +200,7 @@ class _FakeSession:
         return None
 
     def get(self, url: str) -> _FakeResponse:
-        return _FakeResponse(self._data)
+        return _FakeResponse(self._data, self._chunk_size)
 
 
 class _FailingSession:
@@ -200,17 +213,65 @@ class _FailingSession:
         return _FailingResponse(self._error)
 
 
+class _FailingContent:
+    """Content shim whose chunk iteration raises the scripted error."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def iter_chunked(self, n: int):  # pragma: no cover - unreachable in tests
+        raise self._error
+        yield b""  # pragma: no cover
+
+
 class _FailingResponse:
     def __init__(self, error: Exception) -> None:
         self._error = error
+        self.content = _FailingContent(error)
 
     def raise_for_status(self) -> None:
         raise self._error
 
-    async def read(self) -> bytes:  # pragma: no cover - unreachable in tests
-        return b""
-
     async def __aenter__(self) -> "_FailingResponse":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
+class _MidStreamFailingSession:
+    """Fake session that fails while the body streams, after the claim.
+
+    ``yield_chunks`` chunks arrive before the exception, so the
+    destination is claimed and partially written when the failure hits.
+    """
+
+    def __init__(self, error: Exception, chunks: list[bytes]) -> None:
+        self._error = error
+        self._chunks = chunks
+
+    def get(self, url: str) -> "_MidStreamFailingResponse":
+        return _MidStreamFailingResponse(self._error, self._chunks)
+
+
+class _MidStreamFailingContent:
+    def __init__(self, error: Exception, chunks: list[bytes]) -> None:
+        self._error = error
+        self._chunks = chunks
+
+    def iter_chunked(self, n: int):
+        yield from self._chunks
+        raise self._error
+
+
+class _MidStreamFailingResponse:
+    def __init__(self, error: Exception, chunks: list[bytes]) -> None:
+        self.content = _MidStreamFailingContent(error, chunks)
+
+    def raise_for_status(self) -> None:
+        pass
+
+    async def __aenter__(self) -> "_MidStreamFailingResponse":
         return self
 
     async def __aexit__(self, *args: object) -> None:
@@ -264,3 +325,44 @@ class TestDownloadAttachment:
         with pytest.raises(RuntimeError):
             asyncio.run(run())
         assert list(tmp_path.iterdir()) == []
+
+    def test_failure_mid_stream_deletes_the_claimed_file(self, tmp_path: Path) -> None:
+        """spc-1147 AC3: a stream that dies after the claim leaves no trace.
+
+        The destination is claimed before bytes arrive, so the invariant
+        now depends on cleanup: chunks are delivered, then the iterator
+        raises. The claimed partial file must be deleted and the error
+        must propagate unchanged.
+        """
+        (tmp_path / "f.bin").write_bytes(b"earlier")  # plain name taken: forces x-1 claim
+        session = _MidStreamFailingSession(
+            ConnectionError("stream died"), [b"partial", b"-payload"]
+        )
+
+        async def run() -> Path:
+            return await download_attachment(session, "http://x/f.bin", tmp_path, "f.bin")
+
+        with pytest.raises(ConnectionError, match="stream died"):
+            asyncio.run(run())
+        # The claimed partial file is gone; the earlier file is untouched,
+        # and no other entry lingers in the directory.
+        assert (tmp_path / "f.bin").read_bytes() == b"earlier"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["f.bin"]
+
+    def test_multi_chunk_body_reassembles_byte_for_byte(self, tmp_path: Path) -> None:
+        """spc-1147 AC5: several chunks are written, in order, as one file."""
+        payload = b"".join(
+            block.to_bytes(4, "big") for block in range(100)
+        )  # 400 bytes, delivered in 2-byte chunks
+
+        async def run() -> Path:
+            return await download_attachment(
+                _FakeSession(payload, chunk_size=2),
+                "http://x/big.bin",
+                tmp_path,
+                "big.bin",
+            )
+
+        dest = asyncio.run(run())
+        assert dest == tmp_path / "big.bin"
+        assert dest.read_bytes() == payload

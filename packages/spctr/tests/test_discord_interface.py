@@ -1322,17 +1322,26 @@ async def test_slash_retry_with_no_history_reports_nothing() -> None:
 # Inbound attachment ingest (spc-1143)
 # ---------------------------------------------------------------------------
 
-class _FakeResponse:
-    """Fake aiohttp response serving fixed bytes."""
+class _FakeContent:
+    """Emulates aiohttp's ``resp.content`` chunked-read surface (spc-1147)."""
 
     def __init__(self, data: bytes) -> None:
         self._data = data
 
+    def iter_chunked(self, n: int):
+        for i in range(0, len(self._data), n):
+            yield self._data[i : i + n]
+        return self._data[:0]
+
+
+class _FakeResponse:
+    """Fake aiohttp response serving fixed bytes."""
+
+    def __init__(self, data: bytes) -> None:
+        self.content = _FakeContent(data)
+
     def raise_for_status(self) -> None:
         pass
-
-    async def read(self) -> bytes:
-        return self._data
 
     async def __aenter__(self) -> "_FakeResponse":
         return self
@@ -1620,20 +1629,33 @@ class _ScriptedSession:
         return _FakeResponse(type(self).bodies.get(url, b"attachment-bytes"))
 
 
-class _RaisingResponse:
-    """Response whose ``raise_for_status`` (HTTP error) or ``read`` (timeout) fails."""
+class _RaisingContent:
+    """Content shim: HTTP errors never reach it (they fail at ``raise_for_status``);
+    transport/timeout errors raise when the chunk iterator starts, having
+    yielded no chunk (spc-1147: the stream surface replaces ``read()``).
+    """
 
     def __init__(self, error: Exception) -> None:
         self._error = error
 
+    def iter_chunked(self, n: int):
+        if not isinstance(self._error, aiohttp.ClientResponseError):
+            raise self._error
+        # HTTP errors fail at ``raise_for_status``, before the stream is
+        # ever touched; yield nothing if a caller does reach it.
+        return iter(())
+
+
+class _RaisingResponse:
+    """Response whose ``raise_for_status`` (HTTP error) or chunk stream (timeout) fails."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+        self.content = _RaisingContent(error)
+
     def raise_for_status(self) -> None:
         if isinstance(self._error, aiohttp.ClientResponseError):
             raise self._error
-
-    async def read(self) -> bytes:
-        if not isinstance(self._error, aiohttp.ClientResponseError):
-            raise self._error
-        return b""
 
     async def __aenter__(self) -> "_RaisingResponse":
         return self
