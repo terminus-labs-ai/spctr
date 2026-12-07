@@ -6,6 +6,7 @@ and download_attachment (against a fake aiohttp session — no network).
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,10 @@ from spctr.interfaces.media import (
   sanitize_filename,
   unique_destination,
 )
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from aiohttp_session_support import FakeSession  # noqa: E402
 
 
 class TestSanitizeFilename:
@@ -136,39 +141,6 @@ class TestAttachmentPromptBlock:
         assert "25 MB cap" in block
 
 
-class _FakeResponse:
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-
-    def raise_for_status(self) -> None:
-        pass
-
-    async def read(self) -> bytes:
-        return self._data
-
-    async def __aenter__(self) -> "_FakeResponse":
-        return self
-
-    async def __aexit__(self, *args: object) -> None:
-        return None
-
-
-class _FakeSession:
-    """Fake aiohttp session serving fixed bytes — no network."""
-
-    def __init__(self, data: bytes = b"file-bytes") -> None:
-        self._data = data
-
-    async def __aenter__(self) -> "_FakeSession":
-        return self
-
-    async def __aexit__(self, *args: object) -> None:
-        return None
-
-    def get(self, url: str) -> _FakeResponse:
-        return _FakeResponse(self._data)
-
-
 class _FailingSession:
     """Fake session whose request raises — stands in for an HTTP error or timeout."""
 
@@ -200,7 +172,7 @@ class TestDownloadAttachment:
     def test_fetches_then_saves_under_the_requested_name(self, tmp_path: Path) -> None:
         async def run() -> Path:
             return await download_attachment(
-                _FakeSession(b"abc"), "http://x/f.bin", tmp_path, "f.bin"
+                FakeSession(b"abc"), "http://x/f.bin", tmp_path, "f.bin"
             )
 
         dest = asyncio.run(run())
@@ -212,7 +184,7 @@ class TestDownloadAttachment:
 
         async def run() -> Path:
             return await download_attachment(
-                _FakeSession(b""), "http://x/empty.bin", tmp_path, "empty.bin"
+                FakeSession(b""), "http://x/empty.bin", tmp_path, "empty.bin"
             )
 
         dest = asyncio.run(run())
@@ -225,7 +197,7 @@ class TestDownloadAttachment:
 
         async def run() -> Path:
             return await download_attachment(
-                _FakeSession(b"new"), "http://x/f.bin", tmp_path, "f.bin"
+                FakeSession(b"new"), "http://x/f.bin", tmp_path, "f.bin"
             )
 
         dest = asyncio.run(run())
