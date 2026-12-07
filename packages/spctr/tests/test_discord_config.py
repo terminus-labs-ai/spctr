@@ -62,6 +62,14 @@ class TestDiscordConfig:
         config = DiscordConfig(max_attachment_mb=100)
         assert config.max_attachment_mb == 100
 
+    def test_attachments_header_default(self) -> None:
+        config = DiscordConfig()
+        assert config.attachments_header == "Attachments:"
+
+    def test_attachments_header_override(self) -> None:
+        config = DiscordConfig(attachments_header="Dateien:")
+        assert config.attachments_header == "Dateien:"
+
     def test_full_config(self) -> None:
         config = DiscordConfig(
             token="bot-token-123",

@@ -735,7 +735,7 @@ class DiscordInterface:
       # (FR 1/FR 3). Skipped or failed attachments are noted, never fatal.
       refs = await self._download_attachments(message)
       if refs:
-        block = attachment_prompt_block(refs)
+        block = attachment_prompt_block(refs, header=self.config.attachments_header)
         content = f"{content}\n\n{block}" if content else block
 
       # Regular message — process through the agent (cancellable via /stop)

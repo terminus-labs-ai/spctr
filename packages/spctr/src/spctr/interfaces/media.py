@@ -98,14 +98,20 @@ def unique_destination(directory: Path, filename: str) -> Path:
         return candidate
 
 
-def attachment_prompt_block(refs: list[AttachmentRef]) -> str:
+def attachment_prompt_block(refs: list[AttachmentRef], *, header: str) -> str:
     """Render the attachments block appended to the agent's prompt.
+
+    ``header`` is the block's first line. It is text sent to the model,
+    so the caller supplies it from configuration (mandate: no hardcoded
+    message strings) — the Discord interface passes
+    ``DiscordConfig.attachments_header`` (spc-1145); later interfaces
+    pass their own field.
 
     One line per reference: the absolute saved path, filename, byte
     size and content type — or, for a skipped/failed attachment, its
     filename, size, content type and the reason it was not saved.
     """
-    lines = ["Attachments:"]
+    lines = [header]
     for ref in refs:
         if ref.path is not None:
             lines.append(

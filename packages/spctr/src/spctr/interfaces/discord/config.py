@@ -80,6 +80,10 @@ class DiscordConfig(BaseModel):
                            MiB. Larger attachments are skipped and named
                            in the prompt block. (Cap enforcement ships
                            with spc-1144.)
+        attachments_header: The first line of the attachments block
+                            appended to the agent's prompt when a message
+                            carried attachments; one line per saved,
+                            skipped or failed file follows it (spc-1145).
     """
     token: str = ""
     channels: list[int] = Field(default_factory=list)
@@ -105,6 +109,7 @@ class DiscordConfig(BaseModel):
     )
     inbox_dir: str = ""
     max_attachment_mb: int = 25
+    attachments_header: str = "Attachments:"
 
     @field_validator("token", mode="before")
     @classmethod
