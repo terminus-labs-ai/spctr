@@ -6,17 +6,23 @@ and download_attachment (against a fake aiohttp session — no network).
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
 
 import pytest
 
 from spctr.interfaces.media import (
+  CHUNK_SIZE,
   AttachmentRef,
   attachment_prompt_block,
   download_attachment,
   sanitize_filename,
   unique_destination,
 )
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from aiohttp_session_support import FakeSession  # noqa: E402
 
 
 class TestSanitizeFilename:
@@ -157,79 +163,6 @@ class TestAttachmentPromptBlock:
         assert "Attachments:" not in inspect.getsource(attachment_prompt_block)
 
 
-class _AsyncChunkIterator:
-    """Async-only chunk iterator mirroring aiohttp's ``AsyncStreamIterator``.
-
-    aiohttp's ``resp.content.iter_chunked(n)`` answers an object with
-    ``__aiter__``/``__anext__`` and *no* ``__iter__``, so a synchronous
-    ``for`` over it raises ``TypeError``. The fake reproduces that exactly:
-    it must not be sync-iterable, otherwise it would not catch a production
-    regression from ``async for`` back to ``for``.
-    """
-
-    def __init__(self, chunks: list[bytes]) -> None:
-        self._chunks = chunks
-        self._index = 0
-
-    def __aiter__(self) -> "_AsyncChunkIterator":
-        return self
-
-    async def __anext__(self) -> bytes:
-        if self._index >= len(self._chunks):
-            raise StopAsyncIteration
-        chunk = self._chunks[self._index]
-        self._index += 1
-        return chunk
-
-
-def _chunkize(data: bytes, chunk_size: int) -> list[bytes]:
-    return [data[i : i + chunk_size] for i in range(0, len(data), chunk_size)]
-
-
-class _FakeContent:
-    """Emulates aiohttp's ``resp.content`` chunked-read surface."""
-
-    def __init__(self, data: bytes, chunk_size: int = 2) -> None:
-        self._data = data
-        self._chunk_size = chunk_size
-
-    def iter_chunked(self, n: int) -> _AsyncChunkIterator:
-        return _AsyncChunkIterator(_chunkize(self._data, n))
-
-
-class _FakeResponse:
-    def __init__(self, data: bytes, chunk_size: int = 2) -> None:
-        self._data = data
-        self._chunk_size = chunk_size
-        self.content = _FakeContent(data, chunk_size)
-
-    def raise_for_status(self) -> None:
-        pass
-
-    async def __aenter__(self) -> "_FakeResponse":
-        return self
-
-    async def __aexit__(self, *args: object) -> None:
-        return None
-
-
-class _FakeSession:
-    """Fake aiohttp session serving fixed bytes — no network."""
-
-    def __init__(self, data: bytes = b"file-bytes", chunk_size: int = 2) -> None:
-        self._data = data
-        self._chunk_size = chunk_size
-
-    async def __aenter__(self) -> "_FakeSession":
-        return self
-
-    async def __aexit__(self, *args: object) -> None:
-        return None
-
-    def get(self, url: str) -> _FakeResponse:
-        return _FakeResponse(self._data, self._chunk_size)
-
-
 class _FailingSession:
     """Fake session whose request raises — stands in for an HTTP error or timeout."""
 
@@ -346,7 +279,7 @@ class TestDownloadAttachment:
     def test_fetches_then_saves_under_the_requested_name(self, tmp_path: Path) -> None:
         async def run() -> Path:
             return await download_attachment(
-                _FakeSession(b"abc"), "http://x/f.bin", tmp_path, "f.bin"
+                FakeSession(b"abc"), "http://x/f.bin", tmp_path, "f.bin"
             )
 
         dest = asyncio.run(run())
@@ -358,7 +291,7 @@ class TestDownloadAttachment:
 
         async def run() -> Path:
             return await download_attachment(
-                _FakeSession(b""), "http://x/empty.bin", tmp_path, "empty.bin"
+                FakeSession(b""), "http://x/empty.bin", tmp_path, "empty.bin"
             )
 
         dest = asyncio.run(run())
@@ -371,7 +304,7 @@ class TestDownloadAttachment:
 
         async def run() -> Path:
             return await download_attachment(
-                _FakeSession(b"new"), "http://x/f.bin", tmp_path, "f.bin"
+                FakeSession(b"new"), "http://x/f.bin", tmp_path, "f.bin"
             )
 
         dest = asyncio.run(run())
@@ -414,14 +347,17 @@ class TestDownloadAttachment:
         assert sorted(p.name for p in tmp_path.iterdir()) == ["f.bin"]
 
     def test_multi_chunk_body_reassembles_byte_for_byte(self, tmp_path: Path) -> None:
-        """spc-1147 AC5: several chunks are written, in order, as one file."""
-        payload = b"".join(
-            block.to_bytes(4, "big") for block in range(100)
-        )  # 400 bytes, delivered in 2-byte chunks
+        """spc-1147 AC5: several chunks are written, in order, as one file.
+
+        The payload spans two full production ``CHUNK_SIZE`` chunks plus a
+        remainder, so the real ``iter_chunked(CHUNK_SIZE)`` contract of the
+        shared double delivers three chunks through the download path.
+        """
+        payload = bytes(range(256)) * ((2 * CHUNK_SIZE // 256) + 1)
 
         async def run() -> Path:
             return await download_attachment(
-                _FakeSession(payload, chunk_size=2),
+                FakeSession(payload),
                 "http://x/big.bin",
                 tmp_path,
                 "big.bin",
@@ -430,3 +366,4 @@ class TestDownloadAttachment:
         dest = asyncio.run(run())
         assert dest == tmp_path / "big.bin"
         assert dest.read_bytes() == payload
+        assert len(payload) > 2 * CHUNK_SIZE  # genuinely multi-chunk

@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 from collections import namedtuple
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -28,6 +30,10 @@ from spctr.interfaces.discord.adapter import DiscordBotAdapter
 from spctr.interfaces.discord.config import DiscordConfig
 from spctr.interfaces.discord.config_source import DiscordConfigSource
 from spctr.interfaces.discord.interface import DiscordInterface
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from aiohttp_session_support import FakeResponse, FakeSession  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -1322,73 +1328,6 @@ async def test_slash_retry_with_no_history_reports_nothing() -> None:
 # Inbound attachment ingest (spc-1143)
 # ---------------------------------------------------------------------------
 
-class _AsyncChunkIterator:
-    """Async-only chunk iterator matching aiohttp's ``AsyncStreamIterator``.
-
-    ``resp.content.iter_chunked(n)`` returns an object with
-    ``__aiter__``/``__anext__`` and *no* ``__iter__``, so a synchronous
-    ``for`` over it raises ``TypeError``; the fake must reproduce that or it
-    cannot catch an ``async for`` → ``for`` regression in production.
-    """
-
-    def __init__(self, chunks: list[bytes]) -> None:
-        self._chunks = chunks
-        self._index = 0
-
-    def __aiter__(self) -> "_AsyncChunkIterator":
-        return self
-
-    async def __anext__(self) -> bytes:
-        if self._index >= len(self._chunks):
-            raise StopAsyncIteration
-        chunk = self._chunks[self._index]
-        self._index += 1
-        return chunk
-
-
-class _FakeContent:
-    """Emulates aiohttp's ``resp.content`` chunked-read surface (spc-1147)."""
-
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-
-    def iter_chunked(self, n: int) -> _AsyncChunkIterator:
-        chunks = [self._data[i : i + n] for i in range(0, len(self._data), n)]
-        return _AsyncChunkIterator(chunks)
-
-
-class _FakeResponse:
-    """Fake aiohttp response serving fixed bytes."""
-
-    def __init__(self, data: bytes) -> None:
-        self.content = _FakeContent(data)
-
-    def raise_for_status(self) -> None:
-        pass
-
-    async def __aenter__(self) -> "_FakeResponse":
-        return self
-
-    async def __aexit__(self, *args: object) -> None:
-        return None
-
-
-class _FakeSession:
-    """Fake aiohttp.ClientSession — patched over the real one, no network."""
-
-    def __init__(self, *args: object, **kwargs: object) -> None:
-        pass
-
-    async def __aenter__(self) -> "_FakeSession":
-        return self
-
-    async def __aexit__(self, *args: object) -> None:
-        return None
-
-    def get(self, url: str) -> _FakeResponse:
-        return _FakeResponse(b"attachment-bytes")
-
-
 def _make_capturing_agent() -> tuple[MagicMock, list[str]]:
     """Mock agent whose stream_message records the prompt text it receives."""
     agent = MagicMock()
@@ -1454,7 +1393,7 @@ async def test_attachment_prompt_names_path_size_type(tmp_path) -> None:
         "why does this happen?", [_make_attachment()]
     )
     with patch(
-        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
     ):
         await interface._process_message(msg)
 
@@ -1475,7 +1414,7 @@ async def test_attachments_header_default_names_block_in_prompt(tmp_path) -> Non
 
     msg = _make_message_with_attachments("check this", [_make_attachment()])
     with patch(
-        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
     ):
         await interface._process_message(msg)
 
@@ -1498,7 +1437,7 @@ async def test_attachments_header_override_lands_in_prompt(tmp_path) -> None:
 
     msg = _make_message_with_attachments("check this", [_make_attachment()])
     with patch(
-        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
     ):
         await interface._process_message(msg)
 
@@ -1518,7 +1457,7 @@ async def test_attachment_only_with_mention_triggers_turn(tmp_path) -> None:
 
     msg = _make_message_with_attachments("<@11111>", [_make_attachment()])
     with patch(
-        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
     ):
         await interface._process_message(msg)
 
@@ -1537,7 +1476,7 @@ async def test_attachment_without_mention_no_turn_no_download(tmp_path) -> None:
 
     msg = _make_message_with_attachments("", [_make_attachment()])
     with patch(
-        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
     ):
         await interface._process_message(msg)
 
@@ -1562,7 +1501,7 @@ async def test_empty_content_type_shown_as_received(tmp_path) -> None:
       "what type is this?", [_make_attachment(content_type="")]
     )
     with patch(
-        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
     ):
         await interface._process_message(msg)
 
@@ -1594,7 +1533,7 @@ async def test_default_inbox_resolves_under_workspace_root(
 
     msg = _make_message_with_attachments("take a look", [_make_attachment()])
     with patch(
-        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
     ):
         await interface._process_message(msg)
 
@@ -1612,7 +1551,7 @@ async def test_attachment_without_url_is_skipped_turn_proceeds(tmp_path) -> None
     broken = _make_attachment(filename="broken.bin", url="")
     msg = _make_message_with_attachments("what is this?", [broken])
     with patch(
-        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _FakeSession
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
     ):
         await interface._process_message(msg)
 
@@ -1649,7 +1588,7 @@ class _ScriptedSession:
         type(self).urls.append(url)
         if url in type(self).errors:
             return _RaisingResponse(type(self).errors[url])
-        return _FakeResponse(type(self).bodies.get(url, b"attachment-bytes"))
+        return FakeResponse(type(self).bodies.get(url, b"attachment-bytes"))
 
 
 class _RaisingAsyncIterator:
