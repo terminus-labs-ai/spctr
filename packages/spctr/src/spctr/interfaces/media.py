@@ -152,7 +152,7 @@ async def download_attachment(session: Any, url: str, directory: Path, filename:
         dest = unique_destination(directory, filename)
         try:
             with open(dest, "wb") as fh:
-                for chunk in resp.content.iter_chunked(CHUNK_SIZE):
+                async for chunk in resp.content.iter_chunked(CHUNK_SIZE):
                     fh.write(chunk)
         except Exception:
             dest.unlink(missing_ok=True)

@@ -1322,16 +1322,39 @@ async def test_slash_retry_with_no_history_reports_nothing() -> None:
 # Inbound attachment ingest (spc-1143)
 # ---------------------------------------------------------------------------
 
+class _AsyncChunkIterator:
+    """Async-only chunk iterator matching aiohttp's ``AsyncStreamIterator``.
+
+    ``resp.content.iter_chunked(n)`` returns an object with
+    ``__aiter__``/``__anext__`` and *no* ``__iter__``, so a synchronous
+    ``for`` over it raises ``TypeError``; the fake must reproduce that or it
+    cannot catch an ``async for`` → ``for`` regression in production.
+    """
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self._index = 0
+
+    def __aiter__(self) -> "_AsyncChunkIterator":
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._index >= len(self._chunks):
+            raise StopAsyncIteration
+        chunk = self._chunks[self._index]
+        self._index += 1
+        return chunk
+
+
 class _FakeContent:
     """Emulates aiohttp's ``resp.content`` chunked-read surface (spc-1147)."""
 
     def __init__(self, data: bytes) -> None:
         self._data = data
 
-    def iter_chunked(self, n: int):
-        for i in range(0, len(self._data), n):
-            yield self._data[i : i + n]
-        return self._data[:0]
+    def iter_chunked(self, n: int) -> _AsyncChunkIterator:
+        chunks = [self._data[i : i + n] for i in range(0, len(self._data), n)]
+        return _AsyncChunkIterator(chunks)
 
 
 class _FakeResponse:
@@ -1629,21 +1652,49 @@ class _ScriptedSession:
         return _FakeResponse(type(self).bodies.get(url, b"attachment-bytes"))
 
 
-class _RaisingContent:
-    """Content shim: HTTP errors never reach it (they fail at ``raise_for_status``);
-    transport/timeout errors raise when the chunk iterator starts, having
-    yielded no chunk (spc-1147: the stream surface replaces ``read()``).
+class _RaisingAsyncIterator:
+    """Async-only iterator that raises as soon as a chunk is requested.
+
+    Async surface on purpose (no ``__iter__``), as with real aiohttp: a
+    synchronous ``for`` would raise the wrong ``TypeError``.
     """
 
     def __init__(self, error: Exception) -> None:
         self._error = error
 
-    def iter_chunked(self, n: int):
+    def __aiter__(self) -> "_RaisingAsyncIterator":
+        return self
+
+    async def __anext__(self) -> bytes:
+        raise self._error
+
+
+class _EmptyAsyncIterator:
+    """Async-only, immediately-exhausted iterator (HTTP errors never stream)."""
+
+    def __aiter__(self) -> "_EmptyAsyncIterator":
+        return self
+
+    async def __anext__(self) -> bytes:
+        raise StopAsyncIteration
+
+
+class _RaisingContent:
+    """Content shim: HTTP errors never reach it (they fail at ``raise_for_status``);
+    transport/timeout errors raise when the chunk iterator produces its
+    first chunk, having yielded none (spc-1147: the stream surface replaces
+    ``read()``). Both answers are async-only objects, as in real aiohttp.
+    """
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def iter_chunked(self, n: int) -> Any:
         if not isinstance(self._error, aiohttp.ClientResponseError):
-            raise self._error
+            return _RaisingAsyncIterator(self._error)
         # HTTP errors fail at ``raise_for_status``, before the stream is
         # ever touched; yield nothing if a caller does reach it.
-        return iter(())
+        return _EmptyAsyncIterator()
 
 
 class _RaisingResponse:

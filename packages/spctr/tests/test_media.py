@@ -157,6 +157,35 @@ class TestAttachmentPromptBlock:
         assert "Attachments:" not in inspect.getsource(attachment_prompt_block)
 
 
+class _AsyncChunkIterator:
+    """Async-only chunk iterator mirroring aiohttp's ``AsyncStreamIterator``.
+
+    aiohttp's ``resp.content.iter_chunked(n)`` answers an object with
+    ``__aiter__``/``__anext__`` and *no* ``__iter__``, so a synchronous
+    ``for`` over it raises ``TypeError``. The fake reproduces that exactly:
+    it must not be sync-iterable, otherwise it would not catch a production
+    regression from ``async for`` back to ``for``.
+    """
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self._index = 0
+
+    def __aiter__(self) -> "_AsyncChunkIterator":
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._index >= len(self._chunks):
+            raise StopAsyncIteration
+        chunk = self._chunks[self._index]
+        self._index += 1
+        return chunk
+
+
+def _chunkize(data: bytes, chunk_size: int) -> list[bytes]:
+    return [data[i : i + chunk_size] for i in range(0, len(data), chunk_size)]
+
+
 class _FakeContent:
     """Emulates aiohttp's ``resp.content`` chunked-read surface."""
 
@@ -164,10 +193,8 @@ class _FakeContent:
         self._data = data
         self._chunk_size = chunk_size
 
-    def iter_chunked(self, n: int):
-        for i in range(0, len(self._data), self._chunk_size):
-            yield self._data[i : i + self._chunk_size]
-        return self._data[:0]
+    def iter_chunked(self, n: int) -> _AsyncChunkIterator:
+        return _AsyncChunkIterator(_chunkize(self._data, n))
 
 
 class _FakeResponse:
@@ -214,14 +241,31 @@ class _FailingSession:
 
 
 class _FailingContent:
-    """Content shim whose chunk iteration raises the scripted error."""
+    """Content shim whose chunk iteration raises the scripted error.
+
+    ``iter_chunked`` returns an async-only object whose ``__anext__``
+    raises, matching aiohttp: the error surfaces while the stream is being
+    consumed, never from a synchronous ``for``.
+    """
 
     def __init__(self, error: Exception) -> None:
         self._error = error
 
-    def iter_chunked(self, n: int):  # pragma: no cover - unreachable in tests
+    def iter_chunked(self, n: int) -> "_RaisingAsyncIterator":  # pragma: no cover - unreachable in tests
+        return _RaisingAsyncIterator(self._error)
+
+
+class _RaisingAsyncIterator:
+    """Async iterator that raises as soon as the first chunk is requested."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def __aiter__(self) -> "_RaisingAsyncIterator":
+        return self
+
+    async def __anext__(self) -> bytes:
         raise self._error
-        yield b""  # pragma: no cover
 
 
 class _FailingResponse:
@@ -255,13 +299,33 @@ class _MidStreamFailingSession:
 
 
 class _MidStreamFailingContent:
+    """Content shim that hands out the scripted chunks, then raises mid-stream."""
+
     def __init__(self, error: Exception, chunks: list[bytes]) -> None:
         self._error = error
         self._chunks = chunks
 
-    def iter_chunked(self, n: int):
-        yield from self._chunks
-        raise self._error
+    def iter_chunked(self, n: int) -> "_MidStreamAsyncIterator":
+        return _MidStreamAsyncIterator(self._chunks, self._error)
+
+
+class _MidStreamAsyncIterator:
+    """Async iterator yielding the given chunks and then raising ``error``."""
+
+    def __init__(self, chunks: list[bytes], error: Exception) -> None:
+        self._chunks = chunks
+        self._error = error
+        self._index = 0
+
+    def __aiter__(self) -> "_MidStreamAsyncIterator":
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._index >= len(self._chunks):
+            raise self._error
+        chunk = self._chunks[self._index]
+        self._index += 1
+        return chunk
 
 
 class _MidStreamFailingResponse:
