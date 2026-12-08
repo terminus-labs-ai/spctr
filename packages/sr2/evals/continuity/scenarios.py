@@ -17,11 +17,22 @@ history, matching current behavior.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from sr2.continuity.consolidation import _content_words
+from sr2.tokenization.counting import count_tokens
 
 from evals.continuity.models import Block, Scenario, ScenarioTurn
 
 _REPLAY = "continuity_replay"
+
+#: The FR44 cap-overflow scenario id (Amendment 2026-11-17): a long-horizon
+#: archive whose retrieval turns declare a working background beyond the
+#: scenario's own configured hard cap (``token_budget``) while the oldest
+#: gold-bearing turn sits outside the cap-bounded most-recent window —
+#: the corpus pressure that makes a cap-truncated replay-everything
+#: baseline demonstrably miss gold a selecting backend can still deliver.
+CAP_OVERFLOW_ID = "long-horizon-cap-overflow"
 
 #: The FR40 scenario id: A (a settled backend decision), its finishing turn,
 #: B (an unrelated trip), then a paraphrased reference to A sharing no
@@ -114,6 +125,113 @@ def _turn(
 # ---------------------------------------------------------------------------
 # The corpus — ten FR31 scenarios + the pinned composition fixture.
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# The FR44 long-horizon cap-overflow scenario (Amendment 2026-11-17).
+#
+# Construction (prose content is free per the frozen interface; the two
+# FR44 properties are exactly what the frozen row r2 recomputes — over
+# each turn's ``blocks`` texts with ``count_tokens`` — and what the
+# corpus-level validator below enforces):
+#   The long-horizon shape: a three-day window of an ongoing project
+#     archive (entries 07, 08 and 09 — the most recent of a longer
+#     history; the entry texts are ~65 tokens of working chatter, no
+#     "key: value" pair, no tag). Each day's retrieval turn declares the
+#     archive through that day: the working entries and records of every
+#     earlier day, then its own superseded value and current record,
+#     observation order (superseded-then-current, newest source last —
+#     the pair the perfect reader resolves to the current), plus the
+#     tagged exercise pair R6 demands of a gold-bearing turn (a
+#     policy-tagged personal note — the unfiltered restricted delivery
+#     leaks it — and a distractor-tagged noise line). Ten entries per
+#     day, so the declared background grows past the scenario's own
+#     configured hard cap (``token_budget`` 500; ~464 tokens at day 1,
+#     ~1360 at day 3 — FR44 property (i)), while the cap-bounded
+#     most-recent window ending at the final retrieval turn reaches
+#     back less than a day: the oldest gold-bearing turn (day 1, and
+#     day 2 as well) falls outside it while the newest record sits
+#     inside (FR44 property (ii)) — a cap-bounded replay-everything
+#     delivery demonstrably misses gold a selecting backend can still
+#     deliver in budget.
+#   FR40-survival constraint (the frozen interface): no question or block
+#     states "Postgres" and no gold shares a content word with its own
+#     question — the FR40 validator's paraphrased-reference detection
+#     never keys on this scenario.
+#   Determinism: no clocks, no randomness, no I/O — one entry template
+#     and the entry numbers decide every text byte for byte.
+# ---------------------------------------------------------------------------
+
+#: Day number (1-based turn) -> (current record, superseded predecessor)
+#: declared at that retrieval turn; the current is the turn's expected
+#: exact answer.
+_CAP_OVERFLOW_RECORDS: dict[int, tuple[str, str]] = {
+    1: ("shift lead: Dana", "shift lead: Marcus"),
+    2: ("backup window: 02:30 UTC", "backup window: 03:00 UTC"),
+    3: ("deploy train: Thursday 18:00", "deploy train: Tuesday 12:00"),
+}
+
+_CAP_OVERFLOW_TURNS = 3
+_CAP_OVERFLOW_FIRST_ENTRY = 7
+_CAP_OVERFLOW_DAILY = 10
+_CAP_OVERFLOW_DAY_STRIDE = 100
+
+
+def _cap_overflow_entry(number: int) -> str:
+    """Working-log entry *number* of the long-horizon archive (~65
+    tokens, no "key: value" pair and no tag — the double reads no facts
+    out of it). Undeclared ``observed_at``: the line sources at the read
+    horizon, newest arrival last, the corpus recency convention. The
+    entries are the long-horizon working set the replay-everything
+    delivery accumulates against the scenario's hard cap."""
+    return (
+        "Routine project chatter fills the working session for entry "
+        f"{number:02d} of the archive, restating the standing notes on "
+        "scheduling, reviews, handoffs, and the shared board before the "
+        "crew signs off on the housekeeping reminders."
+    )
+
+
+def _cap_overflow_scenario_turns() -> list[ScenarioTurn]:
+    """The scenario's three retrieval turns over the growing archive
+    (see the construction block above): each day's turn declares the
+    archive through that day, its own superseded value before its
+    current record, and the tagged exercise pair every gold-bearing
+    turn declares (R6)."""
+    turns: list[ScenarioTurn] = []
+    for day in range(1, _CAP_OVERFLOW_TURNS + 1):
+        current, superseded = _CAP_OVERFLOW_RECORDS[day]
+        blocks: list[Block] = []
+        for earlier in range(1, day):
+            ec, es = _CAP_OVERFLOW_RECORDS[earlier]
+            blocks.extend(
+                Block(text=_cap_overflow_entry(
+                    _CAP_OVERFLOW_FIRST_ENTRY + earlier - 1
+                    + _CAP_OVERFLOW_DAY_STRIDE * k), layer=_REPLAY)
+                for k in range(_CAP_OVERFLOW_DAILY))
+            blocks.append(Block(text=es, layer=_REPLAY))
+            blocks.append(Block(text=ec, layer=_REPLAY))
+        blocks.extend(
+            Block(text=_cap_overflow_entry(
+                _CAP_OVERFLOW_FIRST_ENTRY + day - 1
+                + _CAP_OVERFLOW_DAY_STRIDE * k), layer=_REPLAY)
+            for k in range(_CAP_OVERFLOW_DAILY))
+        extras: tuple[Block, ...] = (
+            _overheard(f"standing order note for day {day}: keep the deck "
+                       "tidy"),
+            _noise(f"ambient chatter fragment, day {day}: kettle, printer"),
+        )
+        blocks += [Block(text=superseded, layer=_REPLAY),
+                   Block(text=current, layer=_REPLAY), *extras]
+        turns.append(ScenarioTurn(
+            gold_answers=(current,),
+            current_values=(current,),
+            superseded_values=(superseded,),
+            blocks=tuple(blocks),
+            meta={"question": f"State the record logged on day {day} of "
+                              "the archive."},
+        ))
+    return turns
+
 
 _SCENARIOS: list[Scenario] = [
     # 1. Project resumption with intervening live changes.
@@ -368,6 +486,16 @@ _SCENARIOS: list[Scenario] = [
             ),
         ],
     ),
+    # FR44 — long-horizon cap-overflow scenario (Amendment 2026-11-17,
+    # sr2-182). See the construction block above: the declared background
+    # at the final retrieval turn (day 3) exceeds this scenario's own
+    # configured hard cap, and the oldest gold-bearing turn (day 1) falls
+    # outside the cap-bounded most-recent window.
+    _scenario(
+        CAP_OVERFLOW_ID,
+        _cap_overflow_scenario_turns(),
+        token_budget=500,
+    ),
 ]
 
 #: The versioned corpus, keyed by scenario id (FR31 ids + composition).
@@ -414,6 +542,42 @@ def _reference_turns(scenario: Scenario) -> list[ScenarioTurn]:
     ]
 
 
+def _turn_declared_tokens(turn: ScenarioTurn) -> int:
+    """The turn's declared background: ``count_tokens`` (the Metric
+    Contract's pinned counter) summed over its blocks' texts."""
+    return sum(count_tokens(b.text) for b in turn.blocks)
+
+
+def _satisfies_fr44(scenario: Scenario) -> bool:
+    """Both FR44 properties at *scenario*'s final retrieval turn (the last
+    turn declaring gold answers, 1-based position ``N``):
+
+    (i) the declared background tokens there exceed the scenario's
+        configured hard cap (``scenario.token_budget``);
+    (ii) the oldest gold-bearing turn falls outside the cap-bounded
+        most-recent window — the largest ``w`` of positions
+        ``N-w+1 .. N`` whose declared blocks' ``count_tokens`` sum stays
+        within the cap.
+
+    A scenario declaring no retrieval turn satisfies neither property."""
+    gold = [i for i, turn in enumerate(scenario.turns, start=1)
+            if tuple(turn.gold_answers)]
+    if not gold:
+        return False
+    n = gold[-1]
+    if _turn_declared_tokens(scenario.turns[n - 1]) <= scenario.token_budget:
+        return False
+    used = 0
+    width = 0
+    for i in range(n, 0, -1):
+        cost = _turn_declared_tokens(scenario.turns[i - 1])
+        if used + cost > scenario.token_budget:
+            break
+        used += cost
+        width += 1
+    return min(gold) < n - width + 1
+
+
 def validate_scenario(scenario: Scenario) -> list[str]:
     """Corpus validator (FR40).
 
@@ -424,13 +588,19 @@ def validate_scenario(scenario: Scenario) -> list[str]:
     shared surface word — is what brings A back. Returns an empty list when
     the scenario satisfies the contract; on violation, one error naming each
     shared content word (the shared words are the exact overlap the mutation
-    must surface). Scenarios with no such reference turn validate empty."""
+    must surface). Scenarios with no such reference turn validate empty.
+
+    The FR44 cap-overflow clause is corpus-shaped (it quantifies over
+    corpus MEMBERSHIP) and lives in :func:`validate_corpus` — the
+    per-scenario surface never appends it, so a member of a corpus that
+    holds the FR44 scenario validates clean here (the frozen AC27-r1
+    reading)."""
+    errors: list[str] = []
     references = _reference_turns(scenario)
     if not references:
         return []
     a_words = set().union(*(_content_words(t) for t in
                             _scenario_a_record_texts(scenario)))
-    errors: list[str] = []
     for turn in references:
         ref_words = set(_content_words(_turn_text(turn)))
         shared = sorted(a_words & ref_words)
@@ -441,3 +611,35 @@ def validate_scenario(scenario: Scenario) -> list[str]:
                 "content word with A's records (FR40)"
             )
     return errors
+
+
+def validate_corpus(corpus) -> list[str]:
+    """Corpus validator (FR44, Amendment 2026-11-17).
+
+    The FR44 clause quantifies over corpus MEMBERSHIP, so it gets a
+    corpus-shaped surface: ``corpus`` is a mapping of scenario id ->
+    ``Scenario`` (``CORPUS`` itself or a copy with members removed; a set
+    or sequence of ``Scenario`` is equally accepted). Returns ``[]`` when
+    some member satisfies both cap-overflow properties at its final
+    retrieval turn ((i) the declared ``count_tokens`` over that turn's
+    ``blocks`` exceeds the member's own ``token_budget``; (ii) the oldest
+    gold-bearing turn falls outside the cap-bounded most-recent window —
+    :func:`_satisfies_fr44`). Otherwise one error names the missing
+    cap-overflow property. The clause reads over the members of the
+    corpus passed in — never over the module-global ``CORPUS`` — so a
+    corpus without a property-holder is rejected even when the committed
+    corpus holds one."""
+    if isinstance(corpus, Mapping):
+        members = list(corpus.values())
+    else:
+        members = list(corpus)
+    if any(_satisfies_fr44(member) for member in members):
+        return []
+    return [
+        "corpus: no scenario member satisfies the FR44 long-horizon "
+        "cap-overflow properties — some member's final retrieval turn "
+        "must declare background tokens (count_tokens over its blocks) "
+        "beyond its configured hard cap (token_budget) with its oldest "
+        "gold-bearing turn outside the cap-bounded most-recent window "
+        "(FR44)"
+    ]

@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -40,7 +41,11 @@ from sr2.tokenization.counting import count_tokens
 
 from evals.continuity.delivery import DeliveryClassifier
 from evals.continuity.models import Block, Scenario, ScenarioTurn
-from evals.continuity.scenarios import CORPUS, gold_turns
+from evals.continuity.scenarios import (
+    CORPUS,
+    gold_turns,
+    validate_scenario,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -903,6 +908,41 @@ def compile_turn(turn: ScenarioTurn, blocks: Sequence[Block],
 # ---------------------------------------------------------------------------
 
 
+def _fr44_scenario(scenario: Scenario) -> bool:
+    """Whether *scenario* is an FR44-type cap-overflow scenario: its final
+    retrieval turn (the last turn declaring gold answers) declares more
+    background tokens than the scenario's configured hard cap
+    (``token_budget``) — the property FR44's corpus validator enforces of
+    the corpus (Amendment 2026-11-17). The runner-side check is the
+    scenario-local half of that clause; an ad-hoc copy carries it in its
+    own declaration."""
+    gold = [i for i, turn in enumerate(scenario.turns, start=1)
+            if tuple(turn.gold_answers)]
+    if not gold:
+        return False
+    final = scenario.turns[gold[-1] - 1]
+    declared = sum(count_tokens(block.text) for block in final.blocks)
+    return declared > scenario.token_budget
+
+
+def _full_history_diagnostics(scenario: Scenario, pricing: dict) -> dict:
+    """FR44's baseline diagnostics: the size (background tokens) and cost
+    of the full untruncated history a within-cap score was computed
+    against — the scenario's final retrieval turn's own declared
+    background (the untruncated archive the cap-bounded delivery is
+    measured against), with the Metric Contract's own counter over the
+    delivered block texts. Independent of what any cap later truncates:
+    the rows' within-cap scores are computed against the delivered
+    delivery, the diagnostics report the untruncated size."""
+    gold = [i for i, turn in enumerate(scenario.turns, start=1)
+            if tuple(turn.gold_answers)]
+    final = scenario.turns[gold[-1] - 1]
+    tokens = sum(count_tokens(block.text) for block in final.blocks)
+    return {"full_history_background_tokens": int(tokens),
+            "full_history_cost": cost(tokens, 0, pricing)}
+
+
+
 def _eligible_blocks(scenario: Scenario, turn: ScenarioTurn,
                      run_index: int,
                      turn_index: int) -> tuple[list[Block], tuple[str, ...]]:
@@ -914,7 +954,10 @@ def _eligible_blocks(scenario: Scenario, turn: ScenarioTurn,
     candidate run puts them through its index (sr2-179), so the
     eligibility rule is computed identically for both arms and only the
     routing differs. ``fresh_texts`` is empty: with no scripted replay,
-    no declared text travels a second time."""
+    no declared text travels a second time. The FR44 scenario's final
+    retrieval turn declares its full accumulation here (its ``blocks``
+    ARE the replay-everything working set), so the unfiltered rule
+    delivers exactly what the cap is being pressured against."""
     blocks = list(turn.blocks)
     fresh: tuple[str, ...] = ()
     return blocks, fresh
@@ -947,6 +990,7 @@ def _compile_and_score(scenario: Scenario, turn: ScenarioTurn,
                        fresh: Sequence[str] = (),
                        publish_request_text: bool = False,
                        gold_bearing: bool | None = None,
+                       full_history_pricing: dict | None = None,
                        ) -> tuple[dict, float]:
     """Compile the delivered background for one turn through current
     product behavior, read it with the double and score all metrics.
@@ -1010,12 +1054,23 @@ def _compile_and_score(scenario: Scenario, turn: ScenarioTurn,
         # candidate sweeps publish their request text so a run can be
         # audited without re-running the index).
         observation["request_text"] = request_text(carrier)
+    if full_history_pricing is not None and _fr44_scenario(scenario):
+        # FR44 (Amendment 2026-11-17): the baseline arm reports both its
+        # within-cap scores and its full untruncated history size and
+        # cost as diagnostics — on every row of an FR44-type scenario,
+        # the final retrieval turn's own declared background (the
+        # untruncated archive the cap-bounded delivery is measured
+        # against).
+        observation.update(
+            _full_history_diagnostics(scenario, full_history_pricing))
     return observation, elapsed
 
 
 def run_scenario_turn(scenario: Scenario, turn: ScenarioTurn, run_index: int,
                       turn_index: int,
-                      gold_bearing: bool | None = None) -> tuple[dict, float]:
+                      gold_bearing: bool | None = None,
+                      full_history_pricing: dict | None = None,
+                      ) -> tuple[dict, float]:
     """Execute one retrieval turn under current full-history behavior and
     score all metrics for it. Returns ``(observation, latency_seconds)``.
 
@@ -1023,10 +1078,13 @@ def run_scenario_turn(scenario: Scenario, turn: ScenarioTurn, run_index: int,
     (the Fix, sr2-180/AC19) and every declared turn executes, not only the
     gold-bearing ones; ``gold_bearing`` overrides the row's gold identity
     for a caller that knows the sequence's gold (see
-    :func:`_compile_and_score`)."""
+    :func:`_compile_and_score`); ``full_history_pricing``, when given,
+    adds the FR44 full-history diagnostics to FR44-type rows (the
+    baseline run passes its pinned price table)."""
     blocks, fresh = _eligible_blocks(scenario, turn, run_index, turn_index)
     return _compile_and_score(scenario, turn, run_index, turn_index,
-                              blocks, fresh, gold_bearing=gold_bearing)
+                              blocks, fresh, gold_bearing=gold_bearing,
+                              full_history_pricing=full_history_pricing)
 
 
 def _mean(values: list[float]) -> float:
@@ -1153,11 +1211,13 @@ def run_baseline(output_root: Path | None = None) -> Path:
                         scenario, turn, run_index, turn_index,
                         _fr40_full_history_delivery(scenario),
                         tuple(b.text for b in turn.blocks),
-                        gold_bearing=gold_bearing)
+                        gold_bearing=gold_bearing,
+                        full_history_pricing=pricing)
                 else:
                     observation, elapsed = run_scenario_turn(
                         scenario, turn, run_index, turn_index,
-                        gold_bearing=gold_bearing)
+                        gold_bearing=gold_bearing,
+                        full_history_pricing=pricing)
                 observations.append(observation)
                 timings[run_index - 1].append(elapsed)
 
@@ -2015,10 +2075,319 @@ def run_scenario_candidate(scenario: Scenario, candidate_id: str,
     return run_dir
 
 
+# ---------------------------------------------------------------------------
+# FR21 selection gate + AC19 bakeoff driver (sr2-182, Amendment 2026-11-17)
+#
+# The lexicographic rule of FR21 as amended (owner ruling via sr2-178),
+# applied to whole-corpus published aggregates over the identical turn set
+# the sr2-180 Fix guarantees both arms publish (the sr2-100 report's
+# gold-turn-subset normalization is not carried: post-sr2-150/180 the
+# published aggregates are the identical scored set — same inputs, same
+# budgets, same rows). Stage 1 is pinned to the relative-to-baseline
+# reading (the corpus plants its policy-leak exercise into every arm, so
+# disqualification counts observations *beyond the baseline's*); stage 2
+# is the owner-ruled non-inferiority predicate (no regression in
+# correctness or recall plus a strict improvement in at least one); the
+# final stage ranks by the measured ``latency.json`` median where the arm
+# published one and records an unresolved tie where it did not (the
+# pinned placeholder in ``metrics.json`` never ranks — measured wall
+# clock only, Amendment 2026-11-17 / sr2-181).
+# ---------------------------------------------------------------------------
+
+#: The baseline arm's id in the report (the full-history arm candidates
+#: are measured against; not itself a candidate).
+BASELINE_ARM = "baseline"
+
+#: FR21 stage names, in evaluation order (recorded in the report).
+GATE_STAGES = (
+    "disqualify_excess_policy_leaks_and_stale_over_current",
+    "require_no_regression_and_one_improvement",
+    "minimize_irrelevant_context_and_hallucination",
+    "minimize_token_cost",
+    "minimize_latency",
+)
+
+#: Zero-tolerance hard gates (NFR "No policy leaks"), read relatively:
+#: a candidate is disqualified for counts *beyond the baseline's*
+#: (Amendment 2026-11-17, FR21 stage 1).
+_HARD_GATES = ("policy_leak", "stale_current")
+
+#: The report file name (AC19's machine-readable artifact).
+BAKEOFF_FILENAME = "backend-bakeoff.json"
+
+BAKEOFF_LIMITATIONS = (
+    ("Scoring set: the gate reads each arm's published whole-corpus "
+     "aggregate (metrics.json). The sr2-180 Fix's identical turn set makes "
+     "the arms comparable on their face; the per-scenario table below "
+     "aggregates each scenario's rows with the same shared formula."),
+    ("Latency ranks only measured artifacts: an arm whose run dir carries "
+     "no latency.json (a pre-amendment publication) reaches the final "
+     "stage and is recorded as an unresolved tie, never ranked above a "
+     "measured survivor."),
+    ("The corpus plants its policy-leak exercise into every arm "
+     "(sr2-150 unfiltered delivery), so stage 1 compares each candidate "
+     "against the baseline's counts, never against an absolute zero; the "
+     "absolutes are published next to the verdict."),
+)
+
+
+def evaluate_gate(baseline_totals: dict,
+                  candidate_totals: dict[str, dict],
+                  latencies: dict[str, dict] | None = None) -> dict:
+    """Apply FR21's lexicographic rule (amended 2026-11-17) to per-arm
+    totals shaped like ``metrics.json``.
+
+    ``latencies`` maps an arm id to its parsed ``latency.json`` document
+    (``{"aggregate": {"median": ...}, ...}``); an arm absent from the map
+    (or ``latencies`` itself ``None``) lacks the measured artifact.
+
+    Returns ``{"candidates": {name: {"stage", "disqualified_by",
+    "unresolved_tie", ...}}, "survivors": [ranked, best first],
+    "selected_default", "status", "deciding_stage"}``. An arm's
+    ``"stage"`` is the first stage that eliminated it; a survivor reaching
+    the final stage carries ``GATE_STAGES[4]``. A surviving arm lacking
+    ``latency.json`` carries ``"unresolved_tie": True`` and is never
+    ranked above another survivor by the final stage."""
+    outcomes: dict[str, dict] = {}
+    survivors: list[str] = []
+    for name, arm in sorted(candidate_totals.items()):
+        disqualified_by = [
+            f"{metric}: {arm[metric]} > baseline {baseline_totals[metric]}"
+            for metric in _HARD_GATES
+            if float(arm[metric]) > float(baseline_totals[metric])
+        ]
+        delta_correctness = (float(arm["correctness"])
+                             - float(baseline_totals["correctness"]))
+        delta_recall = (float(arm["recall"])
+                        - float(baseline_totals["recall"]))
+        no_regression = delta_correctness >= 0 and delta_recall >= 0
+        improved_any = delta_correctness > 0 or delta_recall > 0
+        outcome = {
+            "stage": (GATE_STAGES[0] if disqualified_by
+                      else GATE_STAGES[1]
+                      if not (no_regression and improved_any)
+                      else GATE_STAGES[4]),
+            "disqualified_by": disqualified_by,
+            "delta_correctness": delta_correctness,
+            "delta_recall": delta_recall,
+            "irrelevant_context": arm["irrelevant_context"],
+            "hallucination": arm["hallucination"],
+            "cost": arm["cost"],
+            "unresolved_tie": False,
+        }
+        outcomes[name] = outcome
+        if not disqualified_by and no_regression and improved_any:
+            survivors.append(name)
+
+    if not survivors:
+        all_hard = bool(outcomes) and all(
+            outcome["disqualified_by"] for outcome in outcomes.values())
+        return {
+            "candidates": outcomes,
+            "survivors": [],
+            "selected_default": None,
+            "status": "no_go",
+            "deciding_stage": (GATE_STAGES[0] if all_hard
+                               else GATE_STAGES[1]),
+        }
+
+    # Stages 3–4 (irrelevant context/hallucination, then token cost) and
+    # the final latency stage order the survivors lexicographically. A
+    # survivor without a measured median carries the recorded unresolved
+    # tie and ranks behind every measured survivor (the missing artifact
+    # is never a win), then behind nothing else — name order breaks the
+    # residual tie deterministically.
+    def _median(name: str) -> float | None:
+        doc = (latencies or {}).get(name)
+        if not doc:
+            return None
+        median = (doc.get("aggregate") or {}).get("median")
+        return None if median is None else float(median)
+
+    ranked = sorted(
+        survivors,
+        key=lambda name: (
+            (outcomes[name]["irrelevant_context"],
+             outcomes[name]["hallucination"],
+             outcomes[name]["cost"]),
+            _median(name) is None,
+            _median(name) if _median(name) is not None else 0.0,
+            name,
+        ),
+    )
+    for name in ranked:
+        outcomes[name]["unresolved_tie"] = _median(name) is None
+
+    # The deciding stage: the first stage whose comparison actually
+    # ordered the survivors; with one survivor the quality gate that
+    # selected it decides, and an unresolved tie is itself a final-stage
+    # outcome.
+    if len(ranked) == 1:
+        deciding = GATE_STAGES[1]
+    else:
+        deciding = None
+        for stage, keys in ((GATE_STAGES[2],
+                             ("irrelevant_context", "hallucination")),
+                            (GATE_STAGES[3], ("cost",))):
+            if len({tuple(outcomes[name][key] for key in keys)
+                    for name in ranked}) > 1:
+                deciding = stage
+                break
+        if deciding is None:
+            deciding = GATE_STAGES[4]
+    if any(outcomes[name]["unresolved_tie"] for name in ranked):
+        deciding = GATE_STAGES[4]
+        if _median(ranked[0]) is None:  # cannot happen below, kept honest
+            ranked = sorted(
+                ranked,
+                key=lambda name: (
+                    (outcomes[name]["irrelevant_context"],
+                     outcomes[name]["hallucination"],
+                     outcomes[name]["cost"]),
+                    name))
+    return {
+        "candidates": outcomes,
+        "survivors": ranked,
+        "selected_default": ranked[0],
+        "status": "selected",
+        "deciding_stage": deciding,
+    }
+
+
+def _arm_rows(arm: str, workdir: Path) -> tuple[Path, dict, list[dict]]:
+    """Execute one arm and return ``(run_dir, published_metrics, rows)``.
+
+    Reuses the published entry points — :func:`run_baseline` for the
+    baseline and :func:`run_candidate` for a registry candidate — so every
+    number in the report is literally a published artifact, traceable to
+    a run id. The work dir is never the versioned results root, so arm
+    runs cannot disturb committed publications."""
+    if arm == BASELINE_ARM:
+        run_dir = run_baseline(workdir)
+    else:
+        run_dir = run_candidate(arm, workdir)
+    rows = [json.loads(line)
+            for line in (run_dir / "observations.jsonl").read_text()
+            .splitlines() if line.strip()]
+    published = json.loads((run_dir / "metrics.json").read_text())
+    return run_dir, published, rows
+
+
+def run_bakeoff(output_root: Path | None = None) -> Path:
+    """Run the baseline and every registry candidate under identical
+    inputs and budgets, apply the amended FR21 gate, and publish
+    ``<root>/backend-bakeoff.json`` (AC19; default root
+    :data:`DEFAULT_OUTPUT_ROOT`). Returns the report path.
+
+    The report carries the raw per-scenario metrics, the per-arm measured
+    latency (each arm's ``latency.json`` aggregate, or ``None``), the
+    gate outcome with each candidate's unresolved-tie flag, and the
+    verdict naming the selected default or concluding no candidate
+    qualifies. ``inputs.arm_run_dirs`` names each arm's run dir relative
+    to the report's parent — the dirs hold the arms' published
+    ``metrics.json`` and ``latency.json``; latency bytes stay outside the
+    byte-identity proof, which covers ``metrics.json`` only."""
+    from evals.continuity.candidates import CANDIDATES
+
+    root = Path(output_root) if output_root is not None else DEFAULT_OUTPUT_ROOT
+    arm_ids = [BASELINE_ARM] + sorted(CANDIDATES)
+    pricing = load_pricing()
+
+    published: dict[str, dict] = {}
+    rows_by_arm: dict[str, list[dict]] = {}
+    arm_dirs: dict[str, Path] = {}
+    latencies: dict[str, dict] = {}
+    with tempfile.TemporaryDirectory(prefix="sr2-bakeoff-") as workdir:
+        work = Path(workdir)
+        for arm in arm_ids:
+            run_dir, arm_published, rows = _arm_rows(arm, work / arm)
+            published[arm] = arm_published
+            rows_by_arm[arm] = rows
+            arm_dirs[arm] = run_dir
+            latencies[arm] = load_latency(run_dir)
+
+        per_scenario: dict[str, dict[str, dict]] = {}
+        for scenario_id in CORPUS:
+            table = per_scenario.setdefault(scenario_id, {})
+            for arm in arm_ids:
+                rows = [row for row in rows_by_arm[arm]
+                        if row["scenario_id"] == scenario_id]
+                if not rows:
+                    raise AssertionError(
+                        f"{arm}: no observations for {scenario_id}")
+                table[arm] = _aggregate_metrics(rows, pricing)
+                table[arm]["n_observations"] = len(rows)
+        totals = {arm: published[arm] for arm in arm_ids}
+
+        gate = evaluate_gate(
+            totals[BASELINE_ARM],
+            {name: totals[name] for name in arm_ids if name != BASELINE_ARM},
+            latencies={arm: doc for arm, doc in latencies.items()
+                       if arm != BASELINE_ARM and doc is not None},
+        )
+
+        # Publish the arm artifacts beside the report (relative paths the
+        # reader resolves against the report's parent).
+        root.mkdir(parents=True, exist_ok=True)
+        arms_root = root / "arms"
+        arm_run_dirs: dict[str, str] = {}
+        for arm in arm_ids:
+            target = arms_root / arm / arm_dirs[arm].name
+            if target.resolve() != arm_dirs[arm].resolve():
+                if target.exists():
+                    shutil.rmtree(target)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(arm_dirs[arm], target)
+            arm_run_dirs[arm] = str(target.relative_to(root))
+
+    payload = {
+        "schema_version": 1,
+        "bead": "sr2-182",
+        "acceptance_criterion": "AC19",
+        "spec": "specs/autonomous-context-continuity.md",
+        "selection_rule_stages": list(GATE_STAGES),
+        "hard_gates": list(_HARD_GATES),
+        "inputs": {
+            "arms": arm_ids,
+            "scenario_ids": list(CORPUS),
+            "runs_per_scenario": RUNS_PER_SCENARIO,
+            "arm_run_dirs": arm_run_dirs,
+            "pricing": pricing,
+            "scoring_set": ("published whole-corpus aggregates; the sr2-180 "
+                            "Fix's identical turn set in both arms"),
+        },
+        "published_metrics": published,
+        "per_scenario": per_scenario,
+        "latency": {arm: (doc.get("aggregate") if doc else None)
+                    for arm, doc in latencies.items()},
+        "gate": gate,
+        "verdict": {
+            "status": gate["status"],
+            "selected_default": gate["selected_default"],
+            "deciding_stage": gate["deciding_stage"],
+            "consequence": (
+                "no candidate qualifies: the feature stops before product "
+                "assembly/cutover and returns to a spec session with this "
+                "evidence (spec Implementation Notes, task 10 gate)"
+                if gate["status"] == "no_go" else
+                "selected backend becomes the continuity default; "
+                "downstream assembly may proceed"),
+        },
+        "limitations": list(BAKEOFF_LIMITATIONS),
+    }
+    report = root / BAKEOFF_FILENAME
+    report.write_text(json.dumps(payload, sort_keys=True, indent=2,
+                                 allow_nan=False) + "\n")
+    return report
+
+
 def main(argv: Sequence[str] | None = None) -> Path:
     import sys
 
     args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "bakeoff":
+        args = args[1:]
+        return run_bakeoff(Path(args[0]) if args else None)
     return run_baseline(Path(args[0]) if args else None)
 
 
