@@ -37,7 +37,7 @@ class FakeClient:
         self.messages = {}
         self.prior = []
 
-    async def get_topic_messages(self, channel_id, topic):
+    async def get_topic_messages(self, channel_id, topic, **_query):
         return {"messages": self.prior}
 
     async def send_message(self, **kwargs):

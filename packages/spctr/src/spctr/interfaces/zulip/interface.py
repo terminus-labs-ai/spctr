@@ -144,14 +144,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Sent as the explicit reply for a topic this cut cannot restore yet.
-_REFUSAL_TEXT = (
-    "This topic already contains messages I have no saved conversation for, "
-    "and topic history restoration is not available in this build yet. "
-    "I did not process the earlier content. Start a new topic for a fresh "
-    "conversation."
-)
-
+# Sent as the explicit reply when a topic's history fetch fails.
 _PROBE_FAILURE_TEXT = (
     "I could not check the earlier messages in this topic, so I will not "
     "answer without its history. Please try again later."
@@ -1133,24 +1126,65 @@ class ZulipInterface:
             return None
         return opener
 
-    async def _resolve_topic_opener(
-        self, key: tuple[int, str]
-    ) -> dict[str, Any] | None:
-        """One opener fetch per unrecorded topic, shared by concurrent
+    async def _topic_seed_window(
+        self, channel_id: int, topic: str, limit: int
+    ) -> list[dict[str, Any]] | None:
+        """The topic's newest ``limit`` messages, newest first.
+
+        One bounded fetch (``anchor: "newest"``, the client's request
+        timeout applies), the owner seed of an unrecorded topic (FR 38,
+        spc-1137), bounded by the config in force at call time. ANY
+        failure — a transport exception or a malformed answer — is one
+        warning and a fail-open ``None``: the caller records
+        nothing (not even a claim from the trigger message itself),
+        evaluates as today, and the next event retries the fetch. A
+        fetch failure is never a lockout.
+        """
+        try:
+            response = await self._client.get_topic_window(
+                channel_id, topic, num_before=limit
+            )
+            messages = (
+                response.get("messages") if isinstance(response, dict) else None
+            )
+            if not isinstance(messages, list):
+                raise TypeError("window answer has no messages array")
+            entries = [
+                entry
+                for entry in messages
+                if isinstance(entry, dict) and isinstance(entry.get("id"), int)
+            ]
+            return list(reversed(sorted(entries, key=lambda e: e["id"])))
+        except Exception as exc:  # noqa: BLE001 — fail-open by contract (FR 38)
+            logger.warning(
+                "Topic seed window lookup failed for channel %s topic %r "
+                "(fail-open): %s",
+                channel_id,
+                topic,
+                exc,
+            )
+            return None
+
+    async def _resolve_topic_seed(
+        self, key: tuple[int, str], limit: int
+    ) -> list[dict[str, Any]] | None:
+        """One seed-window fetch per unrecorded topic, shared by concurrent
         callers (spc-1084).
 
         The queued first message and the ``!stop`` fast path can race for
         the same unrecorded topic: both see it absent from
-        ``_topic_owners`` and both would fetch the opener. Whoever arrives
-        first starts the bounded fetch; every other caller awaits that
-        same task. A failed lookup still returns ``None`` and records
+        ``_topic_owners`` and both would fetch the seed window. Whoever
+        arrives first starts the bounded fetch; every other caller awaits
+        that same task. A failed lookup still returns ``None`` and records
         nothing, so the next event retries — the fail-open contract — but
         never a second fetch of the in-flight failure.
         """
         channel_id, topic = key
         task = self._topic_opener_inflight.get(key)
         if task is None:
-            task = asyncio.create_task(self._topic_opener(channel_id, topic))
+            task = asyncio.create_task(
+                self._topic_seed_window(channel_id, topic, limit)
+            )
             self._topic_opener_inflight[key] = task
 
             def _forget(t: asyncio.Task[dict[str, Any] | None]) -> None:
@@ -1172,21 +1206,24 @@ class ZulipInterface:
         Called only under ``topic_owner_routing``, by ``_handle_message``
         (before the ``!stop`` check and all turn machinery) and by the
         ``!stop`` fast path (:meth:`_owned_stop`). The first event for an
-        unrecorded topic resolves the opener — one fetch, cached whatever
-        its value; a failed lookup records nothing (not even a claim from
-        this message's own mentions) and the caller routes as today. Then
+        unrecorded topic resolves the topic's seed window — one bounded
+        fetch, cached whatever its value; a failed fetch records nothing
+        (not even a claim from this message's own mentions) and the caller
+        routes as today. Then
         the later-message claim rule applies to *content*: a self-mention
         claims the topic, a mention of another bot hands it away, and a
         human mention or an untagged message changes nothing.
         """
         key = (channel_id, topic)
         if key not in self._topic_owners:
-            opener = await self._resolve_topic_opener(key)
-            if opener is not None:
+            window = await self._resolve_topic_seed(
+                key, self._config.owner_window
+            )
+            if window is not None:
                 # Re-check after the await: a concurrent caller (the
                 # !stop fast path racing the queued first message) may
                 # have already recorded this key while the fetch was
-                # in flight. If so, the opener classification is stale
+                # in flight. If so, the seed classification is stale
                 # and must not overwrite what the other caller recorded
                 # (spc-1084).
                 if key not in self._topic_owners:
@@ -1198,12 +1235,31 @@ class ZulipInterface:
                         bot_names=self._bot_names,
                     )
                     if claimed is None:
-                        claimed = classify_topic_opener(
-                            opener,
-                            full_name=self._bot_full_name,
-                            user_id=self._bot_user_id,
-                            bot_ids=self._bot_ids,
-                        )
+                        # FR 38 (spc-1137): the seed is the most recent
+                        # BOT mention among the topic's newest
+                        # ``owner_window`` messages — the newest entry
+                        # with one decides, never the opener alone. A
+                        # bot- or self-authored message is loop guard
+                        # (spc-1071): its mentions name no owner. What no
+                        # bot mention decides records ``unowned``.
+                        claimed = TopicOwner.UNOWNED
+                        for entry in window:
+                            sender_id = entry.get("sender_id")
+                            if isinstance(sender_id, int) and (
+                                sender_id in self._bot_ids
+                                or sender_id == self._bot_user_id
+                            ):
+                                continue
+                            owner = _claimed_owner(
+                                entry.get("content"),
+                                full_name=self._bot_full_name,
+                                user_id=self._bot_user_id,
+                                bot_ids=self._bot_ids,
+                                bot_names=self._bot_names,
+                            )
+                            if owner is not None:
+                                claimed = owner
+                                break
                     self._topic_owners[key] = claimed
         if key not in self._topic_owners:
             return False
@@ -1358,8 +1414,14 @@ class ZulipInterface:
         restored = await session.restore_history()
         if restored.history or restored.restore_failed:
             return session, set()
+        # A cold topic is read ONCE (FR 37): the fetch bounded to the
+        # topic's newest ``history_restore_limit`` messages answers both
+        # the probe (an answer that fails to arrive blocks the turn) and
+        # the restored history itself.
         try:
-            response = await self._client.get_topic_messages(channel_id, topic)
+            response = await self._client.get_topic_messages(
+                channel_id, topic, num_before=self._config.history_restore_limit
+            )
             messages = response.get("messages")
             if not isinstance(messages, list):
                 raise TypeError("history response has no messages array")
@@ -1371,55 +1433,34 @@ class ZulipInterface:
             await self._send_reply(channel_id, topic, _PROBE_FAILURE_TEXT)
             session.close()
             return None
-        # The trigger (and any trigger this process already admitted to a
-        # Session) appears in the fetch without being prior content; each is
-        # excluded by its unique id. Of the rest, a message from this
-        # process's own registration account is context (FR 9a) — never a
-        # command — while any other sender's message, another bot's included,
-        # is prior content.
-        def _is_own_account(entry: Any) -> bool:
-            return (
-                isinstance(entry, dict)
-                and self._bot_user_id is not None
-                and entry.get("sender_id") == self._bot_user_id
-            )
-
-        def _is_prior(entry: Any) -> bool:
-            if not isinstance(entry, dict):
-                return True
-            entry_id = entry.get("id")
-            if entry_id == trigger_id or entry_id in candidate_ids:
-                return False
-            return not _is_own_account(entry)
-
-        if any(_is_prior(entry) for entry in messages):
-            logger.info(
-                "Populated cold topic (channel %s, topic %r): refusing "
-                "without history restoration",
-                channel_id, topic,
-            )
-            await self._send_reply(channel_id, topic, _REFUSAL_TEXT)
-            session.close()
-            return None
-        # FR 9a: what the probe found besides the trigger is this account's
-        # own writing. It enters the new Session as assistant-authored context
-        # in chronological order — never a user turn — so the trigger answers
-        # from it without the model ever being asked to act on it. The
-        # chronological list is built by sorting the probe answer ascending on
-        # the message id, so context order never depends on the order the
-        # probe happened to return. An entry whose text is unreadable carries
-        # no context: it is skipped rather than ending the turn the amendment
-        # just admitted.
+        # FR 37 (spc-1137): a cold topic is restored, never refused. The
+        # newest ``history_restore_limit`` entries become the Session's
+        # history, oldest first (sorted on the id, never the fetch order):
+        # this account's own messages are assistant context (FR 9a, never a
+        # command); every other sender's are user turns prefixed with the
+        # sender's name. The trigger and any trigger this process already
+        # admitted appear in the fetch without being prior content: they
+        # are excluded by id. An entry with no readable id or text is skipped.
         from sr2.models import Message, TextBlock
 
+        def _restorable(entry: Any) -> bool:
+            if not isinstance(entry, dict) or not isinstance(entry.get("id"), int) \
+                    or not isinstance(entry.get("content"), str):
+                return False
+            own = self._bot_user_id is not None and entry.get("sender_id") == self._bot_user_id
+            return own or entry["id"] not in candidate_ids | {trigger_id}
+
+        restorable = sorted(filter(_restorable, messages), key=lambda entry: entry["id"])
         history = getattr(session, "history", None)
-        for entry in sorted(messages, key=lambda e: int(e.get("id", 0))):
-            if not _is_own_account(entry):
-                continue  # the trigger, an admitted sibling, or a malformed entry
-            content = entry.get("content")
-            if not isinstance(content, str) or not isinstance(history, list):
+        for entry in restorable[-self._config.history_restore_limit:]:
+            if not isinstance(history, list):
+                break
+            if self._bot_user_id is not None and entry.get("sender_id") == self._bot_user_id:
+                history.append(Message(role="assistant", content=[TextBlock(text=entry["content"])]))
                 continue
-            history.append(Message(role="assistant", content=[TextBlock(text=content)]))
+            sender = entry.get("sender_full_name") or str(entry.get("sender_id"))
+            history.append(Message(role="user",
+                                   content=[TextBlock(text=f"{sender}: {entry['content']}")]))
         session.set_run_context(
             RunContext(
                 interface="zulip",
