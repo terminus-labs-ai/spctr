@@ -20,6 +20,16 @@ class TextBlock(ContentBlockBase):
   text: str
 
 
+class ImageBlock(ContentBlockBase):
+  type: Literal["image"] = "image"
+  media_type: str
+  """IANA media type of the image, e.g. ``image/png``."""
+  data: str
+  """Base64-encoded image bytes (spc-1149). Wire serializers emit these as
+  OpenAI-style ``image_url`` parts with a ``data:`` URL; token counters
+  estimate from the encoded length."""
+
+
 class ToolInputError(BaseModel):
   """obsidian-2sr3: typed malformed-tool-call signal shared by producer and consumer.
 
@@ -88,7 +98,7 @@ class ThinkingBlock(ContentBlockBase):
 
 
 ContentBlock = Annotated[
-  TextBlock | ToolUseBlock | ToolResultBlock | ThinkingBlock,
+  TextBlock | ImageBlock | ToolUseBlock | ToolResultBlock | ThinkingBlock,
   Field(discriminator="type"),
 ]
 

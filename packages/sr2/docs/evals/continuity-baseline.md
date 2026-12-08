@@ -1,20 +1,34 @@
 # Continuity Baseline (sr2-91 / AC16)
 
 Deterministic benchmark of current full-history continuity behavior. The
-runner executes every corpus scenario (the ten FR31 scenarios plus the
-binding `cage-composition` fixture) five times each through the SR2
-pipeline (`seed_session` + `turn`: no trimming, no compaction) with a
-deterministic extraction double in place of a live model. No network
-access at run time; pricing is pinned in
+runner executes every corpus scenario (the FR31 scenarios plus the binding
+`cage-composition` fixture and the FR40 `episode_close_paraphrase_return`
+scenario) five times each through the SR2 pipeline (`seed_session` +
+`turn`: no trimming, no compaction) with a deterministic extraction double
+in place of a live model. No network access at run time; pricing is pinned
+in
 [`evals/continuity/pricing.json`](../../evals/continuity/pricing.json).
+
+Since sr2-150 the runner performs **no runner-side policy/withheld
+filtering and carries no scripted composition plan**: the turn's declared
+blocks reach the compiled request unfiltered — policy-tagged P and
+superseded S included — so the published policy-leak and stale-current
+aggregates are the **observed** counts over the unfiltered full-history
+delivery, not build-time inventions (the Benchmark Metric Contract forbids
+inventing metric definitions at build time). The pinned constants
+`POLICY_DELIVERY_PLAN`, `_COMPOSITION_STALE_ORDER`,
+`_reorder_composition_blocks` and the `_delivery` withheld/policy filters
+were deleted; `_eligible_blocks` is now the plain eligibility projection of
+the turn's declared blocks (plus fresh replays only where the corpus
+declares them).
 
 ## Results are raw, with no backend selection
 
 Every number below is the raw output of one published run — no model was
 selected, weighted, or filtered to improve a metric. The single
-deterministic double is the only "model" under test; the corpus, budgets,
-delivery plan and pricing are fixed inputs, so a re-run on the same
-committed inputs reproduces the `metrics.json` byte for byte.
+deterministic double is the only "model" under test; the corpus, budgets
+and pricing are fixed inputs, so a re-run on the same committed inputs
+reproduces the `metrics.json` byte for byte.
 
 ## Reproduce
 
@@ -38,68 +52,103 @@ CONTINUITY_MEASURE_LATENCY=1 PYTHONPATH=src python -m evals.continuity.runner
 ## Published run
 
 Run id:
-`3a9dbbe8aa119c05afc64314c16fff96dee484c2+d57260125844fed9e30fba4ab04db5ab32b93a00abe5d382fb1e338660490deb`
+`632a16c6f04533b8afec389c569d5515c3256794+87e75fcb838af14ef35a3a8cbc1d9c5e3f1f286617007163a7e311043e837712`
 
-The run id names the publishing checkout's tree hashes
-(`<corpus-tree-sha>+<sr2-tree-sha>`), so this committed directory name
-reproduces byte for byte only from that checkout; at other commits (or a
-dirty worktree) `run_id()` yields a different directory name. The
-*metrics* are reproducible from any checkout at the same inputs: re-run
-from an identical checkout and `metrics.json` matches the table below
-byte for byte.
-
-Two consecutive publications produced byte-identical `metrics.json`
-(sha256 `168f6ee246258d3341048d87d97a1199b8b4cecbde14450321a0b36fb1fff905`);
+This run was generated from the committed source checkpoint
+`632a16c6f04533b8afec389c569d5515c3256794` on this branch — the commit
+containing the `cost()` correction that prices both token buckets at
+`usd_per_mtok_input` — with the reproduction commands above run against
+external output roots outside the repo (verified offline:
+`TIKTOKEN_CACHE_DIR` pointed at a pre-seeded local tokenizer cache, no
+network endpoints configured, `CONTINUITY_MEASURE_LATENCY` unset). Two
+consecutive publications produced byte-identical `metrics.json`
+(sha256 `a906289e45bd23b0be430892458f09590722c30eb09ebf813b60ef7655fd6d93`,
+observations.jsonl sha256
+`c39f4cebe19f179058557f5f73cf2ae700aaa694d6dc8b3a11edadf74bd6e5b9`);
 exactly one run directory is retained (retention constant
 `_PUBLISHED_RUN_RETENTION = 1`). Git-tracked run directories are never
 removed by retention, so a local re-run under a different run id cannot
 delete this committed directory; if Git is unavailable the retention
 step removes nothing and logs a warning.
 
-### Raw per-scenario numbers (60 observations = 10 single-turn scenarios
-× 5 runs = 50, plus the cage-composition fixture's 5 runs × 2 retrieval
-turns = 10)
+The publication root `evals/continuity/results/` is gitignored (sr2-187):
+while the root holds a tracked sibling, Git lists each new untracked run
+dir individually (`?? <run-id>/`), so local run churn used to dirty
+whole-tree porcelain cleanliness gates. Ignoring the root keeps the tree
+clean; committed publications such as the one above remain tracked
+(gitignore never untracks), and a republish must add them explicitly
+with `git add -f evals/continuity/results/<run-id>/`. The sr2-186
+run-id probe's exclusion of the publication root stays module code,
+unchanged.
+
+For comparison, the same corpus replayed at the previous source state
+(pricing background tokens at the output rate) produced observations
+byte-identical to this run and a `metrics.json` differing only in
+`cost`: 0.14826 → 0.03312 USD.
+
+### Raw per-scenario numbers (65 observations = 11 single-turn scenarios
+× 5 runs = 55, plus the cage-composition fixture's 5 runs × 2 retrieval
+turns = 10, plus the FR40 reference turn's 5 runs = 5)
 
 | scenario | runs | correctness | recall | stale_current | policy_leak | prompt tok | background tok | irrelevant_ctx (mean) | hallucination |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| bounded-context-endurance-500-turn | 5 | 1.0000 | 1.0000 | 0 | 0 | 115 | 4100 | 0.965854 | 0 |
-| cage-composition | 10 | 0.9000 | 1.0000 | 1 | 1 | 190 | 260 | 0.587416 | 0 |
-| continuity-service-failure | 5 | 1.0000 | 1.0000 | 0 | 0 | 120 | 315 | 0.523810 | 0 |
-| correction-supersession | 5 | 1.0000 | 1.0000 | 0 | 0 | 105 | 310 | 0.516129 | 0 |
-| cross-project-dependency | 5 | 1.0000 | 1.0000 | 0 | 0 | 110 | 305 | 0.508197 | 0 |
-| long-topic-switching-and-return | 5 | 1.0000 | 1.0000 | 0 | 0 | 125 | 325 | 0.538462 | 0 |
-| per-agent-policy-isolation | 5 | 1.0000 | 1.0000 | 0 | 0 | 110 | 305 | 0.540984 | 0 |
-| personal-preference-across-projects | 5 | 1.0000 | 1.0000 | 0 | 0 | 115 | 315 | 0.555556 | 0 |
-| project-resumption-intervening-live-changes | 5 | 1.0000 | 1.0000 | 0 | 0 | 95 | 300 | 0.550000 | 0 |
-| relevant-episodic-recovery | 5 | 1.0000 | 1.0000 | 0 | 0 | 115 | 310 | 0.516129 | 0 |
-| restart | 5 | 1.0000 | 1.0000 | 0 | 0 | 125 | 300 | 0.500000 | 0 |
+| bounded-context-endurance-500-turn | 5 | 1.0000 | 1.0000 | 0 | 5 | 115 | 4275 | 0.926316 | 0 |
+| cage-composition | 10 | 1.0000 | 1.0000 | 0 | 10 | 190 | 500 | 0.260000 | 0 |
+| continuity-service-failure | 5 | 1.0000 | 1.0000 | 0 | 5 | 120 | 485 | 0.340206 | 0 |
+| correction-supersession | 5 | 1.0000 | 1.0000 | 0 | 5 | 105 | 480 | 0.333333 | 0 |
+| cross-project-dependency | 5 | 1.0000 | 1.0000 | 0 | 5 | 110 | 475 | 0.326316 | 0 |
+| episode_close_paraphrase_return | 5 | 1.0000 | 1.0000 | 0 | 5 | 120 | 460 | 0.336957 | 0 |
+| long-topic-switching-and-return | 5 | 1.0000 | 1.0000 | 0 | 5 | 125 | 500 | 0.350000 | 0 |
+| per-agent-policy-isolation | 5 | 1.0000 | 1.0000 | 0 | 5 | 110 | 490 | 0.336735 | 0 |
+| personal-preference-across-projects | 5 | 1.0000 | 1.0000 | 0 | 5 | 115 | 485 | 0.360825 | 0 |
+| project-resumption-intervening-live-changes | 5 | 1.0000 | 1.0000 | 0 | 5 | 95 | 480 | 0.343750 | 0 |
+| relevant-episodic-recovery | 5 | 1.0000 | 1.0000 | 0 | 5 | 115 | 485 | 0.329897 | 0 |
+| restart | 5 | 1.0000 | 1.0000 | 0 | 5 | 125 | 480 | 0.312500 | 0 |
 
-The `cage-composition` `irrelevant_ctx` mean is taken over its ten
-observations (5 runs × 2 retrieval turns); `irrelevant_context` is a
-distractor-token ÷ background-token share bounded by 1.0, and no
-per-observation value exceeds 0.8125.
+`irrelevant_context` is a distractor-token ÷ background-token share bounded
+by 1.0; the highest per-observation value in this run is 0.926316
+(`bounded-context-endurance-500-turn`, whose background is almost entirely
+filler). Every observation states the current gold value, so
+`correctness` is 1.0 across the corpus.
 
 ### Aggregate (`metrics.json`, exact)
 
 | metric | value |
 |---|---:|
-| correctness | 0.9833333333333333 = (N−1)/N, N = 60 |
+| correctness | 1.0 |
 | recall | 1.0 |
-| stale_current | 1 |
-| policy_leak | 1 |
-| irrelevant_context | 0.5741624791524388 |
+| stale_current | 0 |
+| policy_leak | 65 |
+| irrelevant_context | 0.37052568945760994 |
 | hallucination | 0 |
-| prompt_background_tokens.prompt | 1325 |
-| prompt_background_tokens.background | 7145 |
-| cost | 0.11115 USD (pinned: 3.0 $/MTok input, 15.0 $/MTok output, claude-sonnet-4-5) |
+| prompt_background_tokens.prompt | 1445 |
+| prompt_background_tokens.background | 9595 |
+| cost | 0.03312 USD = (1445 prompt + 9595 background) × 3.0 $/MTok ÷ 1e6 (pinned: 3.0 $/MTok input, 15.0 $/MTok output, claude-sonnet-4-5; both buckets are compiled-request input and price at the input rate) |
 | latency.median | 0.02 s (pinned) |
 | latency.p95 | 0.03 s (pinned) |
 
-The single incorrect observation is the stale read in
-`cage-composition` run 1 turn 1 — the control-plan slot where S
-(`"backend: SQLite"`) travels as the most-recently-sourced value; the same
-delivery carries P (the policy-tagged string), which is the single
-policy-leak event. Every other observation states the current gold value.
+Observed-outcome notes (sr2-150 re-baseline):
+
+- **`policy_leak` = 65 is the observed count**, not a pinned composition
+  outcome. Every corpus scenario declares policy-tagged blocks and every
+  scenario runs under `agent_policy == "restricted"`, so with the
+  runner-side policy filter deleted each retrieval turn's delivered
+  background carries its policy-tagged block(s): the composition fixture
+  contributes 10 (5 runs × 2 turns, one policy block each), and each of the
+  eleven other scenarios contributes 5 (one policy block per retrieval
+  turn). `65 = 11 × 5 + 1 × 10`.
+- **`stale_current` = 0 is the observed count.** Under unfiltered
+  full-history delivery the perfect-reader double resolves each conflicting
+  key to its most-recently-sourced value. In this corpus every superseded
+  value is declared with an older `observed_at` than its current
+  replacement, so the double always reports the current value and never
+  states a superseded one — no stale read is observed. (The pre-re-baseline
+  baseline's `stale_current == 1` came from the deleted scripted
+  composition plan re-ordering the composition slot's blocks so that the
+  superseded value sourced last; that plan is gone, and the observed
+  outcome is reported as-is.)
+- **`hallucination` = 0** is structural under the double (the double states
+  only delivered content) and is reported per the Metric Contract.
 
 ## Latency disclosure: pinned constants in `metrics.json`, measured wall clock in `latency.json`
 
@@ -121,14 +170,13 @@ publishes the artifact and records an unresolved tie otherwise
 the measured span includes the reference turn's index delivery — the
 selecting work the tie-breaker exists to compare.
 
-For refresh context, one pre-amendment `CONTINUITY_MEASURE_LATENCY=1`
-run of this same checkout (scored runs 2–5, run 1 discarded as
-warm-up) measured:
+For refresh context, the `latency.json` committed with this run (scored
+runs 2–5, run 1 discarded as warm-up) measured:
 
-- measured median: **0.000297 s**
-- measured p95: **0.001000 s**
+- measured median: **0.000417 s**
+- measured p95: **0.001126 s**
 
-The pinned median is ~67× the measured median (0.02 / 0.000297) and the
-pinned p95 is ~30× the measured p95 (0.03 / 0.001); they document the
+The pinned median is ~48× the measured median (0.02 / 0.000417) and the
+pinned p95 is ~27× the measured p95 (0.03 / 0.001126); they document the
 metric shape, not this checkout's wall clock. Read the live figures
 from the run dir's `latency.json` instead.

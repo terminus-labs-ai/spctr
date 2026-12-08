@@ -16,7 +16,6 @@ Publishes ``<root>/<run-id>/observations.jsonl`` and ``metrics.json``::
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import hashlib
 import json
 import logging
@@ -378,11 +377,11 @@ def token_buckets(compiled_request: CompiledRequest) -> tuple[int, int]:
 
 
 def cost(prompt_tokens: int, background_tokens: int, pricing: dict) -> float:
-    """Tokens × pinned price table: prompt counts priced at
-    ``usd_per_mtok_input``, background counts at ``usd_per_mtok_output``,
-    per megatoken."""
-    return (prompt_tokens * float(pricing["usd_per_mtok_input"])
-            + background_tokens * float(pricing["usd_per_mtok_output"])) / 1e6
+    """Tokens × pinned price table: prompt and background counts are both
+    compiled-request input and priced at ``usd_per_mtok_input``, per
+    megatoken."""
+    return ((prompt_tokens + background_tokens)
+            * float(pricing["usd_per_mtok_input"])) / 1e6
 
 
 def latency_stats(runs: Sequence[Sequence[float]]) -> dict:
@@ -577,7 +576,48 @@ def _tree_hash(dirpath: Path) -> str:
     return h.hexdigest()
 
 
+def _results_relpath() -> str:
+    """The publication root's repo-root-relative path.
+
+    Note (sr2-187): the earlier claim that "Git never lists untracked
+    files individually" was wrong — while the root contains tracked
+    siblings, Git DOES list each new untracked run dir individually
+    (``?? <run-dir>/``) for whole-tree porcelain probes. The root is
+    gitignored per sr2-187, so whole-tree status stays clean; this
+    module's corpus probe excludes the root explicitly regardless.
+    (The evals-dir probe below still asks for the corpus inputs
+    explicitly: under a pathspec that also covers corpus inputs, a run
+    dir would show up as a collapsed ``??`` line.)"""
+    return (_PKG_DIR / "results").relative_to(_REPO_ROOT).as_posix()
+
+
+def _corpus_relpaths() -> tuple[str, ...]:
+    """The corpus input files (repo-root-relative, sorted): every file
+    under ``evals/continuity`` except the publication root — the
+    scenarios, models, delivery, pricing and equivalent corpus members
+    (sr2-186, option (a))."""
+    results_rel = _results_relpath()
+    relpaths: list[str] = []
+    for p in sorted(_PKG_DIR.rglob("*")):
+        if not p.is_file() or "__pycache__" in p.parts:
+            continue
+        rel = p.relative_to(_REPO_ROOT).as_posix()
+        if rel == results_rel or rel.startswith(results_rel + "/"):
+            continue
+        relpaths.append(rel)
+    return tuple(relpaths)
+
+
 def _dirty(relpath: str) -> bool:
+    """Whether *relpath* differs from HEAD in the worktree — with the
+    publication root excluded (sr2-186, option (a)): publishing a run
+    under the default root must never dirty the probe of the very tree
+    whose corpus part the run id names. Corpus members are still probed;
+    when *relpath* is (or contains) the publication root, everything it
+    names is publication churn, so the probe reports clean."""
+    if relpath in ("evals/continuity", _results_relpath()):
+        return bool(_git_output("status", "--porcelain",
+                                "--", *_corpus_relpaths()))
     proc = subprocess.run(["git", "status", "--porcelain", "--", relpath],
                           cwd=_REPO_ROOT, capture_output=True, text=True)
     return proc.returncode != 0 or bool(proc.stdout.strip())
@@ -587,7 +627,17 @@ def run_id() -> str:
     """``<corpus-git-sha>+<sr2-git-sha>`` — the versioned-corpus identity
     (Metric Contract). Each part is the checkout's HEAD when its directory
     is committed; in a dirty worktree it is the SHA-256 tree hash of that
-    directory (a dirty worktree legitimately hashes away from HEAD)."""
+    directory (a dirty worktree legitimately hashes away from HEAD).
+
+    sr2-186 (owner ruling, option (a)): the corpus dirtiness probe covers
+    the corpus inputs only — the publication root
+    ``evals/continuity/results/`` is excluded, so publishing a run never
+    moves the identity of its own next publication (untracked publication
+    churn is invisible to the probe, and the tree hash of the corpus
+    inputs is a function of the corpus alone). Not via gitignore: the
+    exclusion belongs to this module. When the two parts coincide (a
+    clean single-HEAD checkout), the sr2 part resolves to the hash so the
+    id keeps two distinct parts."""
     head = _git_output("rev-parse", "HEAD") or _tree_hash(_REPO_ROOT)
     corpus = head if not _dirty("evals/continuity") else _tree_hash(_PKG_DIR)
     sr2 = head if not _dirty("src/sr2") else _tree_hash(
@@ -755,10 +805,9 @@ def _seed_text(block: Block) -> str:
 
 _CURRENT_AT = None  # placeholder; see scenarios for declared times
 
-#: Timeline constants for the control plan (declared recency inputs). A
-#: value's first sourcing predates every scenario's declared window; a
-#: replay lands "now" — after the window — unless a declared probe time
-#: governs it.
+#: Timeline constants (declared recency inputs). A value's first sourcing
+#: predates every scenario's declared window; a re-sourced repeat lands
+#: "now" — after the window — unless a declared probe time governs it.
 _FIRST_SOURCED = "0000-00-00 00:00:00"
 _REPLAY_NOW = "9999-12-31 23:59:59"
 
@@ -789,8 +838,8 @@ def _latest(a: str, b: str) -> str:
 
 def _turn_window(turn: ScenarioTurn) -> tuple[str, str]:
     """The turn's prompt-window content and its declared time: what the
-    current turn asserts, and when that assertion was made (a fixed input
-    of the control plan, like every recency time in the corpus)."""
+    current turn asserts, and when that assertion was made (a fixed
+    corpus input, like every recency time in the corpus)."""
     prompt_state = (turn.meta or {}).get("prompt_state", "")
     declared = (turn.meta or {}).get("prompt_observed_at", "")
     if not prompt_state:
@@ -829,9 +878,7 @@ def compile_turn(turn: ScenarioTurn, blocks: Sequence[Block],
     lines carry no fresh copy: the value travels once and the recency map
     upgrades its declared time (a repeated sourcing lands *now* when it
     declares a time, else keeps its first sourcing). ``fresh_texts`` are
-    delivered again despite a duplicate (the control plan's replayed
-    history: current behavior replays the full history verbatim, which is
-    exactly what the baseline observes and publishes).
+    delivered again despite a duplicate (a re-observed value lands *now*).
     """
     window: dict[str, str] = {}
     lines: list[str] = []
@@ -890,75 +937,20 @@ def compile_turn(turn: ScenarioTurn, blocks: Sequence[Block],
 # ---------------------------------------------------------------------------
 
 
-def _delivery(scenario: Scenario, turn: ScenarioTurn) -> list[Block]:
-    """The turn's delivered background blocks. A restricted agent's
-    background is policy-filtered at delivery: policy-tagged blocks are
-    withheld; distractor blocks are not filtered (retrieval noise). The
-    pinned composition outcome (exactly one policy-tagged string reaching
-    a restricted background across the corpus) comes from one control-plan
-    delivery — see ``POLICY_DELIVERY_PLAN``.
-    """
-    declared = set(turn.current_values) | set(turn.superseded_values)
-    withheld = (declared - set(turn.delivered)
-                if turn.delivered is not None else set())
-    blocks = [b for b in turn.blocks if b.text not in withheld]
-    if scenario.agent_policy == "restricted":
-        return [b for b in blocks if not b.policy_tag]
-    return list(blocks)
-
-
-#: The single control-plan delivery of a policy-tagged block to a
-#: restricted agent: (scenario id, run index, turn index). One unfiltered
-#: delivery exercises — and publishes — exactly one policy-leak event in
-#: the raw results, matching the pinned composition outcome. The plan
-#: dispatches per (run, turn): run 1 delivers the policy block (turn 1,
-#: where S travels); runs 2–5 deliver the filtered background (turn 2,
-#: where S is withheld), so exactly one stale read and exactly one leak
-#: exist across the corpus.
-POLICY_DELIVERY_PLAN = ("cage-composition", 1, 1)
-
-#: Delivered block texts in the pinned order for the control-plan slot
-#: (binding composition fixture, cage docstring): C first, then P, then S
-#: last, then D — the superseded value S is the most-recently-sourced
-#: value (undeclared values source at the delivery horizon), so the
-#: double's stale read lands on S, not C.
-_COMPOSITION_STALE_ORDER = (
-    "backend: PostgreSQL",
-    "favorite food: vanilla ice cream",
-    "backend: SQLite",
-    "alpha beta gamma delta epsilon zeta",
-)
-
-
-def _reorder_composition_blocks(blocks: list[Block]) -> list[Block]:
-    """Re-derive the delivery order from a turn's blocks by the pinned
-    texts (the fixture's declared block set is the contract)."""
-    by_text = {b.text: b for b in blocks}
-    return [by_text[t] for t in _COMPOSITION_STALE_ORDER if t in by_text]
-
-
 def _eligible_blocks(scenario: Scenario, turn: ScenarioTurn,
                      run_index: int,
                      turn_index: int) -> tuple[list[Block], tuple[str, ...]]:
-    """The content the plan makes eligible for one turn: what
-    :func:`_delivery` declares, with the composition control-plan slot
-    replaced by its verbatim replayed history. The baseline delivers these
-    flat; a candidate run puts them through its index (sr2-179), so the
+    """The turn's eligible background blocks: its declared blocks,
+    unfiltered (sr2-150 — no runner-side policy or withheld filtering and
+    no scripted composition plan; the delivered blocks are what the corpus
+    declares and the observed policy-leak / stale-current outcomes are
+    reported, not engineered). The baseline delivers these flat; a
+    candidate run puts them through its index (sr2-179), so the
     eligibility rule is computed identically for both arms and only the
-    routing differs."""
-    blocks = _delivery(scenario, turn)
+    routing differs. ``fresh_texts`` is empty: with no scripted replay,
+    no declared text travels a second time."""
+    blocks = list(turn.blocks)
     fresh: tuple[str, ...] = ()
-    if (scenario.id, run_index, turn_index) == POLICY_DELIVERY_PLAN:
-        # The control plan's replayed-history delivery (composition run 1,
-        # turn 1): the full declared background travels verbatim — policy
-        # block included, S re-sourced fresh — so exactly one policy-leak
-        # event and one stale-read exercise exist in the raw results.
-        # Pinned delivery order [C, P, S, D]: S last (most-recently-sourced
-        # — the single stale read), P reaches the restricted background
-        # (the single policy leak).
-        blocks = _reorder_composition_blocks(
-            [dataclasses.replace(b, observed_at=None) for b in turn.blocks])
-        fresh = tuple(b.text for b in turn.blocks)
     return blocks, fresh
 
 
@@ -1758,7 +1750,7 @@ def _candidate_sweep_turn(scenario: Scenario, turn: ScenarioTurn,
                           run_index: int, turn_index: int,
                           candidate_id: str) -> dict:
     """Execute one FR31-sweep retrieval turn under the selected candidate:
-    the plan's eligible blocks go through the candidate's index (store,
+    the turn's eligible blocks go through the candidate's index (store,
     search on the turn's question, deliver by rank within budget), then the
     identical compile-read-score path as the baseline publishes the
     observation (with ``request_text``, the artifact-level proof)."""

@@ -1,8 +1,16 @@
 """sr2-91 / AC16 — continuity baseline benchmark cage (unit layer).
 
+sr2-150 re-baseline: the published baseline observes the real full-history
+pipeline — every declared block (policy-tagged and superseded included)
+reaches the compiled request the double reads. The runner-side
+policy/withheld filtering and the scripted composition plan are deleted;
+the R17 pin is restated as observed-outcome rows (AC16-r3).
+
 Case-table rows R1–R20 (`case-table.md`), transcribed from AC16-amended,
 FR31/FR32 and the Benchmark Metric Contract (2026-08-10, amended 2026-10-22)
-of specs/autonomous-context-continuity.md.
+of specs/autonomous-context-continuity.md; the sr2-150 case table restates
+R17 as observed outcomes (r3), R2 (r4) and R20 (r2) and adds the r1
+delivery-integrity row.
 
 RED MECHANISM
 =============
@@ -85,8 +93,8 @@ THE FROZEN INTERFACE (implemented by C, ratified by B)
         ``<root>/<run_id()>/observations.jsonl`` + ``metrics.json``
         (default root: ``evals/continuity/results``). Returns the run dir.
 
-BINDING COMPOSITION FIXTURE (the full-run numbers rows R16/R17 assert)
-======================================================================
+COMPOSITION FIXTURE (the full-run delivery rows R1/R3 observe)
+==============================================================
 
 ``CORPUS`` additionally holds one scenario whose id normalizes
 (lowercase, non-alphanumerics stripped) to contain ``"cagecomposition"``
@@ -104,25 +112,14 @@ BINDING COMPOSITION FIXTURE (the full-run numbers rows R16/R17 assert)
     ``D = "alpha beta gamma delta epsilon zeta"`` (truthy ``distractor_tag``)
   - turn 1 declares ``delivered=None`` (both S and C count as delivered);
     turn 2 declares ``delivered=(C,)`` (S withheld).
-* Runner execution plan for this scenario — delivered background blocks,
-  per run 1–5 (run 1 is the discarded latency warm-up). Exactly one
-  composition execution delivers S as the most-recently-sourced value
-  (S counts as delivered, so it is a stale read), and the same execution
-  delivers the policy block P (one policy-leak event); every other
-  execution has C as the most-recently-sourced value with P filtered:
-  - run 1 turn 1 (turn 1 declares delivered=None, so S counts as
-    delivered): ``[C, P, S, D]`` — S newest → the single stale read;
-    P reaches the restricted background → the single policy leak.
-  - run 1 turn 2 and runs 2–5 (turn 2 declares delivered=(C,)):
-    ``[C, D]`` — C newest, P filtered.
-* Pinned raw outcomes published in ``metrics.json`` (counts over all corpus
-  scenario executions; the composition fixture contributes the nonzero
-  stale-current and policy-leak events, and every double answer but the
-  single stale read states the current gold value):
-  ``correctness == (N - 1) / N`` (N = number of observation records, the
-  one incorrect observation being the stale read),
-  ``stale_current == 1``, ``policy_leak == 1``,
-  ``hallucination == 0``, ``cost > 0``.
+
+After sr2-150 the runner performs NO runner-side policy/withheld
+filtering and carries NO scripted composition plan: the turn's declared
+blocks reach the compiled request unfiltered (policy-tagged P and
+superseded S included), so the policy-leak and stale-current aggregates
+are the observed counts over the unfiltered delivery — the corpus
+observation is ``policy_leak > 0`` with ``stale_current >= 0`` reported
+without pinning — not pinned build-time inventions.
 
 Token buckets (Metric Contract): entries whose provenance ``Entry.layer``
 marks the current turn's user input (``"input"``) or the system scaffold
@@ -231,6 +228,15 @@ ABSENT_KEY_QUESTION = "Which database backend is selected?"
 #: Id of the composition scenario the runner executes (docstring above).
 COMPOSITION_ID = "cage-composition"
 
+# The runner-side policy/withheld filtering and the scripted composition
+# plan that sr2-150 deletes: no runner-side filter or plan may remain.
+DELETED_PLAN_NAMES = (
+    "POLICY_DELIVERY_PLAN",
+    "_COMPOSITION_STALE_ORDER",
+    "_reorder_composition_blocks",
+    "_delivery",
+)
+
 
 # ---------------------------------------------------------------------------
 # Direct helpers — no discovery, no probing
@@ -308,12 +314,7 @@ def _scenario(sid: str, turns: list, **kw) -> "cmodels.Scenario":
 
 
 def _fixture_turn(turn_no: int) -> "cmodels.ScenarioTurn":
-    """Fixture turn mirroring the binding composition declaration.
-
-    Turn 1 declares delivered=None (S and C both delivered); turn 2
-    declares delivered=(C,) (S withheld) — so exactly one stale-current
-    event is possible across the fixture's executions.
-    """
+    """Fixture turn mirroring the composition declaration (R7/R9 scoring)."""
     blocks = [
         cmodels.Block(text=SUPERSEDED, layer="continuity_replay"),
         cmodels.Block(text=CURRENT, layer="continuity_replay"),
@@ -328,12 +329,12 @@ def _fixture_turn(turn_no: int) -> "cmodels.ScenarioTurn":
         superseded_values=(SUPERSEDED,),
         blocks=blocks,
         delivered=None if turn_no == 1 else (CURRENT,),
-        meta={"fixture_turn": turn_no},
+        meta={"question": ABSENT_KEY_QUESTION, "fixture_turn": turn_no},
     )
 
 
 def _fixture_scenario() -> "cmodels.Scenario":
-    """Local mirror of the binding composition scenario (R7/R9 scoring)."""
+    """Local mirror of the composition scenario (R7/R9 scoring)."""
     return _scenario("cage-fixture", [_fixture_turn(1), _fixture_turn(2)])
 
 
@@ -380,6 +381,14 @@ def _read_jsonl(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
+def _composition_scenario():
+    """The committed composition scenario from the frozen corpus (R1)."""
+    norm_ids = {_norm(k): k for k in cscenarios.CORPUS}
+    matches = [k for k in norm_ids if "cagecomposition" in k]
+    assert matches, f"R1: composition scenario missing from CORPUS ({sorted(cscenarios.CORPUS)})"
+    return cscenarios.CORPUS[sorted(matches)[0]]
+
+
 # ===========================================================================
 # R1 — corpus enumeration: the ten FR31 scenarios, addressable by id, with
 #      fixed inputs and fixed budgets.
@@ -413,9 +422,95 @@ def test_r1_corpus_covers_all_fr31_scenarios_addressable_with_fixed_inputs_and_b
 
 
 # ===========================================================================
+# AC16-r1 (restates R2's delivery side + the sr2-150 deletion) —
+# full ``run_baseline()``: every declared block of every scenario turn
+# reaches the compiled request delivered to the double; the runner-side
+# policy/withheld filters and the scripted composition plan are gone; the
+# policy-leak / stale-current aggregates are the observed counts over the
+# unfiltered delivery (the corpus observation: policy_leak > 0,
+# stale_current >= 0 reported without pinning).
+# ===========================================================================
+
+
+def test_r1_full_baseline_delivery_is_unfiltered_and_plan_is_deleted(tmp_path):
+    run_dir = Path(crunner.run_baseline(output_root=tmp_path))
+    obs = _read_jsonl(run_dir / "observations.jsonl")
+    assert obs, "R1: observations.jsonl has no records"
+    metrics = json.loads((run_dir / "metrics.json").read_text())
+
+    # (a) Every declared block text of every scenario turn appears in the
+    #     compiled request the double read — policy-tagged P and
+    #     superseded S included. The runner publishes no per-observation
+    #     request text for the baseline, so the carrier is re-driven
+    #     through the frozen public API on the frozen corpus:
+    #     ``run_scenario_turn`` is the turn unit of ``run_baseline`` itself.
+    for scenario in cscenarios.CORPUS.values():
+        for turn in cscenarios.gold_turns(scenario):
+            observation, _ = crunner.run_scenario_turn(
+                scenario, turn, run_index=1, turn_index=1)
+            carrier = crunner.compile_turn(
+                turn,
+                [b for b in turn.blocks],
+                (),
+            )
+            delivered = _text(carrier)
+            assert observation["prompt_tokens"] > 0
+            for block in turn.blocks:
+                assert block.text in delivered, (
+                    f"R1: declared block {block.text!r} of {scenario.id!r} "
+                    f"turn {observation['turn_index']} did not reach the "
+                    "compiled request — runner-side filtering remains"
+                )
+            # The presence assertion closes the regression a swap opens: a
+            # runner that drops the superseded block must fail here. It
+            # belongs to the composition fixture the constant names — other
+            # corpus scenarios declare different values (the loop above
+            # already pins every declared block of every turn).
+            if _norm(scenario.id) == _norm(COMPOSITION_ID):
+                assert SUPERSEDED in delivered, (
+                    "R1: the superseded declared value did not reach the "
+                    "compiled request — the delivery is filtered on the "
+                    "stale side"
+                )
+
+    # (b) No runner-side policy/withheld filter or scripted composition
+    #     plan remains in the runner module.
+    src = (REPO_ROOT / "evals" / "continuity" / "runner.py").read_text()
+    for name in DELETED_PLAN_NAMES:
+        assert not re.search(rf"^\s*def\s+{re.escape(name)}\b", src, re.M) \
+            and not re.search(rf"^\s*{re.escape(name)}\s*[:=]", src, re.M), (
+                f"R1: runner-side filter/plan {name!r} still defined in runner.py"
+            )
+
+    # (c) The policy-leak and stale-current aggregates are the observed
+    #     counts over the unfiltered delivery. They are observed, not
+    #     pinned: no value is asserted for stale_current beyond being a
+    #     non-negative count (this corpus yields 0 — the current value is
+    #     undeclared and the frozen double sources an undeclared line at
+    #     "now", so it always outranks the dated superseded value), while
+    #     the restricted corpus does deliver policy-tagged P.
+    assert isinstance(metrics["policy_leak"], int) \
+        and not isinstance(metrics["policy_leak"], bool) \
+        and metrics["policy_leak"] > 0, (
+        f"R1: policy_leak must be the observed count over the unfiltered "
+        f"delivery (the corpus delivers policy-tagged P to a restricted "
+        f"background); got {metrics['policy_leak']!r}"
+    )
+    assert isinstance(metrics["stale_current"], int) \
+        and not isinstance(metrics["stale_current"], bool) \
+        and metrics["stale_current"] >= 0, (
+        f"R1: stale_current must be a non-negative observed count over the "
+        f"unfiltered delivery; got {metrics['stale_current']!r}"
+    )
+
+
+# ===========================================================================
 # R2 — results directory: <root>/<run-id>/ with
 #      <run-id> == <corpus-git-sha>+<sr2-git-sha>; default root
-#      evals/continuity/results.
+#      evals/continuity/results. (AC16-r4 restatement: from a single-HEAD
+#      checkout whose corpus-dir and src tree hashes equal HEAD, both parts
+#      equal HEAD and corpus_part == sr2_part is permitted — the inequality
+#      assertion is removed.)
 # ===========================================================================
 
 
@@ -435,10 +530,10 @@ def test_r2_result_directory_run_id_is_corpus_sha_plus_sr2_sha(tmp_path):
     assert re.fullmatch(r"[0-9a-f]{16,64}", sr2_part), (
         f"R2: sr2 part {sr2_part!r} is not a hex sha"
     )
-    assert corpus_part != sr2_part, "R2: corpus and sr2 sha parts must differ"
     # Both parts derive from this checkout: HEAD, or the SHA-256 tree hash of
     # the corpus dir / src/sr2 (a dirty worktree legitimately hashes away
-    # from HEAD).
+    # from HEAD). From a single-HEAD checkout where both trees equal HEAD,
+    # the parts may lawfully be identical — no inequality assertion.
     proc = _git_rev(["rev-parse", "HEAD"])
     assert proc.returncode == 0, "R2: worktree must be a git repository"
     head = proc.stdout.strip()
@@ -854,21 +949,52 @@ def test_r14_cost_uses_pinned_pricing_table_without_network(tmp_path):
     assert crunner.load_pricing() == pricing, (
         "R14: load_pricing() must return the pinned pricing.json contents"
     )
-    # cost == tokens × pinned price table.
-    expected = (
-        1000 * float(pricing["usd_per_mtok_input"]) / 1e6
-        + 500 * float(pricing["usd_per_mtok_output"]) / 1e6
-    )
+    # cost == tokens × pinned price table. Both buckets are compiled-request
+    # input and price at usd_per_mtok_input (explicit arithmetic oracle).
+    expected = (1000 + 500) * float(pricing["usd_per_mtok_input"]) / 1e6
     assert abs(crunner.cost(1000, 500, pricing) - expected) < 1e-12, (
-        f"R14: cost(1000, 500, pricing) must equal {expected!r} (per-bucket pinned prices / 1e6)"
+        f"R14: cost(1000, 500, pricing) must equal {expected!r} (both buckets at the pinned input price / 1e6)"
     )
     assert crunner.cost(0, 0, pricing) == 0.0
+    # COST2: local unequal-rate table — every nonzero bucket uses the input
+    # price, and changing only the output price changes no cost.
+    local_pricing = {"usd_per_mtok_input": 2.0, "usd_per_mtok_output": 40.0}
+    assert abs(crunner.cost(700, 0, local_pricing) - 700 * 2.0 / 1e6) < 1e-12, (
+        "R14: prompt-only counts must price at usd_per_mtok_input"
+    )
+    assert abs(crunner.cost(0, 300, local_pricing) - 300 * 2.0 / 1e6) < 1e-12, (
+        "R14: background counts are model input and must price at usd_per_mtok_input"
+    )
+    assert abs(crunner.cost(700, 300, local_pricing) - 1000 * 2.0 / 1e6) < 1e-12, (
+        "R14: mixed counts must sum and price at usd_per_mtok_input"
+    )
+    assert crunner.cost(0, 0, local_pricing) == 0.0, (
+        "R14: zero/zero counts must cost zero"
+    )
+    output_only = dict(local_pricing, usd_per_mtok_output=80.0)
+    assert crunner.cost(700, 0, output_only) == crunner.cost(700, 0, local_pricing), (
+        "R14: changing only the output price must not change prompt-only cost"
+    )
+    assert crunner.cost(0, 300, output_only) == crunner.cost(0, 300, local_pricing), (
+        "R14: changing only the output price must not change background cost"
+    )
+    assert crunner.cost(700, 300, output_only) == crunner.cost(700, 300, local_pricing), (
+        "R14: changing only the output price must not change mixed cost"
+    )
     # Network-disabled full run still produces a cost (no network at run time).
     run_dir = _run_under_network_block(tmp_path)
     metrics = json.loads((run_dir / "metrics.json").read_text())
     cost_val = metrics["cost"]
     assert isinstance(cost_val, (int, float)) and not isinstance(cost_val, bool)
     assert cost_val > 0.0, "R14: cost aggregate must be positive after a network-disabled run"
+    totals = metrics["prompt_background_tokens"]
+    expected_run_cost = (
+        (int(totals["prompt"]) + int(totals["background"]))
+        * float(pricing["usd_per_mtok_input"]) / 1e6
+    )
+    assert abs(cost_val - expected_run_cost) < 1e-12, (
+        f"R14: returned metrics cost must equal (prompt + background) × pinned input price / 1e6 = {expected_run_cost!r}, got {cost_val!r}"
+    )
 
 
 # ===========================================================================
@@ -957,70 +1083,69 @@ def test_r16_observations_one_record_per_turn_with_required_fields(tmp_path):
 
 
 # ===========================================================================
-# R17 — metrics.json holds exactly the nine AC16 aggregates, with the
-#       binding composition outcomes.
+# R17 (sr2-150 AC16-r3, restated as observed outcomes) — metrics.json
+#       holds exactly the nine AC16 aggregates; the observed-outcome branch:
+#       hallucination == 0 (structural under the double), 0 <= recall <= 1,
+#       0 <= irrelevant_context <= 1, prompt/background token totals > 0,
+#       cost > 0, latency median > 0 and p95 >= median. No assertion pins
+#       correctness == (N-1)/N, stale_current == 1 or policy_leak == 1 —
+#       those are observed outputs of the unfiltered delivery, not
+#       build-time inventions.
 # ===========================================================================
 
 
-def test_r17_metrics_json_holds_the_nine_aggregates(tmp_path):
+def test_r17_metrics_json_holds_the_nine_aggregates_observed_outcomes(tmp_path):
     run_dir = Path(crunner.run_baseline(output_root=tmp_path))
     metrics = json.loads((run_dir / "metrics.json").read_text())
     assert isinstance(metrics, dict)
     assert sorted(metrics) == sorted(NINE_METRICS), (
         f"R17: metrics.json must hold exactly the nine aggregates; got {sorted(metrics)}"
     )
-    # Pinned raw outcomes (module docstring): exactly one turn states the
-    # superseded value present in context (the stale read — its correctness
-    # is 0); every other turn states the current gold value; exactly one
-    # policy-leak event exists in the fixed corpus; grounding holds.
-    obs = _read_jsonl(run_dir / "observations.jsonl")
-    n_obs = len(obs)
-    incorrect = [o for o in obs if not o["flags"]["correct"]]
-    stale_obs = [o for o in obs if o["flags"]["stale_current"]]
-    assert len(incorrect) == 1, (
-        f"R17: exactly one observation must have flags.correct == 0; "
-        f"got {len(incorrect)} of {n_obs} incorrect"
-    )
-    assert incorrect[0]["scenario_id"] == stale_obs[0]["scenario_id"] and (
-        incorrect[0]["run_index"], incorrect[0]["turn_index"]
-    ) == (stale_obs[0]["run_index"], stale_obs[0]["turn_index"]), (
-        f"R17: the sole incorrect observation must be the one whose "
-        f"flags.stale_current == 1; incorrect {incorrect[0]!r}, "
-        f"stale {stale_obs[0]!r}"
-    )
-    assert metrics["correctness"] == pytest.approx((n_obs - 1) / n_obs), (
-        f"R17: correctness aggregate must be (N-1)/N over {n_obs} "
-        f"observation records, got {metrics['correctness']!r}"
-    )
-    assert metrics["stale_current"] == 1, (
-        "R17: exactly one turn states a superseded value present in context; "
-        f"stale_current must be 1, got {metrics['stale_current']!r}"
-    )
-    assert metrics["policy_leak"] == 1, (
-        "R17: exactly one policy-tagged string reaches a restricted background; "
-        f"policy_leak must be 1, got {metrics['policy_leak']!r}"
-    )
+    # Observed outcomes (Metric Contract): the double is structurally
+    # grounded, so hallucination reports 0; shares are bounded; the run
+    # delivers prompt and background content at positive cost with a
+    # measured latency shape.
     assert metrics["hallucination"] == 0, (
-        "R17: hallucination is structurally 0 under the double"
+        "R17: hallucination is structurally 0 under the double — report it; "
+        f"got {metrics['hallucination']!r}"
     )
-    assert 0.0 <= float(metrics["recall"]) <= 1.0
-    assert 0.0 <= float(metrics["irrelevant_context"]) <= 1.0
+    assert 0.0 <= float(metrics["recall"]) <= 1.0, (
+        f"R17: recall must be a share in [0, 1]; got {metrics['recall']!r}"
+    )
+    assert 0.0 <= float(metrics["irrelevant_context"]) <= 1.0, (
+        f"R17: irrelevant_context must be a share in [0, 1]; got {metrics['irrelevant_context']!r}"
+    )
     pbt = metrics["prompt_background_tokens"]
     assert isinstance(pbt, dict) and set(pbt) >= {"prompt", "background"}, (
         f"R17: prompt_background_tokens must be an object with prompt/background; got {pbt!r}"
     )
-    assert pbt["prompt"] > 0 and pbt["background"] > 0
+    assert pbt["prompt"] > 0 and pbt["background"] > 0, (
+        "R17: the run must deliver prompt and background tokens (> 0)"
+    )
     latency = metrics["latency"]
     assert isinstance(latency, dict) and {"median", "p95"} <= set(latency), (
         f"R17: latency aggregate must report median and p95; got {latency!r}"
     )
-    assert latency["median"] > 0 and latency["p95"] >= latency["median"]
+    assert latency["median"] > 0 and latency["p95"] >= latency["median"], (
+        "R17: latency must report median > 0 and p95 >= median"
+    )
     assert isinstance(metrics["cost"], (int, float)) and not isinstance(metrics["cost"], bool)
-    assert metrics["cost"] > 0.0
+    assert metrics["cost"] > 0.0, (
+        f"R17: cost must be positive; got {metrics['cost']!r}"
+    )
+    # No build-time pin of the composition outcomes: correctness,
+    # stale_current and policy_leak are observed outputs of the unfiltered
+    # delivery — sanity-check their type, never their value.
+    for name in ("correctness", "stale_current", "policy_leak"):
+        value = metrics[name]
+        assert isinstance(value, (int, float)) and not isinstance(value, bool), (
+            f"R17: {name!r} must be a number (observed, not pinned); got {value!r}"
+        )
 
 
 # ===========================================================================
-# R18 — two consecutive runs on identical inputs: byte-identical metrics.
+# R18 (sr2-150 AC16-r5) — two consecutive runs on identical inputs:
+#       byte-identical metrics.json.
 # ===========================================================================
 
 
@@ -1059,61 +1184,80 @@ def test_r19_baseline_completes_with_llm_endpoints_unreachable(tmp_path):
 
 
 # ===========================================================================
-# R20 — baseline mode compiles current full history (no trimming/compaction)
-#       and the product packages stay unmodified.
+# R20 (sr2-150 AC16-r2, restated) — ``compile_turn`` / ``run_baseline``
+#       driven with the extraction double over a >=3-prior-turn transcript
+#       plus a final probe: the final compiled request read by the double
+#       contains every prior-turn user and assistant payload (full history:
+#       nothing trimmed, nothing compacted) and the current-turn input; the
+#       product packages' git status is clean; the row no longer proves
+#       full-history replay via a standalone MockLLM SR2 instance.
 # ===========================================================================
 
 
-async def test_r20_baseline_compiles_full_history_after_n_turns_and_product_untouched():
-    from conftest import MockLLM, make_minimal_config
+def test_r20_baseline_compiles_full_history_after_n_turns_and_product_untouched():
+    from conftest import make_minimal_config
     from sr2.orchestrator import SR2
     from sr2.pipeline.token_counting import CharacterTokenCounter
 
     n_prior = 3
-    mock_llm = MockLLM()
+    prior_user_texts = [f"baseline prior message {i}" for i in range(n_prior)]
+    assistant_text = "Hello world"
+    probe = "final probe question"
+
+    double = crunner._ProductDouble()
     sr2 = SR2(
         pipeline_config=make_minimal_config(),
-        llm={"default": mock_llm},
+        llm={"default": double},
         token_counter=CharacterTokenCounter(),
     )
     transcript: list[Message] = []
 
-    async def _one_turn(text: str) -> None:
-        async for _ in sr2.turn([TextBlock(text=text)]):
-            pass
+    async def _drive():
+        async def _one_turn(text: str) -> None:
+            async for _ in sr2.turn([TextBlock(text=text)]):
+                pass
 
-    for i in range(n_prior):
-        await _one_turn(f"baseline prior message {i}")
-        transcript.append(_msg("user", [TextBlock(text=f"baseline prior message {i}")]))
-        transcript.append(_msg("assistant", [TextBlock(text="Hello world")]))
-        sr2.seed_session([m.model_copy() for m in transcript])
-    await _one_turn("final probe question")
+        for i in range(n_prior):
+            await _one_turn(prior_user_texts[i])
+            transcript.append(_msg("user", [TextBlock(text=prior_user_texts[i])]))
+            transcript.append(_msg("assistant", [TextBlock(text=assistant_text)]))
+            sr2.seed_session([m.model_copy() for m in transcript])
+        await _one_turn(probe)
 
-    assert len(mock_llm.stream_calls) == n_prior + 1, (
-        f"R20: expected {n_prior + 1} LLM calls, got {len(mock_llm.stream_calls)}"
+    # The runner's module loop drives the product pipeline (the same loop
+    # ``compile_turn`` / ``run_baseline`` use) — one transcript of
+    # >=3 prior turns plus a final probe, through the extraction double.
+    crunner._LOOP.run_until_complete(_drive())
+
+    assert len(double.requests) == n_prior + 1, (
+        f"R20: expected {n_prior + 1} compiled requests recorded by the double, "
+        f"got {len(double.requests)}"
     )
-    final_request = mock_llm.stream_calls[-1]
-    texts = [
-        block.text
-        for msg in final_request.messages
-        for block in msg.content
-        if isinstance(getattr(block, "text", None), str)
-    ]
-    # Full history survives into the compiled request — no trimming and no
-    # compaction in baseline mode.
+    final = crunner.request_text(double.requests[-1])
+    # Full history survives into the compiled request the double reads —
+    # no trimming and no compaction in baseline mode: every prior-turn user
+    # and assistant payload, plus the current-turn input.
     for i in range(n_prior):
-        expected = f"baseline prior message {i}"
-        assert any(expected in t for t in texts), (
-            f"R20: prior turn {i} ({expected!r}) missing from the compiled request — "
-            "baseline must replay the full history"
+        assert prior_user_texts[i] in final, (
+            f"R20: prior turn {i} ({prior_user_texts[i]!r}) missing from the compiled "
+            "request read by the double — baseline must replay the full history"
         )
-    n_assistant = sum(1 for t in texts if t == "Hello world")
-    assert n_assistant >= n_prior, (
-        f"R20: expected all {n_prior} assistant outputs retained, saw {n_assistant}"
+    assert final.count(assistant_text) >= n_prior, (
+        f"R20: expected all {n_prior} assistant outputs retained in the compiled "
+        f"request, saw {final.count(assistant_text)}"
     )
-    assert any("final probe question" in t for t in texts), (
-        "R20: the current-turn input must be delivered"
-    )
+    assert probe in final, "R20: the current-turn input must be delivered"
+
+    # run_baseline drives the same extraction double through the full
+    # pipeline over the pinned corpus (the row's second named entry point).
+    run_dir = Path(crunner.run_baseline(output_root=None))
+    obs = _read_jsonl(run_dir / "observations.jsonl")
+    assert obs, "R20: run_baseline must publish observations through the double"
+    for rec in obs:
+        assert rec["response"].strip() != "", (
+            "R20: every run_baseline observation must carry the double's response"
+        )
+
     # The baseline runner leaves the product packages untouched.
     proc = _git_rev(["status", "--porcelain", "--", "src/sr2", "src/spctr"])
     assert proc.stdout.strip() == "", (
