@@ -380,21 +380,23 @@ async def test_r4_handover_and_reclaim_sequence():
 
 
 # ---------------------------------------------------------------------------
-# r5 — opener mentioning a human (not a bot): both record other, both drop
+# r5 — opener mentioning a human (not a bot): no bot mention in the window,
+# so both seed unowned (FR 38) and each admits per its own config
 # ---------------------------------------------------------------------------
 
 
-async def test_r5_human_mentioned_opener_records_other_for_both():
+async def test_r5_human_mentioned_opener_seeds_unowned_for_both():
     opener = _msg("@**Diego** heads up")
     topics = {_key(): [opener]}
     edi, ea, mir, ma = _pair(topics)
 
     await edi._handle_message(opener, reload=False)
     await mir._handle_message(opener, reload=False)
-    assert edi._topic_owners[_key()] is TopicOwner.OTHER
-    assert mir._topic_owners[_key()] is TopicOwner.OTHER
-    assert ea.turns == [] and ma.turns == []
-    assert edi._client.sends == [] and mir._client.sends == []
+    assert edi._topic_owners[_key()] is TopicOwner.UNOWNED
+    assert mir._topic_owners[_key()] is TopicOwner.UNOWNED
+    assert ea.turns == []                      # EDI is mention-only
+    assert ma.turns == ["@**Diego** heads up"]  # Miranda admits untagged
+    assert edi._client.sends == []
 
 
 # ---------------------------------------------------------------------------
@@ -760,10 +762,9 @@ async def test_unowned_topic_later_self_mention_claims_via_dispatch():
 
 
 async def test_human_opener_topic_reclaim_via_dispatch():
-    """Topic whose opener mentioned a human (recorded OTHER) through
-    ``_dispatch``: a later message mentioning this bot re-claims the
-    topic — SELF again, its own turns admitted, the other bot back to
-    dropping."""
+    """Topic whose opener mentioned a human (seeded UNOWNED, FR 38) through
+    ``_dispatch``: a later message mentioning this bot claims the
+    topic — SELF, its own turns admitted, the other bot dropping."""
     opener = _msg("@**Diego** heads up")
     reclaim = _msg("@**EDI** actually you")
     followup = _msg("follow-up")
@@ -773,9 +774,9 @@ async def test_human_opener_topic_reclaim_via_dispatch():
     edi._dispatch(opener, set(), edi._config)
     mir._dispatch(opener, set(), mir._config)
     await _settle(edi, mir)
-    # A human mention in the opener records OTHER for every bot.
-    assert edi._topic_owners[_key()] is TopicOwner.OTHER
-    assert mir._topic_owners[_key()] is TopicOwner.OTHER
+    # A human mention is no bot mention: both seed UNOWNED (FR 38).
+    assert edi._topic_owners[_key()] is TopicOwner.UNOWNED
+    assert mir._topic_owners[_key()] is TopicOwner.UNOWNED
     assert ea.turns == [] and ma.turns == []
     assert edi._client.sends == [] and mir._client.sends == []
 
@@ -1014,13 +1015,11 @@ class _DelayedClient(_FakeClient):
             await asyncio.sleep(self._delay)
         return await super().get_topic_opener(channel_id, topic, **query)
 
-    async def get_topic_messages(self, channel_id: int, topic: str,
-                                 **query: Any) -> dict:
-        bound = next((query[name] for name in ("num_before", "owner_window")
-                      if isinstance(query.get(name), int)), None)
-        if bound is not None and self._delay:
+    async def get_topic_window(self, channel_id: int, topic: str, *,
+                               num_before: int) -> dict:
+        if self._delay:
             await asyncio.sleep(self._delay)
-        return await super().get_topic_messages(channel_id, topic, **query)
+        return await super().get_topic_window(channel_id, topic, num_before=num_before)
 
 
 async def test_ac1_concurrent_stop_shares_single_opener_fetch():
@@ -1094,7 +1093,7 @@ async def test_ac2_opener_class_recorded_once_and_claim_overrides():
     recorded exactly once (not overwritten by either caller), the !stop is
     dropped silently (no reply), and a later self-mention still claims the
     topic without a second opener fetch."""
-    opener = _msg("@**Diego** help")
+    opener = _msg("@**Miranda** help")  # FR 38: the window's bot mention seeds OTHER
     topics = {_key(): [opener]}
     client = _DelayedClient(topics)
     edi, ea = _iface(EDI_NAME, EDI_ID, client)

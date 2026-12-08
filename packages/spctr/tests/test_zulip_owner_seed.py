@@ -141,6 +141,7 @@ class _FakeZulip:
         self._window_fails = window_fails
         self.sends: list[dict] = []
         self.window_calls: list[tuple[tuple[int, str], dict]] = []
+        self.restore_calls: list[tuple[tuple[int, str], dict]] = []
 
     async def register(self) -> dict:
         return {"queue_id": "q", "last_event_id": 0}
@@ -177,12 +178,10 @@ class _FakeZulip:
     async def get_topic_messages(self, channel_id: int, topic: str,
                                  **query: Any) -> dict:
         # The Session's cold-topic restore read (FR 37), capped at the
-        # newest ``history_restore_limit``. Recorded with the seed's window
-        # calls, so "one fetch per unrecorded topic" stays assertable while
-        # the restore stays a distinct, unbounded-shape read.
-        self.window_calls.append(((channel_id, topic), dict(query)))
-        if self._window_fails:
-            raise ZulipTransportError("synthetic window fetch failure")
+        # newest ``history_restore_limit``: a read distinct from the seed's
+        # window, recorded apart so "one seed fetch per unrecorded topic"
+        # stays assertable; the seed's synthetic failure is not its own.
+        self.restore_calls.append(((channel_id, topic), dict(query)))
         messages = list(self._topics.get((channel_id, topic)) or [])
         bound = next((query[name] for name in
                       ("num_before", "history_restore_limit")
@@ -434,7 +433,7 @@ async def test_seed_window_through_real_client_and_wire_shape(zulip_endpoint):
         config=ZulipConfig(zuliprc="/x", api_url=url, users=[],
                            owner_window=11),
     )
-    iface, _agent = _iface(MIRANDA_NAME, MIRANDA_ID, client)
+    iface, _agent = _iface(MIRANDA_NAME, MIRANDA_ID, client, owner_window=11)
     try:
         await iface._dropped_by_owner(CHANNEL, TOPIC, "untagged")
     finally:

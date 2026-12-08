@@ -142,8 +142,9 @@ class _FakeZulip:
         bound = next((query[name] for name in
                       ("num_before", "owner_window", "history_restore_limit")
                       if isinstance(query.get(name), int)), None)
-        if bound is not None:
-            messages = messages[-bound:] if bound > 0 else []
+        if bound is not None:  # as the server: the newest ``bound`` ids, in fetch order
+            newest = {m["id"] for m in sorted(messages, key=lambda m: m["id"])[-bound:]}
+            messages = [m for m in messages if m["id"] in newest] if bound > 0 else []
         return {"messages": messages}
 
     async def send_message(self, **kwargs: Any) -> int:
@@ -236,7 +237,12 @@ async def _run_topic(prior: list[dict], *, fail_fetch: bool = False,
 
         def _create(frame_id: str) -> _FakeSession:
             session = original(frame_id)
-            session.restore_history = AsyncMock(return_value=restored)
+
+            async def _restore() -> ResumeResult:  # as Session.restore_history does
+                session.history[:] = restored.history
+                return restored
+
+            session.restore_history = _restore
             return session
 
         agent.create_session = _create  # type: ignore[method-assign]

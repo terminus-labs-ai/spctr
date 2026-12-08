@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import json
 import re
 import sys
@@ -679,11 +680,8 @@ def test_same_topic_two_configured_channels(tmp_path):
 
 # ---------------------------------------------------------------------------
 # spc-1137 (FR 37) — a populated cold topic RESTORES from Zulip: attributed
-# turns, no refusal, the trigger answered. It copies the frozen journey
-# below (same name, same server hygiene, same fresh workdir) and replaces
-# only the refusal outcome with the restored one; the frozen journey keeps
-# its probe-hygiene and refusal assertions until spc-965's live apply runs
-# it against the new outcome.
+# turns, no refusal, the trigger answered (the pre-spc-1137 refusal journey,
+# with the refusal outcome replaced by the restored one).
 # ---------------------------------------------------------------------------
 
 
@@ -796,157 +794,6 @@ def test_existing_topic_refusal(tmp_path):
 # ---------------------------------------------------------------------------
 # AC14 — existing topic refusal without model work
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.baseline_debt("spc-965")
-def test_EXISTING_TOPIC_REFUSAL_frozen_until_live_apply(tmp_path):
-    """AC14, FROZEN: the pre-spc-1137 journey body and assertions, byte-
-    identical (populated cold topics get explicit refusal and no model
-    work); only its name moved, so the FR 37 copy above carries the
-    behavior's current name. While ``_REFUSAL_TEXT`` stands this is green in
-    the live environment; spc-1137's live apply (spc-965) replaces it with
-    the restored outcome.
-
-    Baseline debt (spc-965): as before, environmentally red in a worktree
-    checkout."""
-    harness = Harness(workdir=tmp_path / "j1b-refusal")
-    run, cwd, env = harness.build()
-    try:
-        # A topic populated BEFORE the process saw it — bot alert plus a
-        # user message. Both are prior content: the topic must be refused.
-        run.zulip.seed_message(CONFIGURED_CHANNEL, "populated",
-                               BOT_ID, "ALERT: disk full")
-        run.zulip.seed_message(CONFIGURED_CHANNEL, "populated",
-                               DIEGO_ID, "please investigate")
-
-        # The topic is populated before either CLI process starts. Restart
-        # the real CLI against that same server history, then prove passive
-        # startup: no history probe, replayed model request or bot send.
-        harness.launch(run, cwd, env)
-        assert run.wait_started(), _startup_failure(run)
-        run.assert_quiescent(0, 0, window=1.0)
-        assert run.zulip.history_calls == [], _fail(run, "startup replayed history")
-        run.collect()
-        harness.launch(run, cwd, env)
-        deadline = time.monotonic() + 45.0
-        while run.zulip.register_calls < 2 and time.monotonic() < deadline:
-            assert run.proc.poll() is None, _startup_failure(run)
-            time.sleep(0.05)
-        assert run.zulip.register_calls == 2, _startup_failure(run)
-        run.assert_quiescent(0, 0, window=1.0)
-        assert run.zulip.history_calls == [], _fail(run, "restart replayed history")
-
-        # Diego's new message in that topic gets an explicit refusal reply,
-        # not an answer, and no model/tool work.
-        run.zulip.push_message(CONFIGURED_CHANNEL, "populated",
-                               DIEGO_ID, "what about this?")
-        assert run.wait_idle(expected_replies=1), _fail(
-            run, "populated topic produced no explicit refusal reply")
-        replies = _reply_for(run, CONFIGURED_CHANNEL, "populated")
-        assert len(replies) == 1, _fail(run, "expected exactly 1 refusal reply")
-        assert REPLY_MARKER not in replies[0]["content"], (
-            "the model answered a populated topic — refusal failed")
-        text = replies[0]["content"].lower()
-        assert any(phrase in text for phrase in
-                   ("history", "earlier", "saved conversation", "new topic")), (
-            f"refusal is not explicit about unsupported history: {replies[0]!r}")
-        assert len(run.model.requests) == 0, (
-            _fail(run, "model work was performed for a populated topic"))
-
-        # A bot-only cold topic (the trigger itself is the only user message)
-        # is also populated and must be refused without model work.
-        run.zulip.seed_message(CONFIGURED_CHANNEL, "bot-only",
-                               BOT_ID, "ALERT: only bot messages here")
-        run.zulip.push_message(CONFIGURED_CHANNEL, "bot-only",
-                               DIEGO_ID, "hello?")
-        assert run.wait_idle(expected_replies=2), _fail(
-            run, "bot-only populated topic produced no refusal reply")
-        assert len(run.model.requests) == 0, (
-            _fail(run, "bot-only populated topic triggered model work"))
-        bot_only_replies = _reply_for(run, CONFIGURED_CHANNEL, "bot-only")
-        assert len(bot_only_replies) == 1
-        assert REPLY_MARKER not in bot_only_replies[0]["content"]
-
-        # FROZEN REQUIREMENT — multiple fresh queued messages for the SAME
-        # never-seen topic arriving in ONE poll batch are concurrent triggers
-        # of that topic's single Session, not prior content for each other.
-        # Deterministic delivery: hold the CLI's long-poll, enqueue all three,
-        # release — they are returned inside a single events response.
-        run.zulip.hold_next_poll()
-        # The hold must arm before we enqueue: wait for an events request to
-        # be parked, so the batch cannot be split across two poll responses.
-        assert run.zulip.wait_poll_arrived(timeout=30.0), _fail(
-            run, "CLI never issued a poll to hold (long-poll not in use?)")
-        ids = [run.zulip.push_message(CONFIGURED_CHANNEL, "batch",
-                                      DIEGO_ID, f"batch msg {i}")
-               for i in (1, 2, 3)]
-        run.zulip.release_poll()
-        assert run.wait_cold_batch(topics=[(CONFIGURED_CHANNEL, "batch")],
-                                   probes=1, replies=5), _fail(
-            run, f"batch of 3 fresh same-topic cold messages ({ids}) was never "
-                 "fully handled")
-        assert len(run.model.requests) == 3, _fail(
-            run, "the batch's 3 fresh messages must each get exactly one turn")
-        batch_replies = _reply_for(run, CONFIGURED_CHANNEL, "batch")
-        assert len(batch_replies) == 3, (
-            f"expected 3 replies to the fresh batch topic, got {batch_replies}")
-        for r in batch_replies:
-            assert REPLY_MARKER in r["content"], (
-                f"fresh same-topic batch message was refused instead of "
-                f"handled: {r!r}")
-        assert run.zulip.history_calls.count((CONFIGURED_CHANNEL, "batch")) == 1, (
-            "the batch topic must get ONE Session, probed once")
-        run.assert_topic_identity(
-            "miranda", run.zulip._handler.port, CONFIGURED_CHANNEL, "batch")
-        # Ordered history: the last turn sees all three triggers exactly once
-        # each, in order.
-        users = _user_of(run.model_messages()[-1:])
-        assert [u for u in users if u.startswith("batch msg")] == [
-            "batch msg 1", "batch msg 2", "batch msg 3"], (
-            f"batch history not ordered/deduplicated: {users}")
-
-        # Distinct fresh cold topics in the SAME batch stay isolated, each
-        # handled normally (one turn, one Session, no cross-seeding).
-        run.zulip.hold_next_poll()
-        assert run.zulip.wait_poll_arrived(timeout=30.0), _fail(
-            run, "CLI never issued a poll to hold (long-poll not in use?)")
-        run.zulip.push_message(CONFIGURED_CHANNEL, "t1", DIEGO_ID, "solo one")
-        run.zulip.push_message(CONFIGURED_CHANNEL, "t2", DIEGO_ID, "solo two")
-        run.zulip.release_poll()
-        assert run.wait_cold_batch(topics=[(CONFIGURED_CHANNEL, "t1"),
-                                           (CONFIGURED_CHANNEL, "t2")],
-                                   probes=1, replies=7), _fail(
-            run, "distinct fresh cold topics in one batch were not both handled")
-        assert len(run.model.requests) == 5, _fail(
-            run, "distinct fresh cold topics in one batch each need their own turn")
-        t1_users = _request_texts(
-            [m for m in run.model_messages()
-             if any(isinstance(x, dict) and x.get("content") == "solo one"
-                    for x in m)])
-        t2_users = _request_texts(
-            [m for m in run.model_messages()
-             if any(isinstance(x, dict) and x.get("content") == "solo two"
-                    for x in m)])
-        assert len(t1_users) == 1 and "solo two" not in t1_users[0], (
-            f"t1/t2 histories cross-seeded: {t1_users}")
-        assert len(t2_users) == 1 and "solo one" not in t2_users[0], (
-            f"t1/t2 histories cross-seeded: {t2_users}")
-
-        # A fresh topic after the refusals still works normally.
-        run.zulip.push_message(CONFIGURED_CHANNEL, "fresh", DIEGO_ID, "fresh topic")
-        assert run.wait_idle(expected_replies=8), _fail(
-            run, "fresh topic after refusals produced no reply")
-        fresh_replies = _reply_for(run, CONFIGURED_CHANNEL, "fresh")
-        assert len(fresh_replies) == 1
-        assert REPLY_MARKER in fresh_replies[0]["content"]
-        # The populated topics' content never entered the fresh turn.
-        fresh_text = _all_message_content(run.model_messages()[-1:])
-        assert "ALERT: disk full" not in fresh_text
-        assert "please investigate" not in fresh_text
-        assert "ALERT: only bot messages here" not in fresh_text
-
-    finally:
-        harness.close(run)
 
 
 @pytest.mark.baseline_debt("spc-965")
@@ -1277,11 +1124,15 @@ def test_cold_topic_history_id_sorted_when_probe_out_of_order_ac1(tmp_path):
         harness.close(run)
 
 
-def test_own_account_plus_foreign_message_refused_ac16b(tmp_path):
-    """AC16-b: one own-account seed plus a prior Diego message is still
-    refused with the unsupported-history reply and no model work."""
+def test_own_account_plus_foreign_message_restored_ac16b(tmp_path):
+    """AC16-b / FR 37 (spc-1137): one own-account seed plus a prior Diego
+    message is restored, not refused: the own message as assistant context,
+    Diego's as an attributed user turn, oldest first, and the trigger
+    answers. Nothing of that topic reaches the next fresh topic's turn."""
     harness = Harness(workdir=tmp_path / "ac16b", resume_enabled=False)
     run, cwd, env = harness.build()
+    run.zulip._history_call = functools.partial(
+        _stamped_history(type(run.zulip)), run.zulip)
     try:
         run.zulip.seed_message(CONFIGURED_CHANNEL, "mixed",
                                OWN_ID, "AC16B_OWN_ASK")
@@ -1293,34 +1144,41 @@ def test_own_account_plus_foreign_message_refused_ac16b(tmp_path):
         run.zulip.push_message(CONFIGURED_CHANNEL, "mixed",
                                DIEGO_ID, "AC16B_TRIGGER")
         assert run.wait_idle(expected_replies=1), _fail(
-            run, "mixed own-account + foreign topic produced no refusal reply")
+            run, "mixed own-account + foreign topic produced no answer")
         replies = _reply_for(run, CONFIGURED_CHANNEL, "mixed")
-        assert len(replies) == 1, _fail(run, f"expected 1 refusal: {replies!r}")
-        _blocked_reply(replies[0], REFUSAL_VOCABULARY)
-        assert len(run.model.requests) == 0, (
-            _fail(run, "model work was performed for a foreign prior message"))
-        # A refusal blocks; it never seeds. Nothing of the refused topic
-        # reaches the next fresh topic's turn.
+        assert len(replies) == 1 and REPLY_MARKER in replies[0]["content"], (
+            _fail(run, f"expected 1 answer: {replies!r}"))
+        assert len(run.model.requests) == 1
+        request = _non_system_turns(run.model_messages()[0])
+        own = ("assistant", "AC16B_OWN_ASK")
+        diego = ("user", f"{HUMAN_NAME}: AC16B_PRIOR_DIEGO")
+        assert own in request and diego in request \
+            and request.index(own) < request.index(diego), (
+            f"restored history is not own-as-assistant then attributed "
+            f"Diego: {request!r}")
         run.zulip.push_message(CONFIGURED_CHANNEL, "fresh", DIEGO_ID,
                                "AC16B_FRESH")
         assert run.wait_idle(expected_replies=2), _fail(
-            run, "fresh topic after the AC16-b refusal never got its reply")
+            run, "fresh topic after the AC16-b topic never got its reply")
         fresh = _reply_for(run, CONFIGURED_CHANNEL, "fresh")
         assert len(fresh) == 1 and REPLY_MARKER in fresh[0]["content"], (
-            f"fresh topic after AC16-b refusal was not answered: {fresh!r}")
+            f"fresh topic after AC16-b was not answered: {fresh!r}")
         fresh_text = _flatten(run.model_messages()[-1])
         assert "AC16B_OWN_ASK" not in fresh_text \
             and "AC16B_PRIOR_DIEGO" not in fresh_text, (
-            "the refused topic's content entered the fresh turn")
+            "the AC16-b topic's content entered the fresh turn")
     finally:
         harness.close(run)
 
 
-def test_other_bot_message_refused_ac16c(tmp_path):
-    """AC16-c: another BOT's message is not own-account context — refused,
-    no model work (FR 9 unchanged for foreign senders)."""
+def test_other_bot_message_restored_ac16c(tmp_path):
+    """AC16-c / FR 37 (spc-1137): another BOT's message is not own-account
+    context: it is restored as a user turn prefixed with that bot's name,
+    and the trigger answers."""
     harness = Harness(workdir=tmp_path / "ac16c", resume_enabled=False)
     run, cwd, env = harness.build()
+    run.zulip._history_call = functools.partial(
+        _stamped_history(type(run.zulip)), run.zulip)
     try:
         run.zulip.seed_message(CONFIGURED_CHANNEL, "otherbot",
                                BOT_ID, "AC16C_OTHER_BOT_ALERT")
@@ -1330,12 +1188,14 @@ def test_other_bot_message_refused_ac16c(tmp_path):
         run.zulip.push_message(CONFIGURED_CHANNEL, "otherbot",
                                DIEGO_ID, "AC16C_TRIGGER")
         assert run.wait_idle(expected_replies=1), _fail(
-            run, "other-bot-populated topic produced no refusal reply")
+            run, "other-bot-populated topic produced no answer")
         replies = _reply_for(run, CONFIGURED_CHANNEL, "otherbot")
-        assert len(replies) == 1, _fail(run, f"expected 1 refusal: {replies!r}")
-        _blocked_reply(replies[0], REFUSAL_VOCABULARY)
-        assert len(run.model.requests) == 0, (
-            _fail(run, "model work was performed for another bot's message"))
+        assert len(replies) == 1 and REPLY_MARKER in replies[0]["content"], (
+            _fail(run, f"expected 1 answer: {replies!r}"))
+        request = _non_system_turns(run.model_messages()[0])
+        assert ("user", f"{OTHER_BOT_NAME}: AC16C_OTHER_BOT_ALERT") in request, (
+            f"the other bot's message was not restored as an attributed "
+            f"user turn: {request!r}")
     finally:
         harness.close(run)
 
@@ -1502,7 +1362,7 @@ async def test_own_account_classifier_at_probe_seam_ac16e(tmp_path, monkeypatch)
                 return {"events": [{"id": m["id"], "type": "message",
                                     "message": m} for m in messages]}
 
-            async def get_topic_messages(self, channel_id: int, topic: str):
+            async def get_topic_messages(self, channel_id: int, topic: str, **_query):
                 probe_answer.append(entry)
                 return {"messages": [entry]}
 

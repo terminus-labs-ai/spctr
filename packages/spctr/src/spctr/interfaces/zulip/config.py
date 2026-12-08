@@ -116,6 +116,17 @@ class ZulipConfig(BaseModel):
         model_unknown_message: ``!model`` reply for an unknown profile;
             ``{name}`` and ``{names}``.
         model_switched_message: ``!model`` reply after a switch; ``{name}``.
+        history_restore_limit: Stream mode (spc-1137, FR 37): the number of
+            a topic's newest messages restored into a no-archive Session's
+            history when a cold topic is admitted — a human's message as a
+            user turn prefixed with the sender's name, another bot's as a
+            user turn prefixed with that bot's name, this agent's own as
+            assistant turns, chronological. Strict positive integer.
+        owner_window: Stream mode (spc-1137, FR 38): under
+            ``topic_owner_routing``, the number of a topic's newest messages
+            scanned to seed an unrecorded topic's owner — the most recent
+            bot mention in that window, else ``unowned``. Strict positive
+            integer.
     """
     model_config = ConfigDict(strict=True)
 
@@ -149,6 +160,21 @@ class ZulipConfig(BaseModel):
     model_list_message: str = "Available models: {names}"
     model_unknown_message: str = "Unknown model '{name}'. Available: {names}"
     model_switched_message: str = "Switched to model '{name}'."
+    # Cold-topic restoration (spc-1137, FR 37): how many of the topic's
+    # newest messages build a no-archive Session's history.
+    history_restore_limit: int = 100
+    # Owner seed (spc-1137, FR 38): the newest messages of an unrecorded
+    # topic scanned for the owner's most recent bot mention.
+    owner_window: int = 50
+
+    @field_validator("history_restore_limit", "owner_window")
+    @classmethod
+    def _counts_are_positive(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError(
+                f"{cls.__name__} must be a positive integer, got {value}."
+            )
+        return value
 
     @model_validator(mode="before")
     @classmethod
