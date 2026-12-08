@@ -1669,6 +1669,7 @@ class DiscordInterface:
     agent = self._agent
     if agent is None:
       return None
+    store = agent.provenance_store
     async with self._agent_turn_lock:
       session = self._session_map.get_or_create(channel_id)
       await self._resume_channel(session)
@@ -1676,7 +1677,7 @@ class DiscordInterface:
       if retry and recalled is None:
         return None
       await write_rewind(
-        agent.provenance_store,
+        store,
         session.session_id,
         session.turn_seq - 1 if retry else -1,
         session.turn_seq,
