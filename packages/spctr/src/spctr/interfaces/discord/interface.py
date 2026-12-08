@@ -72,6 +72,7 @@ from spctr.workspace import resolve_workspace_root
 
 if TYPE_CHECKING:
   from spctr.agent import Agent
+  from spctr.interfaces.discord.session_map import ChannelSession
 
 logger = logging.getLogger(__name__)
 
@@ -1060,16 +1061,14 @@ class DiscordInterface:
     # /retry — re-run the last user message, dropping the turn it replaces.
     if command == "retry":
       if self._adapter is not None:
-        session = self._session_map.get_or_create(channel_id)
-        recalled = split_for_retry(session.history)
+        recalled = await self._rewind_channel(channel_id, retry=True)
         if recalled is None:
           await self._adapter.send_message(
             channel_id,
             "Nothing to retry — no earlier message in this channel.",
           )
         else:
-          text, trimmed = recalled
-          session.history[:] = trimmed
+          text, _ = recalled
           await self._run_agent(text, channel_id)
       return
 
@@ -1077,7 +1076,7 @@ class DiscordInterface:
     response = handle_command(command, rest, ctx)
 
     if command == "reset":
-      self._session_map.reset(channel_id)
+      await self._rewind_channel(channel_id)
 
     if response is not None:
       if self._adapter is not None:
@@ -1191,16 +1190,14 @@ class DiscordInterface:
     # /retry — re-run the last user message. Ack with the recalled prompt as
     # a visible anchor, then stream into the channel like a normal message.
     if name == "retry":
-      session = self._session_map.get_or_create(channel_id)
-      recalled = split_for_retry(session.history)
+      recalled = await self._rewind_channel(channel_id, retry=True)
       if recalled is None:
         await self._adapter.interaction_send(
           interaction,
           "Nothing to retry — no earlier message in this channel.",
         )
         return
-      text, trimmed = recalled
-      session.history[:] = trimmed
+      text, _ = recalled
       await self._adapter.interaction_send(interaction, f"🔁 {text}")
       await self._run_agent(text, channel_id)
       return
@@ -1224,7 +1221,7 @@ class DiscordInterface:
     response = handle_command(name, text, ctx)
 
     if name == "reset":
-      self._session_map.reset(channel_id)
+      await self._rewind_channel(channel_id)
 
     if response is not None:
       for chunk in chunk_message(response, self.config.max_message_length):
@@ -1254,9 +1251,11 @@ class DiscordInterface:
 
     session = self._session_map.get_or_create(channel_id)
 
-    # Append user message to channel history. Image blocks are stored on
-    # the turn so later restores replay them into the model request
-    # (spc-1149); the increment itself is text-only.
+    # Build this turn's user blocks. Image blocks are stored on the turn
+    # so later restores replay them into the model request (spc-1149);
+    # the increment itself is text-only. The user turn joins history
+    # inside the turn lock below, after the archive restore (spc-1026) —
+    # appending it here would have it restored twice.
     turn_blocks: list[dict[str, Any]] = [{"type": "text", "text": content}]
     for image in images or []:
       turn_blocks.append(
@@ -1266,7 +1265,6 @@ class DiscordInterface:
           "data": image.data,
         }
       )
-    session.history.append({"role": "user", "content": turn_blocks})
 
     # Send initial placeholder message for streaming
     thinking_msg = await self._adapter.send_message(
@@ -1281,16 +1279,25 @@ class DiscordInterface:
     self._stream_text[channel_id] = ""
 
     async with self._agent_turn_lock:
+      # First turn of this channel in this process: read its archive
+      # into history and take its archive bounds (spc-1026, FR 6).
+      await self._resume_channel(session)
       # Restore channel history into the agent
       self._restore_history(session)
+      session.history.append({"role": "user", "content": turn_blocks})
 
       # Show typing indicator while calling the agent (per-message, visible to Discord users).
       # The typing context manager auto-clears when the first message edit/send happens.
       async with self._adapter.channel_typing(channel_id):
         # Drive the agent and render stream events to Discord
-        response_parts, stream_error = await self._drive_agent_stream(
-          content, channel_id, thinking_id
-        )
+        try:
+          response_parts, stream_error = await self._drive_agent_stream(
+            content, channel_id, thinking_id
+          )
+        finally:
+          # The facade switches to another channel as soon as the lock
+          # exits; carry this turn's archive number back to the channel.
+          session.turn_seq = self._agent.sr2._engine.turn_seq
 
     if stream_error is not None:
       session.pending_message_id = None
@@ -1305,6 +1312,10 @@ class DiscordInterface:
     session.history.append(
       {"role": "assistant", "content": [{"type": "text", "text": final_text}]}
     )
+    if session.restore_failed_notice is not None:
+      # FR 7: the notice leads the first reply once, outside history.
+      final_text = session.restore_failed_notice + "\n\n" + final_text
+      session.restore_failed_notice = None
 
     # Cancel any pending streaming edit — it would overwrite our
     # finalized message with the "..." version (race condition).
@@ -1610,7 +1621,74 @@ class DiscordInterface:
       # single tracked future.
       self._render_progress(channel_id, message_id)
 
-  def _restore_history(self, session: "ChannelSession") -> None:
+  async def _resume_channel(self, session: ChannelSession) -> None:
+    """Read one channel's archive into its history once, under the turn lock.
+
+    FR 6 (spec session-resume): the first turn of a channel in a process
+    starts with the resumable history for ``discord-<channel_id>``. The
+    read runs on a throwaway Session created through the shared Runtime
+    (the Zulip topic/DM pattern) so the facade's conversation is not
+    touched; ``continue_archive`` then makes this channel's next turn
+    number one above the highest archived turn (FR 1). A failed read
+    parks the restore-failed notice on the session (FR 7).
+    """
+    if session.restored:
+      return
+    agent = self._agent
+    if agent is None:
+      return
+    restored = agent.create_session(session.session_id)
+    try:
+      result = await restored.restore_history()
+      session.history[:] = [message.model_dump() for message in result.history]
+      if result.restore_failed:
+        session.restore_failed_notice = (
+          agent.config.agent.resume.restore_failed_notice
+        )
+      await restored.sr2.continue_archive()
+      session.turn_seq = restored.sr2._engine.turn_seq
+      session.restored = True
+    finally:
+      restored.close()
+
+  async def _rewind_channel(
+    self, channel_id: int, *, retry: bool = False
+  ) -> tuple[str, list[dict[str, Any]]] | None:
+    """Persist a reset/retry range before changing the channel's live history.
+
+    FR 4 (spec session-resume): the rewind record goes to the provenance
+    store first, so a restart does not bring back the dropped turns. The
+    bound is this channel's own ``turn_seq``, not the shared facade's.
+    A retry keeps everything below the recalled turn
+    (``keep_through_turn_seq = turn_seq - 1``); a reset keeps nothing
+    (``-1``). Returns the recalled text and trimmed history for a retry,
+    or None when there is no user turn to retry (nothing is written).
+    """
+    from spctr.resume import write_rewind
+
+    agent = self._agent
+    if agent is None:
+      return None
+    store = agent.provenance_store
+    async with self._agent_turn_lock:
+      session = self._session_map.get_or_create(channel_id)
+      await self._resume_channel(session)
+      recalled = split_for_retry(session.history) if retry else None
+      if retry and recalled is None:
+        return None
+      await write_rewind(
+        store,
+        session.session_id,
+        session.turn_seq - 1 if retry else -1,
+        session.turn_seq,
+      )
+      if retry:
+        session.history[:] = recalled[1]
+      else:
+        self._session_map.reset(channel_id)
+      return recalled
+
+  def _restore_history(self, session: ChannelSession) -> None:
     """Restore channel history into the agent's history list.
 
     Replaces the agent's current history with the channel's
