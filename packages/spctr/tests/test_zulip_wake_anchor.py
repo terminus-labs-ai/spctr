@@ -320,7 +320,7 @@ class _FakeZulip:
 
     # -- everything else the interface may touch ------------------------------
 
-    async def get_topic_messages(self, channel_id: int, topic: str) -> dict:
+    async def get_topic_messages(self, channel_id: int, topic: str, **_query: Any) -> dict:
         self.calls.append(("get_topic_messages", (channel_id, topic)))
         return {"messages": []}
 

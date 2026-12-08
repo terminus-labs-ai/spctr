@@ -383,7 +383,7 @@ class _FakeZulip:
     async def get_messages(self, **kwargs: Any) -> dict:
         raise AssertionError("no wake-anchor fetch in the idle-ttl rows")
 
-    async def get_topic_messages(self, channel_id: int, topic: str) -> dict:
+    async def get_topic_messages(self, channel_id: int, topic: str, **_query: Any) -> dict:
         return {"messages": []}
 
     async def send_message(self, **kwargs: Any) -> int:
