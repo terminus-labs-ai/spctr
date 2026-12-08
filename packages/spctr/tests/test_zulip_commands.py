@@ -105,7 +105,7 @@ class _FakeClient:
     async def get_events(self, queue_id: str, last_event_id: int) -> dict:
         return {"events": []}
 
-    async def get_topic_messages(self, channel_id: int, topic: str) -> dict:
+    async def get_topic_messages(self, channel_id: int, topic: str, **_query) -> dict:
         return {"messages": []}
 
     async def send_message(self, **kwargs: Any) -> int:

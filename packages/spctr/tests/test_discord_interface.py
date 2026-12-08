@@ -30,6 +30,8 @@ from spctr.interfaces.discord.adapter import DiscordBotAdapter
 from spctr.interfaces.discord.config import DiscordConfig
 from spctr.interfaces.discord.config_source import DiscordConfigSource
 from spctr.interfaces.discord.interface import DiscordInterface
+from spctr.interfaces.discord.session_map import ChannelSession
+from spctr.resume import ResumeResult
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -40,11 +42,33 @@ from aiohttp_session_support import FakeResponse, FakeSession  # noqa: E402
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _seed_resume_doubles(agent: MagicMock) -> MagicMock:
+    """Teach a bare MagicMock agent the spc-1026 resume contracts.
+
+    A fresh channel's first turn restores its archive through a created
+    Session: an awaitable ``restore_history`` (empty archive), an awaitable
+    archive continuation leaving the channel at turn -1, a synchronous
+    ``close``. Rewinds write through the shared provenance store.
+    """
+    restored = agent.create_session.return_value
+    restored.restore_history = AsyncMock(return_value=ResumeResult([], False, False))
+    restored.sr2.continue_archive = AsyncMock()
+    restored.sr2._engine.turn_seq = -1
+    restored.close = MagicMock()
+    agent.sr2._engine.turn_seq = 0
+    # The rewind writer takes the Runtime's shared store (the agent's
+    # ``provenance_store`` passthrough) — its ``write`` is awaitable.
+    agent.provenance_store = MagicMock()
+    agent.provenance_store.write = AsyncMock()
+    return agent
+
+
 def _make_mock_agent(events: list | None = None) -> MagicMock:
     """Create a mock Agent with configurable stream events."""
     agent = MagicMock()
     agent.history = []
     agent.session_id = "discord-test"
+    _seed_resume_doubles(agent)
 
     if events is None:
         events = [AgentTextDelta(text="Hello!"), AgentDone(tool_calls_executed=0)]
@@ -262,6 +286,11 @@ async def test_slash_resets_channel_session() -> None:
 
         # First populate history
         session = interface._session_map.get_or_create(12345)
+        # spc-1026: already-live conversation — declare the initialized
+        # state (restore done, turn 0 written) and retry the rewind
+        # without an archive read.
+        session.restored = True
+        session.turn_seq = 0
         session.history.append({"role": "user", "content": []})
         assert len(session.history) == 1
 
@@ -409,7 +438,7 @@ async def test_agent_error_handled_gracefully() -> None:
         yield AgentTextDelta(text="partial")
         raise RuntimeError("LLM is down")
 
-    agent = MagicMock()
+    agent = _seed_resume_doubles(MagicMock())
     agent.history = []
     agent.session_id = "test"
     agent.stream_message = _failing_stream
@@ -901,6 +930,8 @@ async def test_slash_reset_clears_session_via_interaction() -> None:
     """/new slash command clears channel history and confirms via interaction."""
     interface, mock_adapter = await _started_interface(DiscordConfig(), _make_mock_agent())
     session = interface._session_map.get_or_create(12345)
+    session.restored = True  # spc-1026: already-live conversation
+    session.turn_seq = 0
     session.history.append({"role": "user", "content": []})
 
     await interface._handle_slash("reset", "", _make_mock_interaction(12345))
@@ -1256,6 +1287,8 @@ async def test_retry_reruns_last_user_message() -> None:
         await interface.start(agent)
 
         session = interface._session_map.get_or_create(channel_id)
+        session.restored = True  # spc-1026: already-live conversation
+        session.turn_seq = 0
         session.history.append({"role": "user", "content": [{"type": "text", "text": "hello"}]})
         session.history.append({"role": "assistant", "content": [{"type": "text", "text": "hi"}]})
 
@@ -1298,6 +1331,8 @@ async def test_slash_retry_reruns_last_user_message() -> None:
     interface, mock_adapter = await _started_interface(DiscordConfig(), agent)
 
     session = interface._session_map.get_or_create(channel_id)
+    session.restored = True  # spc-1026: already-live conversation
+    session.turn_seq = 0
     session.history.append({"role": "user", "content": [{"type": "text", "text": "again?"}]})
     session.history.append({"role": "assistant", "content": [{"type": "text", "text": "sure"}]})
 
@@ -1330,7 +1365,7 @@ async def test_slash_retry_with_no_history_reports_nothing() -> None:
 
 def _make_capturing_agent() -> tuple[MagicMock, list[str]]:
     """Mock agent whose stream_message records the prompt text it receives."""
-    agent = MagicMock()
+    agent = _seed_resume_doubles(MagicMock())
     agent.history = []
     agent.session_id = "discord-attach-test"
     captured: list[str] = []

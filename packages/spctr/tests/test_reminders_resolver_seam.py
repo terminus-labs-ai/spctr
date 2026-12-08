@@ -184,7 +184,7 @@ def _make_interface(
                 ]
             }
 
-        async def get_topic_messages(self, channel_id, topic):
+        async def get_topic_messages(self, channel_id, topic, **_query):
             # Cold topic: only the trigger itself (excluded by id).
             return {"messages": []}
 

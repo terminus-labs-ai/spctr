@@ -278,14 +278,16 @@ class ZulipClient:
         ]
 
     async def get_topic_messages(
-        self, channel_id: int, topic: str
+        self, channel_id: int, topic: str, *, num_before: int = 100
     ) -> dict[str, Any]:
         """Fetch one topic's history (GET /api/v1/messages).
 
         The narrow is JSON-encoded per the construct-narrow contract: a
         ``channel`` operator with the integer channel ID and a ``topic``
         operator with the exact topic string. The answer's ``messages``
-        key holds the protocol message list.
+        key holds the protocol message list. ``num_before`` bounds the
+        read from the newest anchor (the cold-topic restore, FR 37,
+        carries its configured ``history_restore_limit``).
         """
         return await self._request(
             "GET",
@@ -293,10 +295,17 @@ class ZulipClient:
             query={
                 "narrow": json.dumps(self._topic_narrow(channel_id, topic)),
                 "anchor": "newest",
-                "num_before": 100,
+                "num_before": num_before,
                 "num_after": 0,
             },
         )
+
+    async def get_topic_window(
+        self, channel_id: int, topic: str, *, num_before: int
+    ) -> dict[str, Any]:
+        """The owner seed's read (FR 38): the topic's newest ``num_before``
+        messages, the same request as :meth:`get_topic_messages`."""
+        return await self.get_topic_messages(channel_id, topic, num_before=num_before)
 
     async def get_topic_opener(
         self, channel_id: int, topic: str

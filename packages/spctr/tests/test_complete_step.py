@@ -23,7 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from sr2.models import ToolResultBlock, ToolUseBlock
 
-from tests.conftest import _surviving_pids
+from tests.conftest import _new_cleanup_token, _wait_no_pids
 
 from spctr.tools.builtins.complete_step import (
     CompleteStepResult,
@@ -687,16 +687,18 @@ class TestVerifyProcessGroupCleanup:
 
         The pre-fix code returned the failure tuple without killing, so
         `sh -c 'sleep <marker>'` (and any grandchild) outlived the tool.
+        Per-run token (spc-1081), numeric: the token IS the sleep
+        duration, so it survives the `exec` in the sleeper's argv.
         """
+        token = _new_cleanup_token()
         tool = CompleteStepTool(plans_root=str(plans_root))
         monkeypatch.setattr(CompleteStepTool, "_VERIFY_TIMEOUT", 0.5)
 
-        ok, output = await tool._run_verify("sh -c 'exec sleep 9943'")
+        ok, output = await tool._run_verify(f"sh -c 'exec sleep {token}'")
         assert ok is False
         assert "timed out" in output
 
-        await asyncio.sleep(0.3)  # give the kernel a moment to reap
-        assert _surviving_pids("9943") == []
+        assert await _wait_no_pids(token) == []
 
     async def test_cancel_kills_child_processes(
         self, plans_root: Path
@@ -706,12 +708,14 @@ class TestVerifyProcessGroupCleanup:
         The pre-fix broad `except Exception` did not catch CancelledError,
         so a cancelled turn left the verify command running.
         """
+        token = _new_cleanup_token()
         tool = CompleteStepTool(plans_root=str(plans_root))
-        task = asyncio.create_task(tool._run_verify("sh -c 'exec sleep 9944'"))
+        task = asyncio.create_task(
+            tool._run_verify(f"sh -c 'exec sleep {token}'")
+        )
         await asyncio.sleep(0.5)  # let the shell and child start
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        await asyncio.sleep(0.3)
-        assert _surviving_pids("9944") == []
+        assert await _wait_no_pids(token) == []

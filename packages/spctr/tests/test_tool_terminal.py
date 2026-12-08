@@ -7,11 +7,12 @@ tests grounded in observable behavior and robust to implementation changes
 (e.g. switching from communicate() to incremental stream pumping).
 """
 import asyncio
+import os
 
 import pytest
 
 from spctr.tools.registry import ToolRegistry
-from tests.conftest import _surviving_pids
+from tests.conftest import _new_cleanup_token, _wait_no_pids
 
 
 # ---------------------------------------------------------------------------
@@ -160,23 +161,26 @@ def test_terminal_custom_timeout_stored() -> None:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_terminal_timeout_kills_child_processes() -> None:
+async def test_terminal_timeout_kills_child_processes(tmp_path) -> None:
     """On the tool's own timeout, children of the shell must die with it.
 
-    `sh -c 'sleep 31.3'` spawns a child sleep; killing only the shell
+    `sh -c 'sleep <token>'` spawns a child sleep; killing only the shell
     (the pre-fix behavior) left it running until it finished on its own.
+    Per-run token (spc-1081), numeric: the token IS the child sleep's
+    duration, so it stays visible in the sleeper's cmdline without
+    changing what sleep does.
     """
     from spctr.tools.builtins.terminal import TerminalTool
 
+    token = _new_cleanup_token()
     tool = TerminalTool(timeout=1)
     with pytest.raises(TimeoutError):
-        await tool(command="sh -c 'sleep 31.3'")
-    await asyncio.sleep(0.2)  # give the kernel a moment to reap
-    assert _surviving_pids("31.3") == []
+        await tool(command=f"sh -c 'sleep {token}'")
+    assert await _wait_no_pids(token) == []
 
 
 @pytest.mark.asyncio
-async def test_terminal_cancel_kills_child_processes() -> None:
+async def test_terminal_cancel_kills_child_processes(tmp_path) -> None:
     """An outside cancel (a dispatch turn timeout) must kill the group too.
 
     CancelledError takes a different path than the tool's timeout: the
@@ -185,14 +189,14 @@ async def test_terminal_cancel_kills_child_processes() -> None:
     """
     from spctr.tools.builtins.terminal import TerminalTool
 
+    token = _new_cleanup_token()
     tool = TerminalTool(timeout=60)
-    task = asyncio.create_task(tool(command="sh -c 'sleep 32.9'"))
+    task = asyncio.create_task(tool(command=f"sh -c 'sleep {token}'"))
     await asyncio.sleep(0.5)  # let the shell and child start
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    await asyncio.sleep(0.2)
-    assert _surviving_pids("32.9") == []
+    assert await _wait_no_pids(token) == []
 
 
 # ---------------------------------------------------------------------------
