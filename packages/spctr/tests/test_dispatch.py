@@ -381,3 +381,26 @@ def test_dispatch_prompt_and_prompt_file_are_mutually_exclusive(tmp_path):
     )
     assert proc.returncode != 0
     assert "mutually exclusive" in proc.stderr
+
+
+def test_dispatch_log_file_env_override(tmp_path, monkeypatch):
+    from spctr.dispatch import _dispatch_log_file
+
+    monkeypatch.setenv("SPCTR_DISPATCH_LOG", str(tmp_path / "custom" / "dispatch.log"))
+    assert _dispatch_log_file() == tmp_path / "custom" / "dispatch.log"
+
+
+def test_dispatch_log_file_read_only_home_falls_back_to_temp(
+    tmp_path, monkeypatch
+):
+    """spc-1153: a read-only home must not crash the dispatch at startup."""
+    from spctr.dispatch import _dispatch_log_file
+
+    ro_home = tmp_path / "ro-home"
+    ro_home.mkdir()
+    (ro_home / ".spctr").write_text("")  # mkdir(parents) will fail: file exists
+    monkeypatch.setenv("HOME", str(ro_home))
+    monkeypatch.delenv("SPCTR_DISPATCH_LOG", raising=False)
+
+    log = _dispatch_log_file()
+    assert log.parent.exists()
