@@ -138,9 +138,10 @@ class RemindersConfig(BaseModel):
         """Store path with ``{agent}`` substituted, then expanded.
 
         An empty ``store_path`` resolves under the active SR2_HOME
-        (spc-160, moved to files by spc-1138/FR39):
-        ``$SR2_HOME/reminders/<agent_name>/`` — the ``reminders/<agent>/``
-        layout FR 39 names, one ``<id>.md`` file per reminder.
+        (spc-160) to the FR 39 layout ``$SR2_HOME/reminders/<agent_name>``;
+        the store migrates a pre-spc-1138
+        ``$SR2_HOME/state/<agent_name>/reminders.sqlite`` into it once on
+        first start and leaves that file renamed.
         """
         if self.store_path:
             return str(
