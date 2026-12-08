@@ -15,6 +15,13 @@ a reading of a broken instrument, not of the backend. The re-run slice
 (sr2-182) regenerates the machine-readable report on the repaired harness
 and the amended FR44 corpus and replaces this status section.
 
+**Status (re-run complete, sr2-182):** the re-run ran on the repaired
+harness and the amended FR44 corpus under the ruled stage-2 predicate and
+reached a **second NO-GO** — every candidate regressed both correctness and
+recall against the full-history baseline and was eliminated at stage 2. See
+"## The re-run (sr2-182) — verdict: second NO-GO" below for the raw table,
+gate journey and commit identities.
+
 The original verdict document with every raw number lives on the delivery
 branch — `packages/sr2/docs/evals/continuity-backend-selection.md` at
 `build/sr2-100` (`f2de3af`) — together with its raw artifacts
@@ -162,7 +169,108 @@ Each repair shipped RED-on-base / GREEN-on-fix cages
 `test_continuity_latency_publication.py`), all passing on the integrated
 tree, with the frozen AC16 / AC27 cages unchanged.
 
+## The re-run (sr2-182) — verdict: second NO-GO
+
+**Re-run completed on the amended tree: NO-GO, second time. No candidate
+qualified as the continuity default.** The re-run the Amendment 2026-11-17
+ruled — not a re-adjudication of the `f2de3af` numbers — ran on the repaired
+harness (sr2-177, sr2-179, sr2-181) and the amended corpus (FR44
+cap-overflow scenario added, 13 scenarios), under the ruled stage-2
+predicate. It produced the machine-readable report and per-arm run dirs
+below; every number in this section is a published artifact of that run.
+
+Commit identities of the merged re-run inputs: sr2-177 `5e31e01`, sr2-179
+`94effe8`, sr2-181 `e740324`, main base `826902f`, merge `b29b21a`, amended
+cage `1d4e85a`, production `fd06dd4` (message-amended to `964d32b`; the
+amendment dropped a now-false claim that the sr2-179 sweep-cage rows
+contradicted the FR44 corpus addition — they do not on the committed shape),
+results publication `fb6beab`.
+
+**What ran (AC19, Amendment 2026-11-17).** Five arms — `baseline`
+(`run_baseline`), `embedding`, `graph`, `structured`, `vector_hybrid`
+(`run_candidate`) — over the amended 13-scenario corpus
+(`evals.continuity.scenarios.CORPUS`), 5 runs per scenario, identical inputs
+and budgets, deterministic extraction double, pinned price table. The
+machine-readable report is
+`packages/sr2/evals/continuity/results/backend-bakeoff.json`; each arm's
+published `metrics.json`, `latency.json` and `observations.jsonl` sit in
+`results/arms/<arm>/c18ba7a1…+964d32b…/`, named per arm in the report's
+`inputs.arm_run_dirs`. Two consecutive runs at the same HEAD produced
+byte-identical per-arm `metrics.json` (r17-style determinism; the measured
+`latency.json` is outside the byte-identity proof by design).
+
+**Per-arm published aggregates** (whole-corpus; the sr2-180 Fix's identical
+scored set makes the arms comparable on their face):
+
+| Arm | correctness | recall | cost (USD) | irr. context | hallucination | stale | leak | background tokens |
+|---|---|---|---|---|---|---|---|---|
+| baseline | 1.0000 | 0.9375 | 0.384345 | 0.2977 | 0 | 0 | 80 | 25090 |
+| embedding | 0.8125 | 0.8125 | 0.249420 | 0.2800 | 0 | 0 | 60 | 16095 |
+| graph | 0.8125 | 0.8125 | 0.249420 | 0.2800 | 0 | 0 | 60 | 16095 |
+| structured | 0.8125 | 0.8125 | 0.249420 | 0.2800 | 0 | 0 | 60 | 16095 |
+| vector_hybrid | 0.8125 | 0.8125 | 0.256620 | 0.2957 | 0 | 0 | 75 | 16575 |
+
+**Raw per-scenario correctness / recall** (from the report's `per_scenario`
+table; FR44's `long-horizon-cap-overflow` is the amended corpus's new
+row — 15 observations per arm, the remaining 12 scenarios 5 or 10):
+
+| Scenario | baseline | structured | vector_hybrid | graph | embedding |
+|---|---|---|---|---|---|
+| bounded-context-endurance-500-turn | 1.000 / 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| cage-composition | 1.000 / 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| continuity-service-failure | 1.000 / 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| correction-supersession | 1.000 / 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| cross-project-dependency | 1.000 / 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| episode_close_paraphrase_return | 1.000 / 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| long-horizon-cap-overflow (FR44) | 1.000 / 0.6667 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| long-topic-switching-and-return | 1.000 / 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| per-agent-policy-isolation | 1.000 / 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| personal-preference-across-projects | 1.000 / 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| project-resumption-intervening-live-changes | 1.000 / 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| relevant-episodic-recovery | 1.000 / 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| restart | 1.000 / 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+
+The FR44 row is the first real selection pressure: the baseline survives the
+cap overflow at 2/3 recall, while every bounded index drops to 0.000 on both
+metrics — the cap truncates the material their index must then retrieve. On
+the twelve pressure-free scenarios all arms now tie the baseline, through
+their own repaired routing (sr2-177 / sr2-179).
+
+**The gate applied (amended FR21, in order):**
+
+| Stage | Result |
+|---|---|
+| 1 · disqualify policy leaks / stale-over-current | no candidate above baseline (all arms sit at 0 stale; leak counts 60–75 vs baseline 80) |
+| 2 · require no regression in correctness or recall **and** a strict improvement in at least one | **all four eliminated** — each regresses both metrics (Δ correctness −0.1875, Δ recall −0.1250) and no candidate improves either |
+| 3 · minimize irrelevant context / hallucination | not reached |
+| 4 · minimize token cost | not reached |
+| 5 · minimize latency | not reached |
+
+Verdict `no_go`, deciding stage `require_no_regression_and_one_improvement`,
+`selected_default` null, no survivors, no unresolved-tie flags (measured
+latency was present for every arm but never consulted, since stage 2 ended
+the race). Per the spec's task-10 gate, the consequence stands: **no
+candidate qualifies — the feature stops before product assembly/cutover and
+returns to a spec session with this evidence.** No `configs/*.yaml` default
+is written; the second no-go is the recorded outcome.
+
+**Measured latency medians** (from each arm's `latency.json` aggregate,
+warm-up discarded; outside the byte-identity proof):
+
+| Arm | median | p95 |
+|---|---|---|
+| baseline | 0.000428 s | 0.001702 s |
+| embedding | 0.001837 s | 0.006161 s |
+| graph | 0.000684 s | 0.002759 s |
+| structured | 0.000622 s | 0.001467 s |
+| vector_hybrid | 0.000677 s | 0.002043 s |
+
+These medians vary run to run (wall clock) and never entered the decision:
+they are published for the spec session's evidence.
+
 ## Reproduce
+
+
 
 ```bash
 cd packages/sr2
