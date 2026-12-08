@@ -140,9 +140,6 @@ is a member now, installed editable, and its suite runs through
 ## Architecture Overview
 
 Workflow role agent files (`role-<x>.yaml`) live under `~/.sr2-workflow/agents/`.
-The quorum voter is no longer part of spctr: it runs as the standalone
-vault-tools invoker (`workflow/quorum_invoker.py`, configured by the `quorum:`
-block in `workflow/agent-models.yaml`, prompt `workflow/roles/quorum-voter.md`).
 
 ### Resolver/transformer pipeline
 

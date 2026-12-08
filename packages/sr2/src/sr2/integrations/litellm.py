@@ -16,6 +16,7 @@ from sr2.integrations.context_guard import (
   shed_oldest_messages,
 )
 from sr2.models import (
+  ImageBlock,
   TextBlock,
   ThinkingBlock,
   TokenUsage,
@@ -168,14 +169,34 @@ class LiteLLMCallable:
         # sr2-113: ThinkingBlock has a .text attribute but is not visible
         # content — send it as reasoning_content, never in content.
         thinking_parts = [b.text for b in msg.content if isinstance(b, ThinkingBlock)]
-        out = {
-          "role": msg.role,
-          "content": "".join(
-            b.text
-            for b in msg.content
-            if hasattr(b, "text") and not isinstance(b, ThinkingBlock)
-          ),
-        }
+        # spc-1149: a user message carrying ImageBlocks goes out as OpenAI
+        # content parts (text + image_url with a data: URL), preserving
+        # block order. Text-only messages keep the plain string form.
+        image_blocks = [b for b in msg.content if isinstance(b, ImageBlock)]
+        if msg.role == "user" and image_blocks:
+          parts: list[dict[str, Any]] = []
+          for block in msg.content:
+            if isinstance(block, TextBlock):
+              parts.append({"type": "text", "text": block.text})
+            elif isinstance(block, ImageBlock):
+              parts.append(
+                {
+                  "type": "image_url",
+                  "image_url": {
+                    "url": f"data:{block.media_type};base64,{block.data}"
+                  },
+                }
+              )
+          out = {"role": msg.role, "content": parts}
+        else:
+          out = {
+            "role": msg.role,
+            "content": "".join(
+              b.text
+              for b in msg.content
+              if hasattr(b, "text") and not isinstance(b, ThinkingBlock)
+            ),
+          }
         if msg.role == "assistant" and thinking_parts:
           out["reasoning_content"] = "".join(thinking_parts)
         result.append(out)
