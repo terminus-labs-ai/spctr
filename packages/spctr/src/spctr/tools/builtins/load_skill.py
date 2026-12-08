@@ -54,7 +54,7 @@ class LoadSkillTool:
                 ),
             },
         },
-        "required": ["skill_name"],
+        "required": [],
     }
 
     def __init__(self, registry: SkillRegistry) -> None:
@@ -67,7 +67,7 @@ class LoadSkillTool:
 
     async def __call__(
         self,
-        skill_name: str,
+        skill_name: str = "",
         list_only: bool = False,
     ) -> str:
         """Execute the load-skill flow.

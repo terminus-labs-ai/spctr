@@ -422,3 +422,32 @@ class TestNoDuplicateRegistration:
         # But LoadSkillTool requires a registry parameter, so explicit registration
         # via class_path doesn't work without config. This is acceptable — the
         # auto-inject is the primary path. The skip guard is defensive.
+
+
+class TestLoadSkillSchema:
+    """load_skill schema: no required args; empty call hits the not-found path."""
+
+    def _make_tool(self):
+        from spctr.tools.builtins.load_skill import LoadSkillTool
+
+        registry = SkillRegistry()
+        registry.register(
+            Skill(name="alpha", description="First skill", content="a")
+        )
+        return LoadSkillTool(registry=registry)
+
+    def test_required_is_empty(self):
+        """The input schema requires nothing — skill_name is optional."""
+        assert self._make_tool().input_schema["required"] == []
+
+    async def test_list_only_without_skill_name(self):
+        """await tool(list_only=True) works with no skill_name."""
+        result = await self._make_tool()(list_only=True)
+        assert "**alpha**" in result
+
+    async def test_no_args_returns_not_found(self):
+        """await tool() goes through the not-found path with available_skills."""
+        result = await self._make_tool()()
+        data = json.loads(result)
+        assert data["error"] == "Skill '' not found."
+        assert data["available_skills"] == ["alpha"]

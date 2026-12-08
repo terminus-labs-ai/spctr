@@ -47,6 +47,11 @@ logger = logging.getLogger(__name__)
 # payload killed mid-run.
 CLAIM_SENTINEL = "9999-12-31T23:59:59+00:00"
 
+# FR27/FR37: the agent payload's instruction cap.  One definition for both
+# the tool's create-time check and this store's load-time validity rule;
+# the tool imports it so a change to one cannot split the two (spc-1078).
+AGENT_INSTRUCTION_MAX = 4000
+
 # FR43: a stem is valid when it matches this (stems are lowercase;
 # uppercase stems are invalid files, never silently folded).
 _ID_STEM_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -226,8 +231,10 @@ def _render_document(
     canonical order; the body is emitted byte-for-byte, never re-rendered
     through a markdown library.  *eol* is the line separator for the
     structure this renderer owns (fences and frontmatter lines): ``"\\n"``
-    for tool-created files, the file's own ``"\\r\\n"`` on a rewrite of a
-    CRLF file, so the rewrite is byte-stable across polls.
+    by default, and ``"\\r\\n"`` whenever the document is CRLF — the
+    file's own style on a rewrite of a CRLF file, or the instruction
+    body's style on a create whose body is CRLF — so one file never
+    mixes line endings and a rewrite stays byte-stable across polls.
     """
     parts = ["---"]
     for key, value in user:
@@ -439,8 +446,8 @@ class ScheduleStore:
         if payload_type == "agent":
             if not doc["body"].strip():
                 return None, "agent schedule has empty body", None
-            if len(doc["body"]) > 4000:
-                return None, "agent instruction exceeds 4000 characters", None
+            if len(doc["body"]) > AGENT_INSTRUCTION_MAX:
+                return None, f"agent instruction exceeds {AGENT_INSTRUCTION_MAX} characters", None
         # FR37: an agent schedule's optional ``agent`` key is the payload
         # target (default the owning agent); there is no file-level
         # owning agent.  ``channel`` is the destination (FR9/FR38); the
@@ -551,7 +558,11 @@ class ScheduleStore:
                 ordered.append((key, row.requester_id))
             elif key == "requester_mention" and row.requester_mention:
                 ordered.append((key, row.requester_mention))
-        return _render_document(ordered, _runtime_list(row), body)
+        # A created file carries one line style: an agent instruction
+        # authored with CRLF renders CRLF frontmatter too, not the mixed
+        # LF-fence/CRLF-body shape; every other create stays LF (AC38).
+        eol = "\r\n" if "\r\n" in body else "\n"
+        return _render_document(ordered, _runtime_list(row), body, eol)
 
     def _load_one(self, filename: str) -> Schedule | None:
         text = self._read_file(filename)

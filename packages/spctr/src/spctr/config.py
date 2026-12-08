@@ -70,6 +70,10 @@ class ModelConfig(BaseModel):
     # the qwen3.8 mesh's 229376). None disables the guard: overlong requests
     # go out and die on the endpoint's 400 as before.
     context_limit: int | None = Field(default=None, gt=0)
+    # Fraction of context_limit the proactive guard sheds against
+    # (floor(context_limit * ratio)), leaving a margin for estimate error.
+    # 1.0 keeps the full limit; no effect without context_limit.
+    context_safety_ratio: float = Field(default=1.0, gt=0, le=1)
     # Wall-clock cap on one model call; None disables it.
     call_timeout_seconds: float | None = Field(default=900.0, gt=0)
     # Max silence between stream events (from call start for the first); None disables it.
@@ -78,6 +82,10 @@ class ModelConfig(BaseModel):
     stream_retries: int = Field(default=2, ge=0)
     # Wait before retry k is this * 2**(k-1) seconds.
     stream_retry_backoff_seconds: float = Field(default=2.0, ge=0)
+    # spc-1149: the model accepts image content parts (vision). When True,
+    # chat interfaces pass image attachments as base64 image_url parts
+    # instead of naming them in the prompt text only.
+    vision: bool = False
 
 
 class McpServerConfig(BaseModel):
@@ -142,6 +150,98 @@ class RemindersConfig(BaseModel):
         return str(resolve_sr2_home() / "state" / agent_name / "reminders.sqlite")
 
 
+class ScheduleTextsConfig(BaseModel):
+    """Every string the ``schedule`` tool shows to a user or sends to a
+    model (spc-1097), per the YAML-parameter mandate: tool description,
+    input-schema descriptions, result formats and error texts. Defaults
+    are the spec-pinned strings from agent-reminders.md verbatim (FR34
+    keeps its increment-2 text); overriding one changes what the model
+    sees or the user reads without a code change.
+
+    Format-template placeholders (all other fields take none)::
+
+        created_format              {id} {next} {destination} {payload_type} {summary}
+        list_row_format             {id} {next} {cron} {destination} {payload_type} {summary} {last_status}
+        destination_format          {channel}
+        destination_topic_format    {channel} {topic}
+        unknown_action_error        {action}
+        invalid_cron_error          {reason}
+        unknown_payload_type_error  {type}
+        command_too_long_error      {max}
+        instruction_too_long_error  {max}
+        channel_not_found_error     {channel}
+        channel_ambiguous_error     {channel}
+        schedule_not_found_error    {id}
+        already_cancelled_error     {id}
+        cancel_failed_error         {id}
+        cancelled_schedule_error    {id}
+        cancelled_message           {id}
+        executed_message            {id}
+    """
+
+    # --- Tool schema (model-facing) --------------------------------------
+    tool_description: str = (
+        "Create, cancel, or manually run a recurring scheduled job "
+        "(command or agent payload) that fires on a cron schedule."
+    )
+    cron_description: str = "5-field cron, e.g. '0 7 * * *' or '0 9 * * 1'"
+    agent_description: str = (
+        "Target agent for an agent payload; omit for the creating agent"
+    )
+    channel_description: str = "Same-platform channel name; omit for this channel"
+    topic_description: str = "Zulip post topic; omit for the default"
+    label_description: str = "Short name shown in posts and list"
+
+    # --- Result formats (user-facing through the interface) --------------
+    created_format: str = (
+        "Schedule {id} set: {next} in {destination} ({payload_type}: {summary})"
+    )
+    list_row_format: str = (
+        "{id} {next} cron={cron} {destination} {payload_type}: {summary} "
+        "[{last_status}]"
+    )
+    destination_format: str = "#{channel}"
+    destination_topic_format: str = "#{channel} > {topic}"
+    empty_list_message: str = "No schedules."
+    never_run_label: str = "never run"
+    cancelled_message: str = "Cancelled schedule {id}"
+    executed_message: str = "Schedule {id} executed. Next run remains as scheduled."
+
+    # --- Errors and refusals ----------------------------------------------
+    need_interface_error: str = "Error: Schedules need the Discord interface"
+    cross_platform_error: str = "Error: Cross-platform schedules are not supported"
+    resolver_unusable_error: str = (
+        "Error: channel lookup returned an unusable result"
+    )
+    no_resolver_error: str = "Error: named channels are not available in this build"
+    unknown_action_error: str = "Error: unknown action '{action}'"
+    cron_required_error: str = "Error: 'cron' is required and must not be empty"
+    invalid_cron_error: str = "Error: invalid cron expression: {reason}"
+    type_required_error: str = "Error: 'type' is required (command or agent)"
+    unknown_payload_type_error: str = "Error: unknown payload type '{type}'"
+    command_required_error: str = (
+        "Error: 'command' is required for a command payload"
+    )
+    command_too_long_error: str = "Error: 'command' exceeds {max} characters"
+    instruction_required_error: str = (
+        "Error: 'instruction' is required for an agent payload"
+    )
+    instruction_too_long_error: str = "Error: 'instruction' exceeds {max} characters"
+    channel_not_found_error: str = (
+        "Error: channel '{channel}' not found on this platform"
+    )
+    channel_ambiguous_error: str = (
+        "Error: channel '{channel}' is ambiguous on this platform"
+    )
+    id_required_cancel_error: str = "Error: 'id' is required for cancel"
+    id_required_run_now_error: str = "Error: 'id' is required for run_now"
+    schedule_not_found_error: str = "Error: schedule '{id}' not found"
+    already_cancelled_error: str = "Error: schedule {id} is already cancelled"
+    cancel_failed_error: str = "Error: schedule {id} could not be cancelled"
+    cancelled_schedule_error: str = "Error: schedule {id} is cancelled"
+    engine_unavailable_error: str = "Error: schedule engine not available"
+
+
 class SchedulesConfig(BaseModel):
     """Per-agent schedule settings (spc-185, FR23).
 
@@ -160,6 +260,9 @@ class SchedulesConfig(BaseModel):
         agent_timeout_seconds: Default timeout for agent payloads (spc-187).
         zulip_topic: Default post topic for schedules created from Zulip,
             and for a Zulip schedule file without a ``topic`` key (FR47).
+        texts: Every model-/user-facing string of the ``schedule`` tool
+            (spc-1097, YAML-parameter mandate); defaults are the
+            spec-pinned strings. See :class:`ScheduleTextsConfig`.
     """
 
     enabled: bool = False
@@ -169,6 +272,7 @@ class SchedulesConfig(BaseModel):
     command_timeout_seconds: float = Field(default=600.0, gt=0)
     agent_timeout_seconds: float = Field(default=600.0, gt=0)
     zulip_topic: str = "schedules"
+    texts: ScheduleTextsConfig = Field(default_factory=ScheduleTextsConfig)
 
     def resolved_store_path(self, agent_name: str) -> str:
         """Store path with ``{agent}`` substituted, then expanded."""

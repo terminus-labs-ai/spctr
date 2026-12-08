@@ -93,7 +93,6 @@ import logging
 import time
 import urllib.parse
 from datetime import datetime
-from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Callable
 
 from spctr.core import RunContext, RunMode
@@ -133,7 +132,7 @@ from spctr.reminders import (
     ReminderOrigin,
 )
 from spctr.reminders import tool as reminders_tool
-from spctr.schedules import ScheduleEngine
+from spctr.schedules import Schedule, ScheduleEngine
 from spctr.tools.schedule_tool import (
     ScheduleOrigin,
     ScheduleTurnScope,
@@ -158,37 +157,6 @@ _PROBE_FAILURE_TEXT = (
     "answer without its history. Please try again later."
 )
 
-# FR47: the topic of the schedule whose result is posting in this task.
-# The engine's send seam carries only the destination channel; a Zulip
-# post also needs the row's topic.
-_schedule_post_topic: ContextVar[str] = ContextVar(
-    "spctr_zulip_schedule_post_topic", default=""
-)
-
-
-class _ZulipScheduleEngine(ScheduleEngine):
-    """The schedule engine whose posts carry each row's Zulip topic (FR47).
-
-    Posting stays the engine's (FR26/FR27 forms unchanged); this only
-    exposes the posting row's ``topic`` to the interface's send callable
-    for the duration of that row's posts.
-    """
-
-    async def _handle_command_result(self, sched: Any, result: Any) -> None:
-        token = _schedule_post_topic.set(_expand_schedule_topic(sched.topic))
-        try:
-            await super()._handle_command_result(sched, result)
-        finally:
-            _schedule_post_topic.reset(token)
-
-    async def _handle_agent_result(self, sched: Any, result: Any) -> None:
-        token = _schedule_post_topic.set(_expand_schedule_topic(sched.topic))
-        try:
-            await super()._handle_agent_result(sched, result)
-        finally:
-            _schedule_post_topic.reset(token)
-
-
 def _expand_schedule_topic(topic: str) -> str:
     """Expand strftime tokens in a schedule row's topic at fire time.
 
@@ -207,6 +175,22 @@ def _expand_schedule_topic(topic: str) -> str:
 
 def is_stop_command(content: str) -> bool:
     return content.strip() == "!stop"
+
+
+def is_model_command(content: str) -> bool:
+    """True when *content* is the ``!model`` command (case-insensitive).
+
+    Matches a bare ``!model`` (a listing) or ``!model <profile>``; a word
+    merely starting with the prefix (``!modeling``) is not a command.
+    """
+    stripped = content.strip().lower()
+    return stripped == "!model" or stripped.startswith("!model ")
+
+
+def parse_model_command(content: str) -> str:
+    """The profile name a ``!model`` command names ("" for a bare listing)."""
+    stripped = content.strip()
+    return stripped[len("!model"):].strip().lower()
 
 
 def _format_handoff_duration(duration_s: float) -> str:
@@ -480,6 +464,11 @@ class ZulipInterface:
         self._topic_opener_inflight: dict[
             tuple[int, str], asyncio.Task[dict[str, Any] | None]
         ] = {}
+        # In-process ``!model`` selection (spctr-2): the profile name a
+        # !model command last applied, re-asserted after every whole-config
+        # reload so the on-disk active_model never clobbers it. None until
+        # a switch happens; cleared on restart.
+        self._active_model_override: str | None = None
         # Serializes delivery-loop restarts now that turns overlap.
         self._reminders_lock = asyncio.Lock()
         # Reminders (spc-139, FR6): delivery loop + the per-turn origin.
@@ -742,16 +731,17 @@ class ZulipInterface:
         ):
             return
 
-        async def send(channel_id: str, content: str) -> None:
-            # Raised, not swallowed: the engine logs a failed post.
+        async def send(row: Schedule, content: str) -> None:
+            # Raised, not swallowed: the engine logs a failed post. A row
+            # without ``topic`` falls back to schedules.zulip_topic.
             await self._client.send_message(
                 type="stream",
-                to=int(channel_id),
-                topic=_schedule_post_topic.get() or self._schedules_topic(),
+                to=int(row.dest_channel_id),
+                topic=_expand_schedule_topic(row.topic) or self._schedules_topic(),
                 content=content,
             )
 
-        engine = _ZulipScheduleEngine(
+        engine = ScheduleEngine(
             schedules.store,
             send=send,
             poll_seconds=schedules.poll_seconds,
@@ -965,6 +955,49 @@ class ZulipInterface:
         await self._send_reply(channel_id, topic, text)
         return text
 
+    async def _handle_model_command(
+        self, channel_id: int, topic: str, content: str
+    ) -> None:
+        """The ``!model`` command (spctr-2): switch the active model profile.
+
+        The REPL ``/model`` pattern applied at agent level: the named
+        profile is looked up in ``config.models`` and applied through
+        ``Agent.apply_config`` with ``active_model`` retargeted — the
+        Runtime re-seats the LLM for the next turn of every Session this
+        agent runs. The selection is also kept as an in-process override
+        (``_active_model_override``) and re-applied after every
+        whole-config reload, so the next batch's ``apply_config`` of the
+        on-disk config (which carries the file's own ``active_model``)
+        never clobbers the switch. Restart clears the override; no
+        pointer file is written from this interface.
+        """
+        name = parse_model_command(content)
+        texts = self._config
+        models = getattr(self._agent.config, "models", None) or {}
+        if not models:
+            await self._send_reply(channel_id, topic, texts.model_none_message)
+            return
+        names = ", ".join(models)  # declaration order, as configured
+        if not name:
+            await self._send_reply(
+                channel_id, topic, texts.model_list_message.format(names=names)
+            )
+            return
+        if name not in models:
+            await self._send_reply(
+                channel_id, topic,
+                texts.model_unknown_message.format(name=name, names=names),
+            )
+            return
+        current = self._agent.config
+        self._agent.apply_config(
+            current.model_copy(update={"active_model": name})
+        )
+        self._active_model_override = name
+        await self._send_reply(
+            channel_id, topic, texts.model_switched_message.format(name=name)
+        )
+
     async def _owned_stop(
         self, channel_id: int, topic: str, content: Any
     ) -> str | None:
@@ -1027,7 +1060,16 @@ class ZulipInterface:
         )
         self._config = pinned
         if self._agent is not None:
-            self._agent.apply_config(self._view.source.current)
+            loaded = self._view.source.current
+            # A !model selection (spctr-2) rides above the on-disk
+            # active_model: the freshly loaded config is retargeted before
+            # it is applied, so a switch survives every reload until
+            # restart (or a later !model) changes it.
+            if self._active_model_override is not None:
+                loaded = loaded.model_copy(
+                    update={"active_model": self._active_model_override}
+                )
+            self._agent.apply_config(loaded)
         return pinned
 
     def _is_allowed_message(
@@ -1211,6 +1253,15 @@ class ZulipInterface:
             return
         if is_stop_command(str(message.get("content", ""))):
             await self._stop_topic(channel_id, topic)
+            return
+        # The !model switch (spctr-2) intercepts before any Session work:
+        # no probe, no area resolution, no turn — it only retargets the
+        # agent's active model and replies. It rides the topic chain
+        # (_dispatch), so a switch typed while a turn runs applies after
+        # that turn finishes.
+        content = str(message.get("content", ""))
+        if is_model_command(content):
+            await self._handle_model_command(channel_id, topic, content)
             return
         # The area comes from this message's own read: the channel_areas
         # override, else the channel name (display_recipient) derived as

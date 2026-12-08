@@ -193,6 +193,14 @@ Sampling parameters forwarded to the LLM provider. Common options:
 | `max_tokens` | int | `32768` | Max response tokens. Injected when neither `max_tokens` nor `max_completion_tokens` is set; an explicit value (including `null`) is forwarded unchanged |
 | `stream` | bool | `true` | Enable streaming |
 
+### `context_limit` (int or null, default: `null`)
+
+Total token ceiling (input estimate plus requested output, in llm-relay's estimate units) the serving endpoint accepts. When set, the context guard drops the oldest turns before sending a request over the limit, and sheds and retries when the provider rejects a request as too long. A rejection with nothing left to shed, or after the retry bound, fails with `ContextWindowExhaustedError` carrying the estimate, the limit and the provider message. Must be positive; `null` disables the proactive check. Not forwarded to the provider.
+
+### `context_safety_ratio` (float, default: `1.0`)
+
+Fraction of `context_limit` the proactive guard sheds against: requests must fit `floor(context_limit * context_safety_ratio)`, leaving a margin for estimate error. Must satisfy `0 < ratio <= 1`. No effect without `context_limit`. Not forwarded to the provider.
+
 ### `call_timeout_seconds` (float or null, default: `900.0`)
 
 Wall-clock cap on one model call, streamed or not. A call past it is aborted with
@@ -270,16 +278,58 @@ Ordered list of context compilation layers. Each layer:
 | `target` | str | Target: `"system"`, `"tools"`, or `"messages"` |
 | `resolvers` | list | Resolver configs that produce content for this layer |
 | `tool_providers` | list | Tool provider configs (for `target: "tools"` layers) |
+| `token_budget` | int or null | Layer token budget; enables the layer's budget events. Default `null` (off) |
+| `token_threshold_pct` | float or null | Emit `token_threshold` once content reaches `token_budget * token_threshold_pct` tokens. Default `null` (off) |
+| `transformers` | list | Transformer configs that rewrite this layer's content when a subscribed event fires |
+
+#### Session compaction
+
+Off by default. To keep a long tool loop under the model's context limit, give the layer holding the `session` resolver a token budget, a threshold and a `summarize` transformer subscribed to `token_threshold`. Session content grows with every tool iteration; once it passes the threshold, the transformer replaces everything between the first user prompt and the kept window with one user message (`summary_header`, then the summary text), and the loop's next request is compiled from the shortened content.
+
+A summariser subscribed to `token_threshold` or `overflow` compacts on every crossing: `max_executions` defaults to 1, which would stop the transformer after its first pass and leave the layer to grow back into the provider's limit, so an unset `max_executions` is treated as unbounded for those subscriptions (a WARNING names it at startup). Set `max_executions` explicitly to pin a cap. Compaction is not the layer's only relief: over `token_budget` the layer force-truncates, and a messages-target layer drops whole tool pairs and never the run's prompt — a request whose prompt was truncated away carries no user-role message at all (tool results travel as `role="tool"`) and the provider rejects it with `400 'No user query found in messages'`.
+
+```yaml
+    - name: conversation
+      target: messages
+      token_budget: 190000
+      token_threshold_pct: 0.6
+      resolvers:
+        - type: session
+        - type: input
+      transformers:
+        - name: compact
+          type: summarize
+          subscriptions: [{event: token_threshold}]
+          config:
+            keep_strategy: keep_within_tokens
+            keep_tokens: 50000
+            retry_growth_tokens: 10000
+            summarization_prompt: "..."
+            summary_header: "[Summary of {count} earlier messages]"
+```
+
+| `config` key | Default | Description |
+|--------------|---------|-------------|
+| `keep_strategy` | `keep_last_n` | Use `keep_within_tokens` for session messages |
+| `keep_tokens` | `0` | Newest messages kept verbatim, extended back so a tool call is never split from its results |
+| `retry_growth_tokens` | `10000` | After a failed summary (call raised, empty text, or not smaller than the span) content is left unchanged, a WARNING is logged, and no new summary call is made until content grows by this many tokens |
+| `summarization_prompt` | `"Summarize the following conversation turns concisely."` | System prompt of the summary call |
+| `summary_header` | `"[Summary of {count} earlier messages]"` | First line of the summary message; `{count}` is the number of messages replaced |
+| `model` | `default` | Key under `models` for the summary call; it goes through that model's context guard |
+
+The first user message with real text is never summarised. A previous summary falls inside the next span and is summarised again. Pair this with `models.default.context_safety_ratio` so the provider guard sheds before the endpoint rejects a request.
 
 #### Resolver types
 
 | `type` | Description | Config keys |
 |--------|-------------|-------------|
 | `static` | Static text (system prompt) | `text` (str) |
+| `markdown_file` | Markdown file(s) by path or glob; `{area}` placeholder allowed | `path` (str), `on_missing` (`skip`/`error`), `max_tokens` (int/null), `expand_imports` (bool, default false: a line that is only `@<path>` is replaced by that file, `~` and relative paths allowed, missing imports dropped), `import_max_depth` (int, default 5) |
 | `session` | Session history from current turn | none |
 | `input` | Current user message | none |
 | `plan` | Plan file resolution | `plans_root` (str), `project` (str) |
 | `topic_area` | Managed topic documents by area identity | `topics_root` (absolute str), `filename` (relative path, glob or directory allowed), `max_tokens` (optional int/null) |
+| `skill_catalog` | Registered-skill catalog (pairs with `load_skill`) | `header` (str, default `""`: no header line), `entry_format` (str, default `"- {name}: {description}"`) |
 | `memory` | Memory store lookup | `scope` (str), `limit` (int), `prefix` (str) |
 | `knowledge` | Knowledge file resolution | `knowledge_root` (str) |
 
@@ -292,6 +342,26 @@ follows from the resolved name, `~/.sr2/knowledge/<project>/`.
 
 The `project:` field keeps its name; it is the one point where an incoming
 area is translated to this resolver's notion of a project.
+
+#### Skill catalog
+
+The `skill_catalog` resolver injects the catalog of registered skills — one
+`entry_format` line per `(name, description)` pair, sorted by name — so the
+agent knows what it can pull in with the `load_skill` tool. The entries come
+from a live provider (`Runtime.skill_registry.catalog`), so a config reload
+that refills the registry is reflected on the next turn. With an empty
+`header` (the default) only the entry lines are emitted; when no provider is
+wired or the catalog is empty, nothing is injected.
+
+```yaml
+- name: system
+  target: system
+  resolvers:
+    - type: skill_catalog
+      config:
+        header: "## Available skills"
+        entry_format: "- {name}: {description}"
+```
 
 #### Topic area documents
 
@@ -423,6 +493,9 @@ discord:
   thinking_message: "⏳ Thinking..."
   auto_thread: false
   channel_areas: {}
+  inbox_dir: ""
+  max_attachment_mb: 25
+  attachments_header: "Attachments:"
 ```
 
 | Field | Type | Default | Description |
@@ -442,6 +515,9 @@ discord:
 | `thinking_message` | str | `"⏳ Thinking..."` | The placeholder sent to the channel when a turn starts, before the model call; the answer replaces it by edit, and the in-progress message shows it until streamed text arrives |
 | `auto_thread` | bool | `false` | Start a thread for each new conversation |
 | `channel_areas` | dict[str, str] | `{}` | Channel ID (as a **string**) to area name. Overrides the name derived from the channel. `""` means "this channel has no area". Keyed on the **parent** channel for threads |
+| `inbox_dir` | str | `""` | Directory where inbound message attachments are saved before the agent's turn runs. `""` means the default `<workspace_root>/inbox/discord/`, created on demand |
+| `max_attachment_mb` | int | `25` | Size cap for a single inbound attachment, in MiB; larger attachments are skipped and named in the prompt block. **Declared-only:** cap enforcement lands with the hardening slice (spc-1144) |
+| `attachments_header` | str | `"Attachments:"` | The first line of the attachments block appended to the agent's prompt when a message carried attachments; one line per saved, skipped or failed file follows it |
 
 `users`, `guilds`, and `channels` are conjunctive access filters for both
 inbound messages and native slash commands. An empty filter is unrestricted.
@@ -550,6 +626,10 @@ zulip:
   stop_handoff_message: "⏹ stopped {agent}"
   stop_turn_message: "⏹ stopped"
   stop_idle_message: "nothing running"
+  model_none_message: "No models are configured."
+  model_list_message: "Available models: {names}"
+  model_unknown_message: "Unknown model '{name}'. Available: {names}"
+  model_switched_message: "Switched to model '{name}'."
 ```
 
 | Field | Type | Default | Description |
@@ -578,6 +658,10 @@ zulip:
 | `stop_handoff_message` | str | `"⏹ stopped {agent}"` | Stream mode: reply to `!stop` after cancelling this topic's active handoff. Direct mode ignores it |
 | `stop_turn_message` | str | `"⏹ stopped"` | Stream mode: reply to `!stop` after cancelling this topic's running turn and queued turns. Direct mode ignores it |
 | `stop_idle_message` | str | `"nothing running"` | Stream mode: reply to `!stop` when this topic has no running turn. Direct mode ignores it |
+| `model_none_message` | str | `"No models are configured."` | Reply to `!model` when the agent config declares no model profiles |
+| `model_list_message` | str | `"Available models: {names}"` | Reply to a bare `!model`; `{names}` is the comma-separated profile names in declaration order |
+| `model_unknown_message` | str | `"Unknown model '{name}'. Available: {names}"` | Reply to `!model <name>` when no profile has that name; `{name}` is the requested name and `{names}` the profile list |
+| `model_switched_message` | str | `"Switched to model '{name}'."` | Reply after `!model <name>` switches the active profile; `{name}` is the new profile |
 
 For direct mode, replace the Zulip block with a minimal configuration like this example, substituting the intended human's user ID for `8`:
 
@@ -737,6 +821,42 @@ schedule. `zulip_topic` is the post topic a schedule created from Zulip records
 when the request names none, and the topic a Zulip schedule file without a
 `topic` key posts to (FR47).
 
+### Tool texts (`agent.schedules.texts`)
+
+Every string the `schedule` tool shows a user or sends a model is a YAML
+parameter (spc-1097, YAML-parameter mandate): the tool description, the
+input-schema descriptions, the result formats and the error texts. The
+defaults are the strings pinned by the agent-reminders spec verbatim;
+structure is not text — the `action`/`type` enums, required fields and
+cron rendering stay fixed. Defaults for every field are shown in
+`config.example.yaml` and in `ScheduleTextsConfig` in `src/spctr/config.py`.
+
+Schema-description fields (no placeholders): `tool_description`,
+`cron_description`, `agent_description`, `channel_description`,
+`topic_description`, `label_description`. Plain result/error strings (no
+placeholders): `empty_list_message`, `never_run_label`,
+`need_interface_error` (FR34; keeps its increment-2 wording per FR47),
+`cross_platform_error`, `resolver_unusable_error`, `no_resolver_error`,
+`cron_required_error`, `type_required_error`, `command_required_error`,
+`instruction_required_error`, `id_required_cancel_error`,
+`id_required_run_now_error`, `engine_unavailable_error`.
+
+Template fields and their placeholders:
+
+| Field | Template values |
+|---|---|
+| `created_format` | `{id}`, `{next}` (local weekday/time/zone), `{destination}`, `{payload_type}`, `{summary}` (first 40 characters) |
+| `list_row_format` | `{id}`, `{next}` (local date/time/zone), `{cron}`, `{destination}`, `{payload_type}`, `{summary}`, `{last_status}` (falls back to `never_run_label`) |
+| `destination_format` | `{channel}` |
+| `destination_topic_format` | `{channel}`, `{topic}` (Zulip rows with a topic) |
+| `cancelled_message`, `executed_message` | `{id}` |
+| `unknown_action_error` | `{action}` |
+| `invalid_cron_error` | `{reason}` (parser message) |
+| `unknown_payload_type_error` | `{type}` |
+| `command_too_long_error`, `instruction_too_long_error` | `{max}` (FR25 size limits) |
+| `channel_not_found_error`, `channel_ambiguous_error` | `{channel}` |
+| `schedule_not_found_error`, `already_cancelled_error`, `cancel_failed_error`, `cancelled_schedule_error` | `{id}` |
+
 ### Tool actions
 
 | Action | Description |
@@ -825,6 +945,7 @@ not just the agent file.
 | `models.default.api_key` | Subsequent calls use the new key |
 | `models.default.params` | New sampling params take effect |
 | `models.default.call_timeout_seconds`, `models.default.stall_timeout_seconds` | New guard limits apply to the next call; a call in flight keeps its own |
+| `models.default.context_limit`, `models.default.context_safety_ratio` | The rebuilt callable guards the next call with the new limit |
 | `models.default.stream_retries`, `models.default.stream_retry_backoff_seconds` | New retry settings apply to the next streamed call |
 | `pipeline.*` | Each conversation rebuilds its SR2 on its next turn |
 | `agent.tools` | Tools added, removed, or reconfigured |

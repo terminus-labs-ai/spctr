@@ -18,7 +18,10 @@ content hash; a file first seen without ``next_run_at`` is scheduled for
 its next occurrence (never retro-fires); a file first seen with a past
 ``next_run_at`` follows the FR30 ``on_miss`` policy; a cron edit
 reschedules; ``enabled: false`` files are never due or advanced, and a
-flip back to enabled advances silently to the next occurrence.
+flip back to enabled advances silently to the next occurrence. The pause
+leaves no trace in the file, so only a flip this process observed advances
+silently: a file reading enabled with a past ``next_run_at`` after a
+restart is an ordinary FR39 first-seen row and follows FR30 (spc-1093).
 """
 from __future__ import annotations
 
@@ -45,8 +48,11 @@ class ScheduleEngine:
 
     Args:
         store: The agent's persistent schedule store.
-        send: ``async (channel_id, content) -> None``. Posts a message
-            to the destination channel. Must raise on failure.
+        send: ``async (row, content) -> None``. *row* is the firing
+            :class:`Schedule`; the callable posts to
+            ``row.dest_channel_id`` and reads ``row.topic`` for
+            platform-specific destination detail (a Zulip stream topic;
+            empty for Discord rows). Must raise on failure.
         poll_seconds: Seconds between polls.
         tz: IANA zone for cron interpretation.
         agent_name: Agent name for log lines.
@@ -58,7 +64,7 @@ class ScheduleEngine:
     def __init__(
         self,
         store: ScheduleStore,
-        send: Callable[[str, str], Awaitable[None]],
+        send: Callable[[Schedule, str], Awaitable[None]],
         *,
         poll_seconds: float,
         tz: ZoneInfo,
@@ -214,7 +220,9 @@ class ScheduleEngine:
         """Per-file bookkeeping for one scanned row; True when it is due.
 
         FR44: a paused file is never due, caught up or advanced; seeing it
-        flip back to enabled advances it silently.  FR39: a file with no
+        flip back to enabled advances it silently in this process (a flip
+        across a restart leaves no trace to read and lands in the FR39
+        branch below, spc-1093).  FR39: a file with no
         ``next_run_at`` is scheduled, never retro-fired; a cron edit
         reschedules; a file first seen with a past ``next_run_at`` follows
         its FR30 ``on_miss``.
@@ -345,7 +353,7 @@ class ScheduleEngine:
         label_part = f" ({sched.label})" if sched.label else ""
         message = f"⚠️ Schedule {sched.id}{label_part} failed: {result.error_line}"
         try:
-            await self._send(sched.dest_channel_id, message)
+            await self._send(sched, message)
         except Exception:
             logger.exception(
                 "schedule failure post error: agent=%s id=%s",
@@ -379,7 +387,7 @@ class ScheduleEngine:
             chunks = split_message(result.message)
             for chunk in chunks:
                 try:
-                    await self._send(sched.dest_channel_id, chunk)
+                    await self._send(sched, chunk)
                 except Exception:
                     logger.exception(
                         "schedule agent post error: agent=%s id=%s",
@@ -389,7 +397,7 @@ class ScheduleEngine:
         else:
             message = f"⚠️ Schedule {sched.id}{label_part} failed: {result.error_line}"
             try:
-                await self._send(sched.dest_channel_id, message)
+                await self._send(sched, message)
             except Exception:
                 logger.exception(
                     "schedule failure post error: agent=%s id=%s",

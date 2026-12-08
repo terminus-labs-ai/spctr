@@ -94,7 +94,7 @@ async def test_handoff_stream_renders_takeover_events_return_and_footer_in_order
     positions = [output.index(value) for value in expected]
     assert positions == sorted(positions)
     assert re.search(
-        r"— session caller-f · 0 msgs · 1 tools · ~0 tok est\. —", output
+        r"— caller · session caller-f · 0 msgs · 1 tools · ~0 tok est\. —", output
     )
 
 
@@ -150,7 +150,7 @@ async def test_first_ctrl_c_cancels_only_active_handoff_and_turn_completes():
     assert calls == 1
     assert "⏹ Stopping role-c…" in output
     assert "Turn stopped." not in output
-    assert "— session caller-f" in output
+    assert "— caller · session caller-f" in output
 
 
 @pytest.mark.asyncio
