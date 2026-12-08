@@ -198,9 +198,18 @@ def test_w1_every_sweep_turn_consults_the_candidate_index(tmp_path,
                 if o["response"].startswith(crunner._STALE_MARK)
                 else o["response"])
         first_value = body.split(";")[0].strip()
-        assert first_value in rt, (
-            f"the double's stated value is absent from the published "
-            f"request: {o['scenario_id']} run {o['run_index']}")
+        # FR44 manufactures retrieval-turn shapes where an arm may find
+        # nothing deliverable; the double then publishes its declared
+        # no-value response (runner._ABSENT) instead of a stated value.
+        # con-r5b's convention: non-gold silence is legitimate and
+        # published — the stated-value check only applies when the double
+        # actually stated something. An arm that published _ABSENT was
+        # honest; one that published a value absent from its request is a
+        # delivery bug (the value did not come out of the index).
+        if first_value != crunner._ABSENT:
+            assert first_value in rt, (
+                f"the double's stated value is absent from the published "
+                f"request: {o['scenario_id']} run {o['run_index']}")
 
 
 # ---------------------------------------------------------------------------
@@ -337,7 +346,19 @@ def test_w4_all_arms_deterministic_offline_and_shape_intact(tmp_path):
 
         rows = _read_obs(dir_a)
         sweep = [o for o in rows if o["scenario_id"] != FR40]
-        assert len(sweep) == 60, f"{arm}: expected 60 sweep rows"
+        # The row count is derived from the corpus, not a pinned constant:
+        # the FR44 scenario (long-horizon-cap-overflow) joined the corpus at
+        # sr2-182, so the count legitimately moved from 60 to 75. The intent
+        # is "full per-turn sweep coverage" — every non-FR40 scenario
+        # publishes RUNS_PER_SCENARIO rows per turn, so the total is
+        # sum(len(scenario.turns) for non-FR40 scenarios) * RUNS_PER_SCENARIO.
+        expected = sum(
+            len(scenario.turns)
+            for scenario in cscen.CORPUS.values()
+            if scenario.id != FR40
+        ) * crunner.RUNS_PER_SCENARIO
+        assert len(sweep) == expected, (
+            f"{arm}: expected {expected} sweep rows, got {len(sweep)}")
         for o in rows:
             missing = _SWEEP_CORE_KEYS - set(o)
             assert not missing, f"{arm}: record missing {missing}: {o}"
