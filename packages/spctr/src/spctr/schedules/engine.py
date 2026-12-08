@@ -26,6 +26,7 @@ restart is an ordinary FR39 first-seen row and follows FR30 (spc-1093).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from datetime import datetime, timedelta
@@ -74,6 +75,7 @@ class ScheduleEngine:
         platform: str | None = None,
         clock: Callable[[], datetime] | None = None,
         agent_runner: Callable | None = None,
+        on_runs_changed: Callable[[int], None] | None = None,
     ) -> None:
         self._schedule_store = store
         self._send = send
@@ -85,6 +87,10 @@ class ScheduleEngine:
         self._platform = platform
         self._now_fn = clock or (lambda: datetime.now(ZoneInfo("UTC")))
         self._agent_runner = agent_runner  # injectable for tests
+        # spc-1136 (FR 35): payload runs in flight, reported to an observer
+        # (the Zulip idle TTL counts a schedule run as a running turn).
+        self._runs = 0
+        self._on_runs_changed = on_runs_changed
         self._task: asyncio.Task | None = None
         # FR39/FR44: last seen (status, cron) per schedule id, this process.
         self._seen: dict[str, tuple[str, str]] = {}
@@ -93,6 +99,20 @@ class ScheduleEngine:
 
     def _now(self) -> datetime:
         return self._now_fn()
+
+    @contextlib.contextmanager
+    def _tracked_run(self):
+        """Count one payload run for ``on_runs_changed`` (spc-1136)."""
+        self._set_runs(self._runs + 1)
+        try:
+            yield
+        finally:
+            self._set_runs(self._runs - 1)
+
+    def _set_runs(self, runs: int) -> None:
+        self._runs = runs
+        if self._on_runs_changed is not None:
+            self._on_runs_changed(runs)
 
     def _next_after(self, cron: str, now: datetime) -> datetime:
         try:
@@ -299,6 +319,10 @@ class ScheduleEngine:
 
     async def _execute(self, sched: Schedule, fire_time: datetime) -> None:
         """Run one schedule's payload and advance."""
+        with self._tracked_run():
+            await self._execute_untracked(sched, fire_time)
+
+    async def _execute_untracked(self, sched: Schedule, fire_time: datetime) -> None:
         try:
             spec = parse_cron(sched.cron)
             next_run = spec.next_after(fire_time, self._timezone)
@@ -410,6 +434,10 @@ class ScheduleEngine:
         Executes through the normal path (posts and logs) but leaves
         ``next_run_at`` set to the next cron occurrence after now.
         """
+        with self._tracked_run():
+            await self._execute_now_untracked(sched)
+
+    async def _execute_now_untracked(self, sched: Schedule) -> None:
         now = self._now()
         try:
             spec = parse_cron(sched.cron)

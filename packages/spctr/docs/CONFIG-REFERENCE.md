@@ -749,6 +749,16 @@ queue — it fetches no history and makes no model request.
   same way.
 - `stop()` closes all interface-owned Sessions and the transport.
 
+### Ephemeral chat instance flags (spc-1136)
+
+Two CLI flags, for a chat instance Harbinger starts on demand. Neither needs a YAML key; each sets the `zulip` block field of the same name for that run only. Absent, the interface behaves as before.
+
+| Flag | Field | Effect |
+|---|---|---|
+| `--idle-ttl SECONDS` | `idle_ttl` (float, default `0`) | Exit 0 after `SECONDS` with no admitted inbound message, no running turn and no schedule run in flight. The clock restarts on every admitted message, at the end of every turn and at the start and end of every schedule run. `0` never exits on idle. |
+| `--wake-anchor ID` | `wake_anchor` (str or null, default `null`) | After registering the queue, fetch message `ID` and up to `wake_catch_up_limit` (int, default `50`) newer messages per configured channel, and pass them through normal admission in id order. A later live copy of a message id this process already handled is dropped. A failed fetch logs one error and the process continues on its live queue. |
+| `--wake-anchor schedule-<stamp>` | `wake_anchor` | Fetch nothing; the schedule engine's start-up catch-up runs as usual. |
+
 ### Config reload (Zulip)
 
 The Zulip interface re-reads the **whole** resolved config on every inbound
