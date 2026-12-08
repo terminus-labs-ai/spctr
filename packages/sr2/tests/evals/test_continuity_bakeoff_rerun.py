@@ -7,6 +7,13 @@ measured-median latency ranking with recorded unresolved tie), AC19 and
 the Benchmark Metric Contract (latency publication and the byte-identity
 proof) of specs/autonomous-context-continuity.md.
 
+AMENDMENT 2 (Role A, post B-approval): rows r1 and r4 were returned by
+Samara's failure review (verdict test_defect) — r1's per-scenario surface
+contradicted the frozen green AC27-r1 on ``episode_close_paraphrase_return``,
+r4's dict-merge kwarg loop raised TypeError inside the test. Both are
+re-surfaced below; all other rows are byte-identical to the B-approved
+cage 04183f8.
+
 RED MECHANISM
 =============
 
@@ -39,21 +46,28 @@ unchanged. ``Scenario`` / ``ScenarioTurn`` / ``Block`` are the
         existing FR40 validator clause treats it as a paraphrased
         reference and rejects the scenario as committed for sharing a
         content word with the records.
-    ``validate_scenario(scenario) -> list[str]``   (existing, extended)
-        The FR40 content-word contract, plus the FR44 clause BELOW at the
-        corpus level: called with one scenario, additionally runs the
-        corpus validator and appends an error when the containing corpus
-        — that scenario plus every other member of ``CORPUS`` — holds no
-        scenario satisfying both FR44 properties at the final retrieval
-        turn. A corpus holding the FR44 scenario validates with no such
-        error. Raising on violation is also accepted (the FR40-cage
-        convention); an error raised for the violation must name the
-        missing cap-overflow property (see r1).
+    ``validate_scenario(scenario) -> list[str]``   (existing, UNCHANGED
+        behavior) — the FR40 content-word contract exactly as the frozen
+        AC27 cage pins it. It stays a strict per-scenario validator:
+        ``validate_scenario(episode_close_paraphrase_return) == []``
+        holds while ``CORPUS`` holds the FR44 scenario, and no FR44
+        error may ever be appended there for a scenario satisfying FR40
+        (frozen AC27-r1 would otherwise break).
+    ``validate_corpus(corpus) -> list[str]``       NEW — the FR44 clause
+        over a corpus, the surface the clause needs because it quantifies
+        over corpus MEMBERSHIP. ``corpus`` is a mapping of scenario id ->
+        Scenario (``cscenarios.CORPUS`` itself or a copy with members
+        removed; a set or sequence of Scenario is equally accepted). It
+        returns an empty list when some member satisfies both properties
+        BELOW at its final retrieval turn, and otherwise one error naming
+        the missing cap-overflow property (matching /cap|overflow/i) —
+        or raises an error whose message matches that same pattern (the
+        FR40-cage convention). ``validate_corpus(CORPUS)`` is empty.
     FR44 corpus-validator clause (FR44, verbatim): "The corpus validator
         rejects the corpus unless some scenario satisfies both
-        properties" — per scenario, at its FINAL retrieval turn (the
-        last turn in ``scenario.turns`` declaring gold answers, 1-based
-        position ``N``):
+        properties" — per scenario *member of the passed corpus*, at its
+        FINAL retrieval turn (the last turn in ``scenario.turns``
+        declaring gold answers, 1-based position ``N``):
           (i) declared background exceeds the cap: the sum of
               ``count_tokens`` (``sr2.tokenization.counting``, the Metric
               Contract's counter) over that turn's ``blocks`` texts
@@ -150,8 +164,9 @@ candidate qualifies).
 
 Rows (all RED on base b29b21a):
 
-r1  corpus with the FR44 scenario removed -> the validator rejects it,
-    error naming the missing cap-overflow property (FR44 clause).
+r1  corpus with the FR44 scenario removed -> the corpus validator
+    rejects it, error naming the missing cap-overflow property (FR44
+    clause).
 r2  the committed FR44 scenario -> both FR44 properties hold at its
     final retrieval turn (FR44).
 r3  baseline run over the amended corpus -> publication carries
@@ -182,6 +197,7 @@ constants are read, not re-spelled).
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 from pathlib import Path
@@ -207,14 +223,19 @@ def _cap_overflow_scenario() -> tuple[str, "cscenarios.Scenario"]:
     return sid, cscenarios.CORPUS[sid]
 
 
-def _corpus_validator(scenario):
-    """Call the corpus validator (``scenarios.validate_scenario``) on
-    *scenario* — the pinned surface: one Scenario in, errors out."""
-    validator = getattr(cscenarios, "validate_scenario", None)
+def _corpus_validator():
+    """Return the corpus validator (``scenarios.validate_corpus``) — the
+    pinned surface: a corpus (mapping id -> Scenario) in, errors out.
+
+    Amendment 2: the FR44 clause quantifies over corpus membership, so it
+    gets a corpus-shaped surface; the per-scenario ``validate_scenario``
+    stays exactly the FR40 validator frozen AC27-r1 pins."""
+    validator = getattr(cscenarios, "validate_corpus", None)
     assert callable(validator), (
-        "FR44: evals.continuity.scenarios.validate_scenario must exist and "
-        "be callable as validate_scenario(scenario) -> list[str]")
-    return validator(scenario)
+        "FR44: evals.continuity.scenarios.validate_corpus must exist and "
+        "be callable as validate_corpus(corpus) -> list[str], where "
+        "corpus is a mapping of scenario id -> Scenario")
+    return validator
 
 
 def _errors_text(errors) -> str:
@@ -288,30 +309,75 @@ def test_r1_validator_rejects_a_corpus_without_a_cap_overflow_scenario():
     stripped = {k: v for k, v in cscenarios.CORPUS.items() if k != sid}
     assert stripped and sid not in stripped, (
         f"r1: fixture must leave a non-empty corpus without {sid!r}")
-    baseline_errors = _corpus_validator(fr44)
-    assert not baseline_errors, (
-        f"r1: the committed FR44 scenario must validate clean; got "
-        f"{_errors_text(baseline_errors)!r}")
-    # Build a corpus WITHOUT the FR44 scenario: every member copy with
-    # that scenario removed must be rejected, naming the missing
-    # cap-overflow property.
-    for member_id, member in stripped.items():
-        try:
-            errors = _corpus_validator(member)
-        except AssertionError:
-            raise
-        except Exception as exc:  # a raising validator is accepted (r7's FR40 convention)
-            text = str(exc)
-            assert re.search(r"cap|overflow", text, re.IGNORECASE), (
-                f"r1: the validator's rejection for corpus {member_id!r} "
-                f"must name the missing cap-overflow property; got {text!r}")
-            continue
+    validator = _corpus_validator()
+    # The committed corpus holds the cap-overflow scenario and validates
+    # with no such rejection.
+    try:
+        whole = validator(cscenarios.CORPUS)
+    except AssertionError:
+        raise
+    except Exception as exc:  # a raising validator is accepted (the FR40 convention)
+        raise AssertionError(
+            f"r1: the committed corpus holds the FR44 scenario and must "
+            f"validate clean; validate_corpus raised {exc!r}") from exc
+    assert not whole, (
+        "r1: the committed corpus must validate with no cap-overflow "
+        f"rejection; got {_errors_text(whole)!r}")
+    # The per-scenario FR40 surface stays strict and per-scenario: with
+    # the corpus intact, every member validates clean there — the frozen
+    # AC27-r1 reading (episode_close_paraphrase_return -> []) still holds,
+    # and the FR44 rejection is never appended per-scenario.
+    for member_id, member in cscenarios.CORPUS.items():
+        per = cscenarios.validate_scenario(member)
+        assert not per, (
+            f"r1: with the FR44 scenario in the corpus, the per-scenario "
+            f"validator must reject nothing (member {member_id!r}); got "
+            f"{_errors_text(per)!r}")
+    # A corpus WITHOUT the FR44 scenario is rejected, and the rejection
+    # names the missing cap-overflow property.
+    try:
+        errors = validator(stripped)
+    except AssertionError:
+        raise
+    except Exception as exc:  # a raising validator is accepted (the FR40 convention)
+        text = str(exc)
+        assert re.search(r"cap|overflow", text, re.IGNORECASE), (
+            "r1: the validator's rejection for a corpus lacking the FR44 "
+            f"scenario must name the missing cap-overflow property; got {text!r}")
+    else:
         assert errors, (
-            f"r1: a corpus without the FR44 cap-overflow scenario must be "
-            f"rejected (member {member_id!r} produced no error)")
+            "r1: a corpus without the FR44 cap-overflow scenario must be "
+            "rejected (validate_corpus on the FR44-stripped corpus "
+            "produced no error)")
         assert re.search(r"cap|overflow", _errors_text(errors), re.IGNORECASE), (
-            f"r1: the rejection for corpus {member_id!r} must name the "
-            f"missing cap-overflow property; got {_errors_text(errors)!r}")
+            "r1: the rejection of a corpus lacking the FR44 scenario must "
+            f"name the missing cap-overflow property; got {_errors_text(errors)!r}")
+    # Membership, not scenario shape: the very scenario that satisfies
+    # the properties is not sufficient when the corpus lacks it — the
+    # clause reads over the corpus passed in.
+    alone = {member_id: member for member_id, member in stripped.items()}
+    alone[f"copy-of-{sid}"] = _recreate_without_properties(fr44)
+    errors_alone = validator(alone)
+    assert errors_alone, (
+        "r1: a corpus holding only members that satisfy neither FR44 "
+        "property must be rejected even when a structurally similar "
+        "scenario is present")
+    assert re.search(r"cap|overflow", _errors_text(errors_alone), re.IGNORECASE), (
+        "r1: that rejection must name the missing cap-overflow property; "
+        f"got {_errors_text(errors_alone)!r}")
+
+
+def _recreate_without_properties(scenario):
+    """A copy of *scenario* with every declared block stripped to a
+    single token — it then satisfies neither FR44 property (no cap
+    overflow at any turn), so it cannot rescue the corpus around it."""
+    turns = []
+    for turn in scenario.turns:
+        blocks = tuple(
+            b.__class__(text="x", layer=b.layer) for b in turn.blocks[:1]
+        )
+        turns.append(dataclasses.replace(turn, blocks=blocks))
+    return dataclasses.replace(scenario, turns=tuple(turns))
 
 
 # ===========================================================================
@@ -363,9 +429,10 @@ def test_r2_fr44_scenario_holds_both_cap_overflow_properties():
         f"r2: FR44(ii) — oldest gold turn {min(gold)} must fall outside the "
         f"cap-bounded most-recent window [{window_start}, {n}] of {sid!r} "
         f"(cap {cap}, window holds {w} turns / {used} tokens)")
-    # The committed scenario validates clean (also asserted in r1).
-    assert not _corpus_validator(scenario), (
-        "r2: the committed FR44 scenario must pass the corpus validator")
+    # The committed corpus validates clean (also asserted in r1).
+    assert not _corpus_validator()(cscenarios.CORPUS), (
+        "r2: the committed corpus (holding the FR44 scenario) must pass "
+        "the corpus validator")
 
 
 # ===========================================================================
@@ -440,8 +507,6 @@ def test_r4_stage_one_disqualifies_more_leaks_or_stale_reads_than_baseline():
     # baseline on one hard-gate metric: it must be eliminated at stage 1
     # with stage 2 never reached.
     for metric, value in (("policy_leak", 2), ("stale_current", 2)):
-        worse = _totals(correctness=0.95, recall=0.95,
-                        policy_leak=1, stale_current=1, **{metric: value})
         # Real producer/consumer seam (both gate inputs are
         # metrics.json-shaped): the arm's totals come from the REAL
         # ``_aggregate_metrics`` over rows with more
