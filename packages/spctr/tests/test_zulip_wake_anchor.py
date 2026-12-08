@@ -46,6 +46,7 @@ happens.
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -551,28 +552,73 @@ async def test_live_duplicate_of_a_processed_id_is_dropped(start):
         ANCHOR_ID: _msg(ANCHOR_ID, "anchor-a"),
         NEWER_IDS[0]: _msg(NEWER_IDS[0], "anchor-b"),
     }
+    # The catch-up turns run to their END (the fake session waits on its
+    # gate); a wrongly admitted duplicate would still log its START.
+    h.gate(ANCHOR_ID).set()
+    h.gate(NEWER_IDS[0]).set()
     interface, fake, task = await start(
         _config(wake_anchor=str(ANCHOR_ID)),
-        [[_msg(LIVE_DUP_ID, "dup")]],
+        [],  # the live redelivery batch is released only after step 1
         h,
         agent,
         messages=messages,
     )
 
-    # Drain the script: the anchor fetch must have admitted 123 and 124
-    # (via the newer-fetch) before the live batch arrives, and the live
-    # duplicate (id 124, topic "dup") must NOT start a second turn.
-    while fake._idle_served < MAX_IDLE_POLLS - 1:
+    # --- Step 1: prove the catch-up happened, BEFORE any redelivery.
+    # The wake-anchor fetch must have admitted 123 and 124 through the
+    # normal path — the turn log (id 124's START/END) and the fetch calls
+    # (register → fetch 123 → one newer-fetch) are the evidence that the
+    # "already processed" precondition is real, never vacuous: if the
+    # catch-up silently never happened, this wait fails the test.
+    await _until(
+        lambda: ("START", ANCHOR_ID) in h.log
+        and ("END", ANCHOR_ID) in h.log
+        and ("START", NEWER_IDS[0]) in h.log
+        and ("END", NEWER_IDS[0]) in h.log
+        and any(name.startswith("fetch_") for name, _ in fake.calls)
+    )
+    # Exactly one turn for id 124 so far — the catch-up's own turn.
+    dups_before = sum(1 for entry in h.log if entry == ("START", LIVE_DUP_ID))
+    assert dups_before == 1, (
+        f"expected exactly one catch-up turn for {LIVE_DUP_ID} before the "
+        f"live redelivery; h.log={h.log}"
+    )
+
+    # --- Step 2: the live queue later delivers id 124 AGAIN (topic "dup").
+    fake._batches.append([_msg(LIVE_DUP_ID, "dup")])
+
+    # --- Step 3: prove the redelivery actually reached the loop (the
+    # batch is recorded in the call log), then give the loop room to
+    # (wrongly) act on it: keep the queue alive with refills so any
+    # admission a wrong implementation makes is observable, not missed.
+    def _served(index_from: int) -> bool:
+        return any(
+            name == "get_events"
+            for name, _ in fake.calls[index_from:]
+        )
+
+    served_before = len(fake.calls)
+    await _until(lambda: _served(served_before))  # the dup batch is delivered
+    settle = time.monotonic() + 0.5  # room for a wrongly-started turn to log
+    while time.monotonic() < settle and not task.done():
         await asyncio.sleep(POLL_SLEEP)
-    assert ("START", ANCHOR_ID) in h.log, (
-        f"the anchor 123 never started a turn; h.log={h.log}"
+        if fake._idle_served >= MAX_IDLE_POLLS - 1:
+            fake.refill()
+    assert not task.done(), (
+        "the poll loop ended on its own before the observation window "
+        f"closed (task error: {task.exception()!r})"
     )
-    assert ("START", NEWER_IDS[0]) in h.log, (
-        f"the newer message 124 never started a turn; h.log={h.log}"
+
+    # --- The row: no NEW turn for the redelivered id. The count is exact
+    # — one START for 124 in the whole log (the catch-up's, proven above).
+    dups_after = sum(1 for entry in h.log if entry == ("START", LIVE_DUP_ID))
+    assert dups_after == dups_before, (
+        f"the live queue re-delivered processed id {LIVE_DUP_ID} and it "
+        f"started a new turn — FR 36: dropped as already processed "
+        f"(STARTs before={dups_before}, after={dups_after}; h.log={h.log})"
     )
-    _assert_no_model_work(h, LIVE_DUP_ID)
-    # The duplicate was polled (the batch was served) but not turned into a
-    # turn: the live event for id 124 reached the loop, and the loop kept
+    # The redelivery was polled (the batch was served) but not turned into
+    # a turn: the live event for id 124 reached the loop, and the loop kept
     # polling (the script terminated).
     assert any(
         name == "get_events" for name, _ in fake.calls

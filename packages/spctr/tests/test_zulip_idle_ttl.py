@@ -39,7 +39,7 @@ from __future__ import annotations
 import asyncio
 import pathlib
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
@@ -54,6 +54,12 @@ DIEGO_ID = 8
 BOT_ID = 9
 CHANNEL = 2
 TIMEOUT = 10.0
+
+# The due row's next_run_at sits one hour before this real-epoch base. The
+# harness-derived engine clock (below) is BASE + fake elapsed seconds, so
+# the row is due against the engine exactly when the fake clock reaches
+# DUE_AT_FAKE (1.0) and current again immediately after the advance.
+_EPOCH_BASE = datetime(2026, 12, 4, 10, 0, 0, tzinfo=timezone.utc)
 
 # Each row uses its own (message, topic) pair — a fresh process per row.
 MSG_A = 101
@@ -85,10 +91,12 @@ class _Harness:
 
     ``now()`` is the monotonic clock the interface reads. ``tick()`` advances
     it; AC18-2 freezes it below the TTL (``_freeze``) while its turn runs.
+    ``engine_clock()`` derives the schedule engine's UTC clock from the same
+    fake clock (see ``_EngineClock``).
     """
 
     def __init__(self) -> None:
-        self.log: list[tuple[str, int]] = []
+        self.log: list[tuple[str, Any]] = []
         self.started: dict[int, asyncio.Event] = {}
         self.gates: dict[int, asyncio.Event] = {}
         self.time: float = 0.0
@@ -96,6 +104,9 @@ class _Harness:
 
     def now(self) -> float:
         return self.time
+
+    def engine_clock(self) -> "_EngineClock":
+        return _EngineClock(self)
 
     def tick(self, seconds: float = IDLE_TICK) -> None:
         if self._freeze is not None and self.time >= self._freeze:
@@ -150,8 +161,16 @@ class _FakeAgent:
         schedules_handle: Any = None,
         auto_release: bool = True,
     ) -> None:
+        # A schedules handle exists only alongside the agent's schedules
+        # config block (production builds both from the same YAML).
         self.config = SimpleNamespace(
-            agent=SimpleNamespace(name="miranda", schedules=None)
+            agent=SimpleNamespace(
+                name="miranda",
+                schedules=(
+                    SimpleNamespace(zulip_topic="schedules")
+                    if schedules_handle is not None else None
+                ),
+            )
         )
         self._h = harness
         self._frame_to_message = frame_id_to_message
@@ -171,6 +190,24 @@ class _FakeAgent:
         return self._schedules
 
 
+class _EngineClock:
+    """The schedule engine's UTC clock, derived from the harness fake clock.
+
+    ``ScheduleEngine`` owns its own clock (the interface builds it without
+    a seam), so the scripted due-at-fake-time row derives the engine's
+    "now" from the same fake clock the idle-ttl rows drive:
+    ``_EPOCH_BASE + harness.time`` seconds. Frozen between fake ticks —
+    elapsed engine time equals elapsed fake time whatever wall time the
+    polls take.
+    """
+
+    def __init__(self, harness: "_Harness") -> None:
+        self._h = harness
+
+    def __call__(self) -> datetime:
+        return _EPOCH_BASE + timedelta(seconds=self._h.time)
+
+
 class _ScheduleStore:
     """Scripted schedule store: ONE due row, due only at fake time >= 1.0.
 
@@ -179,24 +216,41 @@ class _ScheduleStore:
     poll sees the due row and runs it through the REAL
     ``_catch_up``/``_execute`` path (command payload ``true``), advancing
     the row here — which records the finish into the harness log.
+
+    The scheduled row is due only against the FAKE idle clock (``due_at``),
+    so the engine's own wall clock is replaced (below) with one derived
+    from that same fake: a constant real-epoch base plus the fake elapsed
+    seconds. The row's ``next_run_at`` sits one hour before that base, so
+    the engine sees it due exactly when the fake clock reaches ``due_at``
+    and current immediately after the advance.
     """
 
     def __init__(self, harness: _Harness, due_at: float) -> None:
         self._h = harness
         self._due_at = due_at
+        self._fired = False
+        self.engine_clock = _EngineClock(harness)
         self._row = SimpleNamespace(
             id="s1",
             agent="miranda",
             platform="zulip",
             cron="* * * * *",
-            next_run_at=datetime(2026, 12, 4, 10, 15),
+            next_run_at=_EPOCH_BASE - timedelta(hours=1),
+            status="active",
+            label=None,
+            dest_channel_id=str(CHANNEL),
+            topic="",
             on_miss="run_late",
             payload_type="command",
             payload='{"command": "true"}',
         )
 
     def _due(self) -> list:
-        return [self._row] if self._h.time >= self._due_at else []
+        # Fires once: a real row advances past now after its run, so it is
+        # seen due at most once across the test's polls.
+        if self._h.time >= self._due_at and not self._fired:
+            return [self._row]
+        return []
 
     async def due_async(self, now: Any, platform: Any = None) -> list:
         return self._due()
@@ -215,6 +269,7 @@ class _ScheduleStore:
         status: str,
         error: Any = None,
     ) -> None:
+        self._fired = True
         self._h.log.append(("SCHEDULE_FINISHED", round(self._h.time, 3)))
 
     async def reschedule_async(
@@ -222,12 +277,28 @@ class _ScheduleStore:
     ) -> bool:
         return True
 
+    # ---- sync facades the engine's poll loop calls through to_thread ----
+    # The REAL ScheduleEngine._scan sweeps temp files and scans the store
+    # directory on every poll; without these the poll loop dies with
+    # AttributeError before the scripted due row can ever be reached.
+    # The shape mirrors the sibling file's store stub.
+    def sweep_temp_files(self, now: Any, poll_seconds: Any) -> None:
+        return None
+
+    def scan(self) -> tuple[list, list]:
+        return self._due(), []
+
 
 class _ScheduleHandle:
     """The ``agent.schedules`` seam: exactly what the interface's
     ``_start_schedules`` reads, so the interface builds a REAL
     ``ScheduleEngine`` over the scripted store. ``tz`` is only touched by
     the reschedule path, which this row never takes.
+
+    ``clock`` is the seam the AC18-3 runner sets to the harness-derived
+    engine clock. A production implementation that never grows a clock
+    seam for the engine leaves the scripted row unreachable (the row then
+    fails on the missing SCHEDULE_FINISHED evidence, not silently passes).
     """
 
     def __init__(self, harness: _Harness, due_at: float = 1.0) -> None:
@@ -238,6 +309,7 @@ class _ScheduleHandle:
         self.command_timeout = 1.0
         self.agent_timeout = 1.0
         self.tool = None
+        self.clock = None
 
 
 class _FakeZulip:
@@ -562,6 +634,21 @@ async def test_a_due_schedule_counts_as_activity(start, monkeypatch):
     agent = _make_agent(
         h, "sched", MSG_C, schedules_handle=_ScheduleHandle(h, due_at=1.0)
     )
+    # The scripted due-at-fake-time row needs the engine's own clock to
+    # follow the harness clock: wrap the REAL ScheduleEngine so it runs on
+    # the derived clock (see _EngineClock). Every other argument and every
+    # line of engine behaviour are untouched.
+    import spctr.interfaces.zulip.interface as iface_mod
+    from spctr.schedules.engine import ScheduleEngine
+
+    real_init = ScheduleEngine.__init__
+
+    def _init_on_fake_clock(self, store, *a, **kw):
+        if getattr(store, "engine_clock", None) is not None:
+            kw["clock"] = store.engine_clock
+        real_init(self, store, *a, **kw)
+
+    monkeypatch.setattr(ScheduleEngine, "__init__", _init_on_fake_clock)
     interface, fake, task = await start(
         _config(idle_ttl=2), [[_msg(MSG_C, "sched")]], h, agent
     )
@@ -662,3 +749,46 @@ async def test_idle_ttl_zero_keeps_today_behaviour(start):
     await asyncio.wait_for(task, TIMEOUT)
     assert not task.cancelled()
     assert task.exception() is None, f"stop path raised: {task.exception()!r}"
+
+
+# ---------------------------------------------------------------------------
+# AC18-3 (regression, direct build): a schedule run longer than the TTL
+# ---------------------------------------------------------------------------
+
+
+async def test_a_schedule_run_longer_than_the_ttl_holds_the_exit():
+    """FR 35: a schedule run is a running turn until it ends, however long
+    the payload runs; the TTL then counts from its end."""
+    h = _Harness()
+    interface = ZulipInterface(_config(idle_ttl=2), clock=h.now)
+
+    interface._schedule_runs_changed(1)             # the engine starts a run
+    h.time = 10.0                                   # payload still running
+    assert not interface._idle_expired()
+    interface._schedule_runs_changed(0)             # the run ends
+    h.time = 11.9
+    assert not interface._idle_expired()
+    h.time = 12.0
+    assert interface._idle_expired()
+
+
+async def test_engine_reports_runs_in_flight_to_its_observer():
+    """spc-1136: the engine reports each payload run's start and end."""
+    from zoneinfo import ZoneInfo
+
+    from spctr.schedules.engine import ScheduleEngine
+
+    seen: list[int] = []
+    engine = ScheduleEngine(
+        SimpleNamespace(), send=None, poll_seconds=1, tz=ZoneInfo("UTC"),
+        agent_name="miranda", on_runs_changed=seen.append,
+    )
+
+    async def _untracked(sched, fire_time):
+        assert seen == [1]
+        raise RuntimeError("payload failed")
+
+    engine._execute_untracked = _untracked
+    with pytest.raises(RuntimeError):
+        await engine._execute(None, None)
+    assert seen == [1, 0]

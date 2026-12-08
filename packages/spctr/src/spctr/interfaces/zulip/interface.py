@@ -88,6 +88,7 @@ whole-config reload:
 from __future__ import annotations
 
 import asyncio
+import collections
 import enum
 import logging
 import time
@@ -156,6 +157,10 @@ _PROBE_FAILURE_TEXT = (
     "I could not check the earlier messages in this topic, so I will not "
     "answer without its history. Please try again later."
 )
+
+#: FR 36: how many handled message ids the live-duplicate check remembers.
+_HANDLED_IDS_BOUND = 1000
+
 
 def _expand_schedule_topic(topic: str) -> str:
     """Expand strftime tokens in a schedule row's topic at fire time.
@@ -489,6 +494,15 @@ class ZulipInterface:
         # (spc-140, FR10); empty when the snapshot is unavailable or
         # malformed, and a name then lives only in a later refresh.
         self._channel_names: dict[str, int] = {}
+        # spc-1136 (FR 35): idle clock (the ``clock`` seam) of the last
+        # admitted message, turn end or schedule run, and how many schedule
+        # runs are in flight. (FR 36): message ids this process already
+        # handled, so the live queue's copy of a caught-up message is dropped.
+        self._last_activity = self._progress_clock()
+        self._schedule_runs = 0
+        self._handled_ids: collections.deque[int] = collections.deque(
+            maxlen=_HANDLED_IDS_BOUND
+        )
         self._running = False
 
     # ---- Interface protocol --------------------------------------------------
@@ -506,15 +520,82 @@ class ZulipInterface:
             credentials=self._credentials, config=self._config
         )
         await self._register()
+        await self._wake_catch_up()
         self._wire_reminder_channel_lookup(agent)
         self._start_reminders(agent)
         self._start_schedules(agent)
+        self._mark_activity()
         self._running = True
         logger.info(
             "Zulip interface started: origin=%s queue registered bot=%s",
             self._origin,
             self._credentials.email,
         )
+
+    async def _wake_catch_up(self) -> None:
+        """FR 36 (spc-1136): with a numeric ``wake_anchor``, fetch that
+        message and the newer messages of the configured channels (every
+        channel when none is configured) and feed them, in id order, to
+        the same admission path the poller uses. A ``schedule-`` anchor
+        fetches nothing: the schedule engine's own start catch-up runs.
+        A failed fetch is one error log; the live queue carries on."""
+        anchor = self._startup_config.wake_anchor
+        if anchor is None or anchor.startswith("schedule-"):
+            return
+        if not anchor.isdigit():
+            logger.error("Zulip wake anchor %r is neither a message id nor "
+                         "schedule-<stamp>; fetching nothing", anchor)
+            return
+        anchor_id = int(anchor)
+        limit = self._startup_config.wake_catch_up_limit
+        try:
+            fetched = {anchor_id: await self._client.get_message(anchor_id)}
+            for stream_id in self._startup_config.channels or [None]:
+                answer = await self._client.get_messages(
+                    anchor=anchor_id, num_after=limit, stream_id=stream_id
+                )
+                for entry in answer.get("messages") or []:
+                    if isinstance(entry, dict) and isinstance(entry.get("id"), int):
+                        fetched.setdefault(entry["id"], entry)
+        except ZulipError as exc:
+            logger.error("Zulip wake-anchor catch-up for %s failed; "
+                         "continuing on the live queue: %s", anchor, exc)
+            return
+        config = self._config
+        for message_id in sorted(fetched):
+            self._deliver(fetched[message_id], {message_id}, config)
+
+    def _deliver(self, message: dict[str, Any], batch_ids: set[int],
+                 config: ZulipConfig | None) -> None:
+        """Dispatch a message unless this process already handled its id
+        (FR 36: the live queue's copy of a caught-up message is dropped)."""
+        message_id = message.get("id")
+        if isinstance(message_id, int):
+            if message_id in self._handled_ids:
+                return
+            self._handled_ids.append(message_id)
+        self._dispatch(message, batch_ids, config)
+
+    # ---- idle TTL (spc-1136, FR 35) -------------------------------------------
+
+    def _mark_activity(self) -> None:
+        self._last_activity = self._progress_clock()
+
+    def _idle_expired(self) -> bool:
+        """True once ``idle_ttl`` seconds passed since the last activity
+        with no turn running and no schedule run in flight (FR 35)."""
+        ttl = self._startup_config.idle_ttl
+        if not ttl or self._schedule_runs:
+            return False
+        if any(not task.done() for tasks in self._topic_tasks.values()
+               for task in tasks):
+            return False
+        return self._progress_clock() - self._last_activity >= ttl
+
+    def _schedule_runs_changed(self, runs: int) -> None:
+        """Engine observer: a schedule run starting or ending is activity."""
+        self._schedule_runs = runs
+        self._mark_activity()
 
     async def _register(self) -> None:
         """Register an event queue and take its snapshot (start and expiry)."""
@@ -750,6 +831,7 @@ class ZulipInterface:
             command_timeout=schedules.command_timeout,
             agent_timeout=schedules.agent_timeout,
             platform="zulip",
+            on_runs_changed=self._schedule_runs_changed,
         )
         tool = getattr(schedules, "tool", None)
         if tool is not None:
@@ -821,6 +903,11 @@ class ZulipInterface:
         Returns once polling stops and the turns already running finish.
         """
         while self._running:
+            if self._idle_expired():
+                # FR 35: exit 0 through the same return stop() leaves on.
+                logger.info("Zulip interface idle for %ss; exiting (--idle-ttl)",
+                            self._startup_config.idle_ttl)
+                break
             try:
                 response = await self._client.get_events(
                     self._queue_id, self._last_event_id
@@ -872,7 +959,7 @@ class ZulipInterface:
                     continue
                 message = event.get("message")
                 if isinstance(message, dict):
-                    self._dispatch(message, batch_ids, config)
+                    self._deliver(message, batch_ids, config)
         # The loop ended: let turns already running finish (stop() cancels
         # whatever is still running when it is called).
         await asyncio.gather(
@@ -1324,6 +1411,7 @@ class ZulipInterface:
             source=f"zulip:{channel_id}:{topic}",
             area=area if area is not None else "",
         ))
+        self._mark_activity()  # FR 35: admitted
         await self._run_turn(session, channel_id, topic, message, config)
 
     async def _ensure_session(
@@ -1524,6 +1612,7 @@ class ZulipInterface:
             if schedule_token is not None:
                 schedule_turn_scope.reset(schedule_token)
             reminders_tool.turn_scope.reset(scope_token)
+            self._mark_activity()  # FR 35: the TTL counts from the turn's end
 
     async def _deliver_answer(
         self,

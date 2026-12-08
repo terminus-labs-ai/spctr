@@ -319,6 +319,45 @@ class ZulipClient:
             },
         )
 
+    async def get_message(self, message_id: int) -> dict[str, Any]:
+        """Fetch one message by id (GET /api/v1/messages/{message_id}) and
+        return the protocol message itself (the answer's ``message`` key).
+
+        The wake-anchor read (spc-1136, FR 36): fetched whatever stream it
+        lives in; admission decides downstream.
+        """
+        answer = await self._request("GET", f"/messages/{int(message_id)}")
+        message = answer.get("message")
+        if not isinstance(message, dict):
+            raise ZulipTransportError(
+                f"GET /messages/{int(message_id)} answered no message"
+            )
+        return message
+
+    async def get_messages(
+        self, *, anchor: int, num_after: int, stream_id: int | None = None
+    ) -> dict[str, Any]:
+        """Fetch up to ``num_after`` messages newer than ``anchor``
+        (GET /api/v1/messages), in one channel when ``stream_id`` is given,
+        otherwise in every channel the account sees (spc-1136, FR 36).
+        The answer's ``messages`` key holds the protocol message list.
+        """
+        narrow = (
+            [] if stream_id is None
+            else [{"operator": "channel", "operand": stream_id}]
+        )
+        return await self._request(
+            "GET",
+            "/messages",
+            query={
+                "narrow": json.dumps(narrow),
+                "anchor": anchor,
+                "num_before": 0,
+                "num_after": num_after,
+                "include_anchor": "false",
+            },
+        )
+
     async def get_streams(self) -> dict[str, Any]:
         """List the realm's streams (GET /api/v1/streams).
 

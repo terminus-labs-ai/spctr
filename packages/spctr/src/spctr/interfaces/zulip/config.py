@@ -116,6 +116,25 @@ class ZulipConfig(BaseModel):
         model_unknown_message: ``!model`` reply for an unknown profile;
             ``{name}`` and ``{names}``.
         model_switched_message: ``!model`` reply after a switch; ``{name}``.
+        idle_ttl: Stream mode (spc-1136, FR35): seconds after which the
+            interface stops the process with exit 0 when no admitted
+            inbound message arrived and no turn ran the whole time (a
+            schedule engine executing counts as a running turn). The clock
+            resets on every admitted message and at the end of every turn.
+            ``0`` — the default — is absent: poll until ``stop()``. Set by
+            the CLI ``--idle-ttl`` flag.
+        wake_anchor: Stream mode (spc-1136, FR36): the wake anchor,
+            ``<message-id>`` or ``schedule-<stamp>``. With a numeric anchor
+            the interface fetches that message and the newer messages of
+            its admitted streams after the queue is registered and feeds
+            them through the normal admission path in id order; a
+            ``schedule-`` anchor fetches nothing (the schedule engine's own
+            start-of-process catch-up already runs). ``None`` — the
+            default — fetches nothing. Set by the CLI ``--wake-anchor``
+            flag.
+        wake_catch_up_limit: Stream mode: how many messages newer than the
+            wake anchor the one bounded catch-up fetch takes (the
+            ``num_after`` of that request).
     """
     model_config = ConfigDict(strict=True)
 
@@ -149,6 +168,12 @@ class ZulipConfig(BaseModel):
     model_list_message: str = "Available models: {names}"
     model_unknown_message: str = "Unknown model '{name}'. Available: {names}"
     model_switched_message: str = "Switched to model '{name}'."
+    # Ephemeral chat instance (spc-1136, FR35/FR36; CLI-flagged, no YAML key
+    # required — the fields carry the values so embedders and tests set them
+    # without argv).
+    idle_ttl: float = 0
+    wake_anchor: str | None = None
+    wake_catch_up_limit: int = 50
 
     @model_validator(mode="before")
     @classmethod
