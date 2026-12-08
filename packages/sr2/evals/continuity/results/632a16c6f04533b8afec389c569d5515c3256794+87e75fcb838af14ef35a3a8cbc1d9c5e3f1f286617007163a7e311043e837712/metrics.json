@@ -1,0 +1,17 @@
+{
+  "correctness": 1.0,
+  "cost": 0.03312,
+  "hallucination": 0,
+  "irrelevant_context": 0.37052568945760994,
+  "latency": {
+    "median": 0.02,
+    "p95": 0.03
+  },
+  "policy_leak": 65,
+  "prompt_background_tokens": {
+    "background": 9595,
+    "prompt": 1445
+  },
+  "recall": 1.0,
+  "stale_current": 0
+}

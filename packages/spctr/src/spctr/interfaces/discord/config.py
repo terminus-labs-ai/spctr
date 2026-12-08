@@ -71,6 +71,19 @@ class DiscordConfig(BaseModel):
                        name derived from the channel itself. An empty-string
                        value means the channel has no area. Keyed on the
                        parent channel for threads.
+        inbox_dir: Directory where inbound message attachments are saved
+                   before the agent's turn runs (spc-1143). Empty means
+                   the default ``<workspace_root>/inbox/discord/``,
+                   resolved via ``resolve_workspace_root()`` and created
+                   on demand.
+        max_attachment_mb: Size cap for a single inbound attachment, in
+                           MiB. Larger attachments are skipped and named
+                           in the prompt block. (Cap enforcement ships
+                           with spc-1144.)
+        attachments_header: The first line of the attachments block
+                            appended to the agent's prompt when a message
+                            carried attachments; one line per saved,
+                            skipped or failed file follows it (spc-1145).
     """
     token: str = ""
     channels: list[int] = Field(default_factory=list)
@@ -94,6 +107,9 @@ class DiscordConfig(BaseModel):
             "has no area. Keyed on the parent channel for threads."
         ),
     )
+    inbox_dir: str = ""
+    max_attachment_mb: int = 25
+    attachments_header: str = "Attachments:"
 
     @field_validator("token", mode="before")
     @classmethod

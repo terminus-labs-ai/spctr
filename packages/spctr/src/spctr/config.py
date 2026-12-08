@@ -82,6 +82,10 @@ class ModelConfig(BaseModel):
     stream_retries: int = Field(default=2, ge=0)
     # Wait before retry k is this * 2**(k-1) seconds.
     stream_retry_backoff_seconds: float = Field(default=2.0, ge=0)
+    # spc-1149: the model accepts image content parts (vision). When True,
+    # chat interfaces pass image attachments as base64 image_url parts
+    # instead of naming them in the prompt text only.
+    vision: bool = False
 
 
 class McpServerConfig(BaseModel):
