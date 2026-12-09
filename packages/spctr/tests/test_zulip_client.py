@@ -1180,3 +1180,35 @@ class TestExplicitFailures:
         assert API_KEY not in f"{excinfo.value}"
         assert API_KEY not in f"{excinfo.value!r}"
         assert_formatted_traceback_has_no_secret(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# spc-1156 — every message read asks for raw Markdown, as the event queue
+# delivers it: mention, ownership and stop detection read the @**Name** text.
+# ---------------------------------------------------------------------------
+
+ONE_MESSAGE_OK = Reply(json_body={"result": "success", "message": {
+    "id": 6328, "type": "stream", "stream_id": 3, "sender_id": 8,
+    "subject": "tests edi", "content": "@**EDI** hey"}})
+
+
+class TestMessageReadsAreRawMarkdown:
+    @pytest.mark.parametrize("read", [
+        lambda c: c.get_topic_messages(CHANNEL, TOPIC),
+        lambda c: c.get_topic_window(CHANNEL, TOPIC, num_before=5),
+        lambda c: c.get_topic_opener(CHANNEL, TOPIC),
+        lambda c: c.get_messages(anchor=6328, num_after=5),
+        lambda c: c.get_message(6328),
+    ], ids=["topic_messages", "topic_window", "topic_opener", "messages", "message"])
+    async def test_apply_markdown_is_false(
+        self, read: Callable[[Any], Any], harness: TransportHarness,
+        make_client: Callable[..., Any], synthetic_zuliprc: str,
+    ) -> None:
+        harness.zulip.on("GET", MESSAGES_PATH, HISTORY_OK)
+        harness.zulip.on("GET", f"{MESSAGES_PATH}/6328", ONE_MESSAGE_OK)
+        client = make_client(config_for(harness.zulip_url, synthetic_zuliprc))
+        await call_maybe_await(read(client))
+
+        calls = harness.calls("GET", MESSAGES_PATH) + harness.calls("GET", f"{MESSAGES_PATH}/6328")
+        assert calls and all(call["query"].get("apply_markdown") == "false" for call in calls), (
+            [call["query"] for call in calls])
