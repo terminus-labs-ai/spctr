@@ -13,10 +13,8 @@ def _seed_pair(obj: MagicMock, turn_seq: int) -> None:
     accessor pair does, so the double presents the public surface without
     the ``SR2``-private indirection (4508421's REPL takeover stub).
     """
-    obj._seq = turn_seq
     obj.turn_seq = turn_seq
     def _seed(n: int) -> None:
-        obj._seq = n
         obj.turn_seq = n
     obj.seed_turn_seq = _seed
 
