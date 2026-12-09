@@ -24,7 +24,13 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from spctr.reminders import DeliveryLoop, Reminder, ReminderStore
+from spctr.reminders import DeliveryLoop, Reminder
+
+# spc-1154: this file pins per-platform scoping over ONE store and seeds
+# a mid-send row through the sqlite ``_connect`` seam, so its store is
+# the sqlite implementation — built directly now that the dual-mode
+# facade is gone.  Semantics unchanged.
+from spctr.reminders.base_sqlite import SqliteReminderStore as ReminderStore
 
 UTC = ZoneInfo("UTC")
 

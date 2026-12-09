@@ -37,7 +37,13 @@ from spctr.config import (
     ModelConfig,
     SpctrConfig,
 )
-from spctr.reminders import Reminder, ReminderStore
+from spctr.reminders import Reminder
+
+# spc-1154: these reload tests seed and read an explicit ``*.sqlite``
+# store path (and one helper reads it through the sqlite ``_connect``
+# seam), so their store is the sqlite implementation — built directly
+# now that the dual-mode facade is gone.  Semantics unchanged.
+from spctr.reminders.base_sqlite import SqliteReminderStore as ReminderStore
 
 UTC = ZoneInfo("UTC")
 

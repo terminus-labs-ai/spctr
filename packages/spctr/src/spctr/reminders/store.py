@@ -16,20 +16,18 @@ Concurrent writers are serialized the same way as the schedule store:
 an advisory ``flock`` on a lockfile in the directory, every mutation a
 temp file plus ``os.replace`` so a reader never sees a partial file.
 
-The class also owns the legacy sqlite dispatch, because the move must
-not strand the pre-spc-1138 store or the sqlite semantics frozen tests
-still pin (the ``_connect`` seam, the additive ``next_attempt_at``
-ALTER of spc-1075, the FR20 ``cancelled`` status).  A path with a
-``.sqlite``/``.db`` suffix — the old default
-``$SR2_HOME/state/<agent>/reminders.sqlite``, an explicit
-``reminders.store_path``, a test fixture — is a *legacy path* and runs
-the sqlite implementation verbatim (the parent class,
-``reminders/legacy_sqlite.py``) for its whole life while its file
-exists: an old-schema file opens and gains the retry column *in place*
-— the base __init__'s pass, before anything file-shaped is considered —
-and stays the store of record.  Only when that file has been removed
-(an external wipe) does the path start over as a file store, writing
-into ``<parent>/<stem>/reminders/<agent>/`` beside the dead name.
+This class is the file store and nothing else (spc-1154): it inherits
+no sqlite implementation, holds no path-shape flag and runs no per-method
+fallback.  The sqlite implementation lives entirely in
+``reminders/base_sqlite.py`` (``SqliteReminderStore``), and the choice
+between the two is made ONCE, before construction, by
+:func:`reminder_store_for` — the selector the production wiring
+(``runtime.py``) builds through.  A path with a ``.sqlite``/``.db``
+suffix (an explicit legacy ``reminders.store_path``) is served by
+``SqliteReminderStore`` with its semantics intact (the spc-1075
+lifecycle over an existing file, the ``_connect`` seam, the additive
+``next_attempt_at`` ALTER, the FR20 ``cancelled`` status); every other
+path is served by this class.
 
 A DIRECTORY path (the FR 39 layout itself, ``…/reminders/<agent>/``) is
 a file store.  On the first start over an EMPTY data directory a
@@ -84,10 +82,10 @@ _TS_COLUMNS = ("due_at", "created_at", "delivered_at", "next_attempt_at")
 # and os.replace); never matched for the store's own files.
 _TEMP_RE = re.compile(r"^\.tmp-")
 
-# Marks a legacy-shape instance that stayed with the sqlite
-# implementation for good (its fresh sqlite file lives at the
-# configured path, not in any data directory).
-_NEVER = Path("\x00never")
+# The suffixes of a legacy sqlite store file.  A path ending in one is
+# served by :class:`spctr.reminders.base_sqlite.SqliteReminderStore`
+# (see :func:`reminder_store_for`), never by the file store.
+SQLITE_SUFFIXES = (".sqlite", ".db")
 
 
 def _ts(value: datetime) -> str:
@@ -122,13 +120,13 @@ def _agent_for_directory(path: Path) -> str:
     sqlite file (``…/state/miranda/reminders.sqlite`` → ``miranda``).
     A directory named ``reminders`` is the layout root shared by every
     agent (an agent-less configured path): there the agent is unknown
-    and rows keep whatever ``row.agent`` says, as the sqlite store did.
-    Deriving ownership from the path — not from rows in a shared scan —
-    is what keeps one agent's rows out of another agent's store when
-    both stores hang off the same home (the sqlite store filtered by
-    its ``agent`` column; the file store filters by this).
+    and rows keep whatever ``row.agent`` says, as in the single sqlite
+    table.  Deriving ownership from the path — not from rows in a shared
+    scan — is what keeps one agent's rows out of another agent's store
+    when both stores hang off the same home (the sqlite store filtered
+    by its ``agent`` column; the file store filters by this).
     """
-    if path.suffix in (".sqlite", ".db"):
+    if path.suffix in SQLITE_SUFFIXES:
         # A legacy sqlite FILE path expresses no owner: every row
         # carries its own ``agent`` column, as at base.
         return ""
@@ -159,60 +157,58 @@ def _has_reminder_rows(path: Path) -> bool:
         return False
 
 
-class ReminderStore(SqliteReminderStore):
-    """FR 39 markdown store, and the legacy-sqlite dispatch point.
+def reminder_store_for(
+    path: str | Path,
+) -> ReminderStore | SqliteReminderStore:
+    """Build the reminder store a configured PATH means (spc-1154).
 
-    A directory path is a file store; a ``*.sqlite``/``.db`` path runs
-    the sqlite implementation while its file exists (see the module
-    docstring).  Construction is side-effect-free (spc-248); the
-    one-time migration (AC20-3) runs when a migratable legacy store is
-    found — at construction for the "first start" over an empty FR 39
-    directory — and otherwise on the store's first operation, once per
-    instance.
+    The one place the sqlite-versus-file choice is made: a legacy
+    ``*.sqlite``/``*.db`` path yields a
+    :class:`spctr.reminders.base_sqlite.SqliteReminderStore` serving
+    that file, anything else yields the FR 39 file store,
+    :class:`ReminderStore`, over that directory.  Construction stays
+    side-effect-free (spc-248) either way: no directory is created and
+    no migration is probed before the first operation.
+    """
+    raw = Path(path)
+    if raw.suffix in SQLITE_SUFFIXES:
+        return SqliteReminderStore(raw)
+    return ReminderStore(raw)
+
+
+class ReminderStore:
+    """FR 39 markdown store: one directory, one ``<id>.md`` file per reminder.
+
+    A directory path holding one ``<id>.md`` file per reminder (created
+    on demand).  There is no sqlite dispatch here (spc-1154): a legacy
+    sqlite path is served by :class:`SqliteReminderStore` through
+    :func:`reminder_store_for`, not by an instance of this class.
+    Construction is side-effect-free (spc-248); the one-time migration
+    (AC20-3) runs when a migratable legacy store is found — at
+    construction for the "first start" over an empty FR 39 directory —
+    and otherwise on the store's first operation, once per instance.
 
     Args:
-        path: For the FR 39 layout, the directory holding one
-            ``<id>.md`` file per reminder (created on demand); for the
-            legacy shape, the sqlite file path.
+        path: The directory holding one ``<id>.md`` file per reminder
+            (the FR 39 layout, ``…/reminders/<agent>/``).
     """
 
     def __init__(self, path: str | Path) -> None:
         raw = Path(path)
-        self._legacy_shape = raw.suffix in (".sqlite", ".db")
-        # The base sqlite lifecycle (its pass over an existing file —
-        # the spc-1075 ALTER — and ``_connect``) runs only when this
-        # flag is set: a legacy sqlite path yes; the FR 39 directory
-        # store never, since its path is not a sqlite database at all.
-        self._sqlite_store = self._legacy_shape
-        super().__init__(path)
-        # The owning agent is the path's (the sqlite base defaults it to
-        # the empty string).
-        agent = _agent_for_directory(raw)
-        if agent:
-            self.agent = agent
-        # The file store's data directory; None for a legacy sqlite
-        # path while its file exists (the sqlite implementation's
-        # shape).
-        self._store_dir = None if self._legacy_shape else raw
+        self._path = str(raw)
+        self.agent = _agent_for_directory(raw)
+        # The file store's data directory.
+        self._store_dir = raw
         # The one-time migration runs at most once per instance.
         self._migrated = False
-        if self._sqlite_mode():
-            return
         # First start over the FR 39 layout: the AC20-3 test constructs
         # the store over an empty directory and expects the migrated
         # files when it returns.  A migratable legacy sibling is FOUND
         # without creating anything — a fresh, legacy-free home stays
         # entirely side-effect-free (spc-248) — and only then does the
         # migration run.
-        if not self._legacy_shape:
-            # First start over the FR 39 layout: the AC20-3 test
-            # constructs the store over an empty directory and expects
-            # the migrated files when it returns.  A migratable legacy
-            # sibling is FOUND without creating anything — a fresh,
-            # legacy-free home stays entirely side-effect-free
-            # (spc-248) — and only then does the migration run.
-            if not self._has_files() and self._legacy_path() is not None:
-                self._ensure_store()
+        if not self._has_files() and self._legacy_path() is not None:
+            self._ensure_store()
 
     # ---- path resolution ----------------------------------------------------
 
@@ -232,28 +228,9 @@ class ReminderStore(SqliteReminderStore):
         d = self._files_dir()
         return d.parent if d.name == "reminders" else d
 
-    def _sqlite_mode(self) -> bool:
-        """True while this instance serves the sqlite implementation: a
-        legacy-shape path (its whole sqlite life — additive ALTER,
-        ``_connect``, ``cancelled`` — the sqlite file at the configured
-        path is the store of record and never migrates to files under
-        this shape), including one whose construction bypassed this
-        subclass's ``__init__``."""
-        store_dir = getattr(self, "_store_dir", None)
-        return store_dir is None or store_dir is _NEVER
-
-    def _wiped_candidate(self) -> Path:
-        """The data directory for a wiped legacy path: beside the dead
-        sqlite name, ``<parent>/<stem>/reminders/<agent>/`` (the agent,
-        unknown for a sqlite path, falls back to the file's stem)."""
-        db = Path(self._path)
-        return db.parent / db.stem / "reminders" / (self.agent or db.stem)
-
     def _legacy_state_dir(self) -> Path:
-        """The directory a file store probes for a sibling legacy store.
-        For a directory-shaped store that is the home's
-        ``state/<agent>/``; for a wiped legacy path, the dead sqlite
-        file's own directory (where its siblings live)."""
+        """The directory a file store probes for a sibling legacy store:
+        the home's ``state/<agent>/``."""
         return self._store_dir.parent.parent / "state" / self.agent
 
     def _legacy_path(self) -> Path | None:
@@ -262,10 +239,6 @@ class ReminderStore(SqliteReminderStore):
         that is a sqlite database holding a POPULATED ``reminders``
         table — a foreign ``*.sqlite`` (another store's file) and an
         empty reminder database both stay untouched."""
-        if self._legacy_shape:
-            # A legacy sqlite path is itself the sqlite store; it is
-            # never a migration source and never probes for siblings.
-            return None
         try:
             for candidate in sorted(self._legacy_state_dir().glob("*.sqlite*")):
                 if candidate.is_file() and _has_reminder_rows(candidate):
@@ -277,27 +250,13 @@ class ReminderStore(SqliteReminderStore):
     # ---- one-time sqlite migration (AC20-3) --------------------------------
 
     def _has_files(self) -> bool:
-        store_dir = getattr(self, "_store_dir", None)
-        if store_dir is None or store_dir is _NEVER:
-            return False
         try:
             return any(
                 p.is_file() and p.suffix == ".md" and not _TEMP_RE.match(p.name)
-                for p in store_dir.iterdir()
+                for p in self._store_dir.iterdir()
             )
         except (FileNotFoundError, NotADirectoryError):
             return False
-
-    @staticmethod
-    def _migrate(conn):
-        """The sqlite schema pass, verbatim from the sqlite store
-        (``SqliteReminderStore._migrate``) — the public class's own
-        entry to it, delegated without behavior change (the legacy
-        lifecycle tests drive it through ``ReminderStore.__dict__``).
-        """
-        return SqliteReminderStore._migrate(conn)
-
-    _migrate = staticmethod(_migrate)
 
     def _ensure_store(self) -> None:
         """Run the one-time migration on first use (AC20-3), once per
@@ -305,10 +264,7 @@ class ReminderStore(SqliteReminderStore):
         EMPTY — an established directory never consults or migrates a
         legacy file, so two agents' stores under one home stay
         independent.  Construction stays side-effect-free (spc-248)."""
-        # getattr: an instance whose subclass __init__ was bypassed is
-        # the sqlite implementation's own (the lifecycle pins build one
-        # with ``__new__``); it has no migration concerns.
-        if getattr(self, "_migrated", True) or self._sqlite_mode():
+        if self._migrated:
             return
         self._migrated = True
         if self._has_files():
@@ -316,13 +272,6 @@ class ReminderStore(SqliteReminderStore):
         legacy = self._legacy_path()
         if legacy is not None:
             self._migrate_into(legacy, self._files_dir())
-        elif self._legacy_shape:
-            # A legacy path with no sqlite file and nothing to migrate
-            # is the base store's fresh file: it belongs to the sqlite
-            # implementation for good — every sqlite semantic (the
-            # spc-1075 lifecycle, the _connect seam, cancelled, the
-            # base's side-effect rules) stays verbatim there.
-            self._store_dir = _NEVER
 
     def _migrate_into(self, db: Path, target: Path) -> None:
         """Write one file per legacy row, rename the sqlite file in place.
@@ -353,7 +302,7 @@ class ReminderStore(SqliteReminderStore):
         except sqlite3.Error as exc:
             logger.warning(
                 "reminder migration: %s is not a migratable reminder "
-                "store (%s); leaving it to the sqlite implementation",
+                "store (%s); leaving it untouched",
                 db,
                 exc,
             )
@@ -572,10 +521,9 @@ class ReminderStore(SqliteReminderStore):
 
     # ---- sync core ---------------------------------------------------------
     #
-    # Every method below runs the file implementation in file mode and
-    # defers to the sqlite implementation (``super()``) in legacy mode.
-    # Each starts with _ensure_store (the one-time migration, guarded
-    # per instance) so the first operation is where "first start" runs.
+    # Every method starts with _ensure_store (the one-time migration,
+    # guarded per instance) so the first operation is where "first
+    # start" runs.
 
     def create(self, row: Reminder) -> str:
         """Insert a pending reminder. Returns the assigned ``r<N>`` ID.
@@ -587,8 +535,6 @@ class ReminderStore(SqliteReminderStore):
         as the single sqlite table did.
         """
         self._ensure_store()
-        if self._sqlite_mode():
-            return super().create(row)
         with self._lock():
             next_n = 1
             for path in self._owning_dir().glob("*.md"):
@@ -617,8 +563,6 @@ class ReminderStore(SqliteReminderStore):
         (spc-176): when set, only rows of that platform are due.
         """
         self._ensure_store()
-        if self._sqlite_mode():
-            return super().due(now, statuses, platform)
         statuses = tuple(statuses)
 
         def _due_time(r: Reminder) -> datetime:
@@ -636,8 +580,6 @@ class ReminderStore(SqliteReminderStore):
     def claim(self, reminder_id: str, platform: str | None = None) -> bool:
         """Atomically move one row ``pending`` → ``sending`` (FR17 claim)."""
         self._ensure_store()
-        if self._sqlite_mode():
-            return super().claim(reminder_id, platform)
         filename = f"{reminder_id}.md"
         with self._lock():
             row, reason = self._load_mutating(filename)
@@ -654,9 +596,6 @@ class ReminderStore(SqliteReminderStore):
         """One fire's completion: ``status`` → ``delivered`` and
         ``last_run_at`` = *at* (the schedule store's runtime keys)."""
         self._ensure_store()
-        if self._sqlite_mode():
-            super().mark_delivered(reminder_id, at)
-            return
         filename = f"{reminder_id}.md"
         with self._lock():
             row, reason = self._load_mutating(filename)
@@ -670,9 +609,6 @@ class ReminderStore(SqliteReminderStore):
     def mark_failed_attempt(self, reminder_id: str, error: str) -> None:
         """Record a failed attempt; the row returns to ``pending``."""
         self._ensure_store()
-        if self._sqlite_mode():
-            super().mark_failed_attempt(reminder_id, error)
-            return
         filename = f"{reminder_id}.md"
         with self._lock():
             row, reason = self._load_mutating(filename)
@@ -693,8 +629,6 @@ class ReminderStore(SqliteReminderStore):
         """One failed send with the bounded retry policy (FR18, spc-140;
         spc-157 keeps ``due_at``).  Returns the new status."""
         self._ensure_store()
-        if self._sqlite_mode():
-            return super().due_with_retry(reminder_id, error, next_attempt, max_attempts)
         filename = f"{reminder_id}.md"
         with self._lock():
             row, reason = self._load_mutating(filename)
@@ -731,8 +665,6 @@ class ReminderStore(SqliteReminderStore):
         reviews.)
         """
         self._ensure_store()
-        if self._sqlite_mode():
-            return super().cancel(reminder_id)
         filename = f"{reminder_id}.md"
         with self._lock():
             row, reason = self._load_mutating(filename)
@@ -746,8 +678,6 @@ class ReminderStore(SqliteReminderStore):
     def reset_sending_to_pending(self, platform: str | None = None) -> int:
         """On start, return every ``sending`` row to ``pending`` (FR17/FR22)."""
         self._ensure_store()
-        if self._sqlite_mode():
-            return super().reset_sending_to_pending(platform)
         count = 0
         with self._lock():
             for path in sorted(self._files_dir().glob("*.md"), key=lambda p: p.name):
@@ -768,30 +698,19 @@ class ReminderStore(SqliteReminderStore):
 
     def get(self, reminder_id: str) -> Reminder | None:
         self._ensure_store()
-        if self._sqlite_mode():
-            return super().get(reminder_id)
         return self._load_one(f"{reminder_id}.md")
 
     def count_by_status(self) -> dict[str, int]:
         self._ensure_store()
-        if self._sqlite_mode():
-            return super().count_by_status()
         counts: dict[str, int] = {}
         for r in self._scan():
             counts[r.status] = counts.get(r.status, 0)
         return counts
 
     def _scan(self) -> list[Reminder]:
-        """The valid reminders from one directory scan (file mode) or
-        one sqlite read (legacy mode), ordered as the FR19 list wants."""
+        """The valid reminders from one directory scan, ordered as the
+        FR19 list wants."""
         self._ensure_store()
-        if self._sqlite_mode():
-            with self._connect() as conn:
-                rows = conn.execute(
-                    f"SELECT {', '.join(_COLUMNS)} FROM reminders "
-                    "ORDER BY due_at, id"
-                ).fetchall()
-            return [self._row_to_reminder(r) for r in rows]
         valid: list[Reminder] = []
         with self._lock(exclusive=False):
             try:
@@ -814,10 +733,6 @@ class ReminderStore(SqliteReminderStore):
         return _dc_replace(row, **changes)
 
     # ---- async facades (run the sync core off the event loop) --------------
-    #
-    # Re-declared so every entry point dispatches through the
-    # mode-switching sync core above (the parent's facades would bind
-    # the parent's sync core directly).
 
     async def _scan_async(self) -> list[Reminder]:
         return await asyncio.to_thread(self._scan)

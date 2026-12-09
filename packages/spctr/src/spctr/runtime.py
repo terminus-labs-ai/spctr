@@ -254,8 +254,8 @@ class Runtime:
         """
         from spctr.reminders import (
             DeliveryLoop,
-            ReminderStore,
             ReminderTool,
+            reminder_store_for,
         )
         from zoneinfo import ZoneInfo
 
@@ -272,7 +272,10 @@ class Runtime:
                 "is empty; an IANA timezone is required when reminders are "
                 "enabled."
             )
-        store = ReminderStore(block.resolved_store_path(agent_name))
+        # spc-1154: the selector, not the class — a legacy sqlite
+        # ``store_path`` gets the sqlite implementation, a directory the
+        # FR 39 file store.
+        store = reminder_store_for(block.resolved_store_path(agent_name))
         tz = ZoneInfo(block.timezone)
         tool = ReminderTool(
             store=store,

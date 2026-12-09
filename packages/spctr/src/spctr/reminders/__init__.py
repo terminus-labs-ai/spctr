@@ -13,7 +13,7 @@ channels and the FR18 retry policy; Discord delivery arrives in spc-141.
 from __future__ import annotations
 
 from spctr.reminders.loop import DeliveryLoop
-from spctr.reminders.store import Reminder, ReminderStore
+from spctr.reminders.store import Reminder, ReminderStore, reminder_store_for
 from spctr.reminders.tool import (
     ChannelMatch,
     ReminderOrigin,
@@ -27,4 +27,5 @@ __all__ = [
     "ReminderOrigin",
     "ReminderStore",
     "ReminderTool",
+    "reminder_store_for",
 ]
