@@ -483,7 +483,18 @@ def load_pricing() -> dict:
 
 
 def _tracked_result_dirs(root: Path) -> set[Path] | None:
-    """Top-level run dirs tracked by Git under *root* (``git ls-files``).
+    """Dirs tracked by Git under *root* (``git ls-files``).
+
+    The reported set is a PROTECTION set, not an inventory of run dirs:
+    every directory containing at least one tracked file is reported,
+    including dirs nested below the top level (e.g. the bakeoff
+    publication's ``arms/<arm>/<run-id>/`` dirs, sr2-182 n7). The
+    retention loop treats the set as "never delete", so any nested
+    tracked dir is protected exactly as a top-level one — a re-run under
+    a different run id can never rmtree a committed publication subtree.
+    (The prior shape mapped each tracked file to its immediate parent
+    under *root*, so a tracked file at ``arms/<arm>/<run-id>/x`` reported
+    ``arms/`` and the nested run dirs were deletion-eligible.)
 
     Paths are listed ``--full-name`` (repository-root-relative) so the
     mapping never depends on which view Git happens to print: with an
@@ -570,10 +581,14 @@ def _tracked_result_dirs(root: Path) -> set[Path] | None:
             continue
         rest = name[len(prefix):]
         # "" (a file at the root itself) and "." (the gitlink of a
-        # submodule at *root*) name no dir under *root*; anything else's
-        # first component does.
+        # submodule at *root*) name no dir under *root*; every other
+        # tracked file names its containing dirs under *root* — every
+        # ancestor dir is protection-eligible (the retention loop only
+        # ever rmtree'd top-level dirs, so reporting nested dirs is a
+        # strict protection, never a new deletion target).
         if rest and rest != "." and "/" in rest:
-            dirs.add(root / rest.split("/", 1)[0])
+            for i in range(1, len(rest.split("/"))):
+                dirs.add(root / Path(*rest.split("/")[:i]))
     return dirs
 
 
