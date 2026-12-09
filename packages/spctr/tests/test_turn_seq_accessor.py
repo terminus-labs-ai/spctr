@@ -31,9 +31,11 @@ import re
 import sys
 from pathlib import Path
 from typing import Any, AsyncIterator
+from unittest.mock import MagicMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from discord_resume_support import _seed_resume_doubles  # noqa: E402
 from sr2.protocols.llm import StreamEvent  # noqa: E402
 from spctr.agent import Agent  # noqa: E402
 from spctr.config import AgentConfig, ModelConfig, SpctrConfig  # noqa: E402
@@ -399,3 +401,37 @@ def test_agent_created_session_exposes_the_accessor():
         assert agent.turn_seq == 8
     finally:
         created.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. The shared Discord resume double carries the real accessor pair (spc-1162)
+# ---------------------------------------------------------------------------
+
+
+def test_shared_discord_resume_double_pins_the_turn_seq_pair():
+    """The shared Discord resume double (``_seed_resume_doubles``) pins the
+    accessor pair on BOTH doubles, not just the real classes.
+
+    spc-1160's case row r4 — "seed_turn_seq(n) updates what turn_seq
+    reads" on the created-session double and the facade agent — and the
+    fresh-double initial values were previously checked only by an
+    acceptance driver, so a future edit could make ``seed_turn_seq`` a
+    no-op (mutant M1) or drop the initial ``obj.turn_seq = turn_seq``
+    assignment (mutant M2) and leave the documented suite green. The
+    equality assertions below kill both: a MagicMock child never equals an
+    int, so an unset store fails the assertion.
+    """
+    agent = _seed_resume_doubles(MagicMock())
+    restored = agent.create_session.return_value
+
+    # AC3: the initial values are pinned before any seed call (kills M2).
+    assert agent.turn_seq == 0
+    assert restored.turn_seq == -1
+
+    # AC1: facade agent — a seed updates what turn_seq reads (kills M1).
+    agent.seed_turn_seq(7)
+    assert agent.turn_seq == 7
+
+    # AC2: created-session double — same contract (kills M1).
+    restored.seed_turn_seq(9)
+    assert restored.turn_seq == 9
