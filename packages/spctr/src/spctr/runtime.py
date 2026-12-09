@@ -35,6 +35,39 @@ from spctr.tools.registry import ToolRegistry
 logger = logging.getLogger(__name__)
 
 
+def _sr2_home_git_rev() -> "str | None":
+    """The short git rev of the SR2_HOME clone, or None when there is none.
+
+    The startup fingerprint: which config tree the process actually loaded
+    (spc-1157). Resolves SR2_HOME the same way the config loaders do and
+    records ``git rev-parse --short=12 HEAD`` when that directory is a repo.
+    Absent directory, non-repo, missing git, a failing or slow command (5 s
+    bound) all degrade to no fingerprint — never an exception at startup.
+    """
+    import shutil
+    import subprocess
+
+    try:
+        from spctr.config import resolve_sr2_home
+
+        home = resolve_sr2_home()
+        if not (home / ".git").exists():
+            return None
+        if shutil.which("git") is None:
+            return None
+        proc = subprocess.run(
+            ["git", "-C", str(home), "rev-parse", "--short=12", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode != 0:
+            return None
+        return proc.stdout.strip() or None
+    except Exception:
+        return None
+
+
 def _tool_accepts_workspace_root(class_path: str) -> bool:
     """Return True if the tool class's __init__ accepts a workspace_root kwarg.
 
@@ -182,6 +215,34 @@ class Runtime:
         self._schedules_seq: int = 0
         self._schedules_invalidated: int = 0
         self._schedules_for(config)
+
+        # Startup fingerprint (spc-1157): one line recording what the
+        # schedules/reminders subsystems decided at boot, plus the git rev of
+        # the SR2_HOME clone so "loaded the settled config" is
+        # distinguishable from "loaded a pre-sync config". STARTUP ONLY —
+        # apply_config re-runs _schedules_for/_reminders_for and must not
+        # re-emit this.
+        schedules_path = (
+            config.agent.schedules.resolved_store_path(config.agent.name)
+            if self.schedules_enabled
+            else ""
+        )
+        reminders_path = (
+            config.agent.reminders.resolved_store_path(config.agent.name)
+            if self.reminders_enabled
+            else ""
+        )
+        git_rev = _sr2_home_git_rev()
+        fingerprint = f" sr2_home_git_rev={git_rev}" if git_rev else ""
+        logger.info(
+            "schedules startup: schedules_enabled=%s reminders_enabled=%s "
+            "schedules_store_path=%s reminders_store_path=%s%s",
+            self.schedules_enabled,
+            self.reminders_enabled,
+            schedules_path,
+            reminders_path,
+            fingerprint,
+        )
 
     def _reminders_for(self, config: SpctrConfig) -> None:
         """Register (or skip) the reminder tool per ``agent.reminders``.

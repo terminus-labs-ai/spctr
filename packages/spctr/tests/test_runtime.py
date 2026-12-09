@@ -13,6 +13,7 @@ Covers:
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -739,3 +740,155 @@ class TestSessionIsolation:
         # Histories are independent
         assert session_a.history[0].content[0].text == "Message to A"
         assert session_b.history[0].content[0].text == "Message to B"
+
+
+# ---------------------------------------------------------------------------
+# Startup fingerprint (spc-1157, r5-r8)
+# ---------------------------------------------------------------------------
+
+def _git_short_rev(repo: Any) -> str:
+    """The expected fingerprint: the repo's own short-12 HEAD, same command."""
+    import subprocess
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--short=12", "HEAD"],
+        capture_output=True, text=True, check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_git_repo(path) -> Any:
+    import subprocess
+    path.mkdir(parents=True, exist_ok=True)
+    env = {
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+    }
+    subprocess.run(["git", "init", "-q"], cwd=path, env=env, check=True)
+    (path / "config.yaml").write_text("agent:\n  name: test\n")
+    subprocess.run(["git", "add", "config.yaml"], cwd=path, env=env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "c1"], cwd=path, env=env, check=True)
+    return path
+
+
+def _startup_info_records(caplog) -> list:
+    records = [r for r in caplog.records if r.name == "spctr.runtime"]
+    return [
+        r for r in records
+        if r.levelno == logging.INFO and "schedules startup" in r.getMessage()
+    ]
+
+
+class TestStartupFingerprint:
+    def test_disabled_blocks_record_git_rev_fingerprint(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """r5: both blocks disabled, SR2_HOME a one-commit git repo — one INFO
+        with schedules_enabled=False, reminders_enabled=False and the repo's
+        short-12 HEAD."""
+        from spctr.runtime import Runtime
+
+        home = _init_git_repo(tmp_path / "sr2home")
+        rev = _git_short_rev(home)
+        monkeypatch.setenv("SR2_HOME", str(home))
+
+        with caplog.at_level(logging.INFO, logger="spctr.runtime"):
+            with patch("spctr.live_llm.LiteLLMCallable"):
+                runtime = Runtime(config=_make_config())
+
+        records = _startup_info_records(caplog)
+        assert len(records) == 1
+        msg = records[0].getMessage()
+        assert "schedules_enabled=False" in msg
+        assert "reminders_enabled=False" in msg
+        assert rev in msg
+        # The whole constructed line is a single record.
+        assert len(records[0].getMessage().split("schedules startup")) == 2
+
+    def test_non_git_sr2_home_records_no_fingerprint(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """r6: SR2_HOME an empty non-git directory — same single INFO, no
+        fingerprint value, construction does not raise."""
+        from spctr.runtime import Runtime
+
+        home = tmp_path / "sr2home"
+        home.mkdir()
+        monkeypatch.setenv("SR2_HOME", str(home))
+
+        with caplog.at_level(logging.INFO, logger="spctr.runtime"):
+            with patch("spctr.live_llm.LiteLLMCallable"):
+                runtime = Runtime(config=_make_config())
+
+        records = _startup_info_records(caplog)
+        assert len(records) == 1
+        msg = records[0].getMessage()
+        assert "schedules_enabled=False" in msg
+        assert "reminders_enabled=False" in msg
+        assert "sr2_home_git_rev=" not in msg
+        assert runtime.schedules is None
+
+    def test_enabled_schedules_record_enabled_and_store_path(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """r7: valid enabled agent.schedules block — the startup INFO carries
+        schedules_enabled=True and the store's resolved path string."""
+        from spctr.config import SchedulesConfig
+        from spctr.runtime import Runtime
+
+        # SR2_HOME points at a plain directory: no fingerprint in this row's
+        # assertion, and the store path is explicit so it is SR2_HOME-free.
+        monkeypatch.setenv("SR2_HOME", str(tmp_path / "sr2home"))
+        (tmp_path / "sr2home").mkdir()
+        store_dir = tmp_path / "schedules"
+
+        cfg = _make_config(schedules=SchedulesConfig(
+            enabled=True,
+            timezone="America/Phoenix",
+            store_path=str(store_dir),
+            poll_seconds=999.0,
+        ))
+        with caplog.at_level(logging.INFO, logger="spctr.runtime"):
+            with patch("spctr.live_llm.LiteLLMCallable"):
+                runtime = Runtime(config=cfg)
+
+        records = _startup_info_records(caplog)
+        assert len(records) == 1
+        msg = records[0].getMessage()
+        assert "schedules_enabled=True" in msg
+        assert str(store_dir) in msg
+        assert runtime.schedules is not None
+
+    def test_apply_config_does_not_reemit_startup_info(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """r8: a changed schedules block through apply_config re-seats but the
+        startup INFO stays at exactly one occurrence."""
+        from spctr.config import SchedulesConfig
+        from spctr.runtime import Runtime
+
+        home = tmp_path / "sr2home"
+        home.mkdir()
+        monkeypatch.setenv("SR2_HOME", str(home))
+        store_dir = tmp_path / "schedules"
+        cfg = _make_config(schedules=SchedulesConfig(
+            enabled=True,
+            timezone="America/Phoenix",
+            store_path=str(store_dir),
+            poll_seconds=999.0,
+        ))
+        with caplog.at_level(logging.INFO, logger="spctr.runtime"):
+            with patch("spctr.live_llm.LiteLLMCallable"):
+                runtime = Runtime(config=cfg)
+                reloaded = _make_config(schedules=SchedulesConfig(
+                    enabled=True,
+                    timezone="America/Phoenix",
+                    store_path=str(store_dir),
+                    poll_seconds=1.0,
+                ))
+                runtime.apply_config(reloaded)
+
+        records = _startup_info_records(caplog)
+        assert len(records) == 1
+        # The reload itself still works: the seat moved.
+        assert runtime.schedules is not None
+        assert runtime.schedules.poll_seconds == 1.0

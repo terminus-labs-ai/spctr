@@ -2173,3 +2173,68 @@ async def test_restore_history_rebuilds_image_blocks(tmp_path) -> None:
     assert isinstance(msg.content[0], TextBlock)
     assert isinstance(msg.content[1], ImageBlock)
     assert msg.content[1].data == "aGVsbG8="
+
+
+# ---------------------------------------------------------------------------
+# Schedules silent-start guards (spc-1157, r1/r2)
+# ---------------------------------------------------------------------------
+
+def test_start_schedules_no_handle_logs_info(caplog) -> None:
+    """r1: no schedules handle — exactly one INFO naming the skip, no engine."""
+    from types import SimpleNamespace
+
+    agent = SimpleNamespace(schedules=None)
+    interface = DiscordInterface(config=DiscordConfig(token="test"))
+
+    with caplog.at_level(logging.INFO, logger="spctr.interfaces.discord.interface"):
+        interface._start_schedules(agent)
+
+    records = [
+        r for r in caplog.records if r.name == "spctr.interfaces.discord.interface"
+    ]
+    infos = [
+        r for r in records
+        if r.levelno == logging.INFO
+        and "schedules" in r.getMessage()
+        and "no schedules handle" in r.getMessage()
+    ]
+    assert len(infos) == 1
+    assert interface._schedules_engine is None
+    assert interface._schedules_start_task is None
+
+
+def test_start_schedules_guard_trips_logs_warning(caplog) -> None:
+    """r2: recover_claimed_async sync (guard trips) — one WARNING, no engine."""
+    from types import SimpleNamespace
+
+    def _sync_recover():
+        return []
+
+    store = SimpleNamespace(recover_claimed_async=_sync_recover)
+    agent = SimpleNamespace(
+        schedules=SimpleNamespace(
+            store=store,
+            tool=None,
+            poll_seconds=30.0,
+            tz=None,
+            agent_name="test",
+            command_timeout=600.0,
+            agent_timeout=600.0,
+        )
+    )
+    interface = DiscordInterface(config=DiscordConfig(token="test"))
+
+    with caplog.at_level(logging.INFO, logger="spctr.interfaces.discord.interface"):
+        interface._start_schedules(agent)
+
+    records = [
+        r for r in caplog.records if r.name == "spctr.interfaces.discord.interface"
+    ]
+    warnings = [
+        r for r in records
+        if r.levelno == logging.WARNING
+        and "recover_claimed_async" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert interface._schedules_engine is None
+    assert interface._schedules_start_task is None

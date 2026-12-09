@@ -611,3 +611,108 @@ class TestExpandScheduleTopic:
     def test_invalid_format_string_falls_back_to_literal(self):
         from spctr.interfaces.zulip.interface import _expand_schedule_topic
         assert _expand_schedule_topic("digest-%q") == "digest-%q"
+
+
+# ---------------------------------------------------------------------------
+# Schedules silent-start guards (spc-1157, r3/r4)
+# ---------------------------------------------------------------------------
+
+class TestZulipStartGuards:
+    def test_no_handle_logs_info(self, monkeypatch, tmp_path, caplog):
+        """r3: no schedules handle — exactly one INFO naming the skip, no engine."""
+        from types import SimpleNamespace
+
+        import logging
+
+        from spctr.interfaces.zulip.config import ZulipConfig
+
+        client = _FakeClient()
+        monkeypatch.setattr(
+            "spctr.interfaces.zulip.interface.load_zulip_credentials",
+            lambda path: None,
+        )
+        monkeypatch.setattr(
+            "spctr.interfaces.zulip.interface.ZulipClient",
+            lambda **kw: client,
+        )
+        from spctr.interfaces.zulip.interface import ZulipInterface
+
+        agent = SimpleNamespace(schedules=None)
+        iface = ZulipInterface(
+            ZulipConfig(
+                zuliprc=str(tmp_path / "zuliprc"),
+                users=[8],
+                channels=[42, 7],
+                channel_areas={"42": "", "7": ""},
+            )
+        )
+
+        with caplog.at_level(logging.INFO, logger="spctr.interfaces.zulip.interface"):
+            iface._start_schedules(agent)
+
+        records = [r for r in caplog.records if r.name == "spctr.interfaces.zulip.interface"]
+        infos = [
+            r for r in records
+            if r.levelno == logging.INFO
+            and "schedules" in r.getMessage()
+            and "no schedules handle" in r.getMessage()
+        ]
+        assert len(infos) == 1
+        assert iface._schedules_engine is None
+        assert iface._schedules_start_task is None
+
+    def test_guard_trips_logs_warning(self, monkeypatch, tmp_path, caplog):
+        """r4: recover_claimed_async sync (guard trips) — one WARNING, no engine."""
+        from types import SimpleNamespace
+
+        import logging
+
+        from spctr.interfaces.zulip.config import ZulipConfig
+
+        client = _FakeClient()
+        monkeypatch.setattr(
+            "spctr.interfaces.zulip.interface.load_zulip_credentials",
+            lambda path: None,
+        )
+        monkeypatch.setattr(
+            "spctr.interfaces.zulip.interface.ZulipClient",
+            lambda **kw: client,
+        )
+        from spctr.interfaces.zulip.interface import ZulipInterface
+
+        def _sync_recover():
+            return []
+
+        store = SimpleNamespace(recover_claimed_async=_sync_recover)
+        agent = SimpleNamespace(
+            schedules=SimpleNamespace(
+                store=store,
+                tool=None,
+                poll_seconds=30.0,
+                tz=None,
+                agent_name="test",
+                command_timeout=600.0,
+                agent_timeout=600.0,
+            )
+        )
+        iface = ZulipInterface(
+            ZulipConfig(
+                zuliprc=str(tmp_path / "zuliprc"),
+                users=[8],
+                channels=[42, 7],
+                channel_areas={"42": "", "7": ""},
+            )
+        )
+
+        with caplog.at_level(logging.INFO, logger="spctr.interfaces.zulip.interface"):
+            iface._start_schedules(agent)
+
+        records = [r for r in caplog.records if r.name == "spctr.interfaces.zulip.interface"]
+        warnings = [
+            r for r in records
+            if r.levelno == logging.WARNING
+            and "recover_claimed_async" in r.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert iface._schedules_engine is None
+        assert iface._schedules_start_task is None

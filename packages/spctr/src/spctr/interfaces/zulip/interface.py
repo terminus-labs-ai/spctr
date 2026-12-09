@@ -799,10 +799,18 @@ class ZulipInterface:
         """
         schedules = getattr(agent, "schedules", None)
         if schedules is None:
+            logger.info(
+                "schedules engine not started: agent has no schedules handle "
+                "(config loaded without agent.schedules?)"
+            )
             return
         if not asyncio.iscoroutinefunction(
             getattr(schedules.store, "recover_claimed_async", None)
         ):
+            logger.warning(
+                "schedules engine not started: store.recover_claimed_async is "
+                "missing or not a coroutine function"
+            )
             return
 
         async def send(row: Schedule, content: str) -> None:
