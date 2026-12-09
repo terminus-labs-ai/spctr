@@ -1,15 +1,4 @@
-"""Shared Discord resume double for the Discord test modules (obsidian-nl72).
-
-``test_discord_interface.py``, ``test_discord_auto_thread.py``,
-``test_discord_channel_area.py`` and ``test_discord_tool_line_renderer.py``
-each hand-taught a bare ``MagicMock`` agent the spc-1026 async resume surface;
-the same six lines were copied verbatim five times. This module is the single
-definition. Import it as a plain top-level module, as
-``aiohttp_session_support`` is: ``tests/__init__.py`` puts the tests directory
-on ``sys.path`` via pytest's rootdir-based
-``consider_namespace_packages``/rootdir insertion, and the sibling test modules
-import it the same way.
-"""
+"""Shared Discord resume double for test_discord_interface, test_discord_auto_thread, test_discord_channel_area and test_discord_tool_line_renderer (obsidian-nl72)."""
 from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
