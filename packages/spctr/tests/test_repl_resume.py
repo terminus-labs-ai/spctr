@@ -180,12 +180,10 @@ def _engine_stub() -> MagicMock:
     """
     sr2 = MagicMock()
     sr2.seeded_seq: list[int] = []
-    sr2._seq = -1
     sr2.turn_seq = -1
 
     def _seed(turn_seq: int) -> None:
         sr2.seeded_seq.append(turn_seq)
-        sr2._seq = turn_seq
         sr2.turn_seq = turn_seq
 
     sr2.seed_turn_seq = _seed
@@ -239,14 +237,13 @@ async def _fake_turn(agent, store) -> None:
     adopted key at that turn_seq.
     """
     engine = agent.sr2
-    turn = engine._seq + 1
+    turn = engine.turn_seq + 1
     key = agent.session_id
     ts = BASE + timedelta(minutes=300)
     await store.write_batch([
         _entry(key, turn, 0, _msg("user", "next"), ts),
         _entry(key, turn, 1, _msg("assistant", "done"), ts),
     ])
-    engine._seq = turn
     engine.turn_seq = turn
 
 
