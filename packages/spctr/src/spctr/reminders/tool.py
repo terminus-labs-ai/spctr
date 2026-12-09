@@ -328,19 +328,23 @@ class ReminderTool:
         """
         now = self._now()
         cutoff = _ts(now - FAILED_LIST_WINDOW)
-        with self._store._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM reminders "
-                "WHERE agent = ? AND (status = 'pending' "
-                "       OR (status = 'failed' AND due_at >= ?)) "
-                "ORDER BY due_at, id",
-                (origin.agent, cutoff),
-            ).fetchall()
+        rows = [
+            reminder
+            for reminder in await self._store._scan_async()
+            if reminder.agent == origin.agent
+            and (
+                reminder.status == "pending"
+                or (
+                    reminder.status == "failed"
+                    and _ts(reminder.due_at) >= cutoff
+                )
+            )
+        ]
+        rows.sort(key=lambda r: (r.due_at, r.id))
         if not rows:
             return "No reminders."
         lines = []
-        for r in rows:
-            reminder = self._store._row_to_reminder(r)
+        for reminder in rows:
             text = reminder.text
             if len(text) > LIST_TEXT_LIMIT:
                 text = text[: LIST_TEXT_LIMIT - 1] + "…"

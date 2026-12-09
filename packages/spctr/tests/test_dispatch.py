@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import _surviving_pids
+from tests.conftest import _new_cleanup_token, _surviving_pids
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -323,14 +323,21 @@ def test_dispatch_e2e_timeout_leaves_no_surviving_children(tmp_path):
     The agent is told to write a marker file (its own cwd) before starting
     a long sleep; the marker proves the command really was running when the
     timeout fired, and the /proc scan proves nothing from it survived.
+
+    spc-1081: the survival check keys on a per-run unguessable token —
+    the sleep DURATION itself, numeric so it survives the exec'd
+    sleeper's argv — not on a shared literal an unrelated host process
+    (a sibling suite running this same test) could carry. Sync test,
+    so this polls the marker scan itself rather than the async helper.
     """
     home, agents = _write_isolated_home(tmp_path, template=_TIMEOUT_CONFIG_TEMPLATE)
     env = _child_env(home)
     marker = tmp_path / "started.txt"
+    token = _new_cleanup_token()
     prompt = (
         "Use the terminal tool to run EXACTLY this one command "
         "(a single terminal tool call):\n"
-        f"echo started > {marker} && sleep 39.7\n"
+        f"echo started > {marker} && sleep {token}\n"
         "Wait for it to finish; do not stop early."
     )
 
@@ -349,7 +356,14 @@ def test_dispatch_e2e_timeout_leaves_no_surviving_children(tmp_path):
     envelope = json.loads(proc.stdout)
     assert envelope["status"] == "timeout"
     assert marker.exists(), "terminal command never started; test is a no-op"
-    assert _surviving_pids("39.7") == []
+    # Bounded poll (same window the async helper uses): a killed group the
+    # kernel has not finished reaping must not fail the run.
+    deadline = time.monotonic() + 5.0
+    survivors = _surviving_pids(token)
+    while survivors and time.monotonic() < deadline:
+        time.sleep(0.05)
+        survivors = _surviving_pids(token)
+    assert survivors == []
 
 
 def test_dispatch_prompt_and_prompt_file_are_mutually_exclusive(tmp_path):
@@ -367,3 +381,26 @@ def test_dispatch_prompt_and_prompt_file_are_mutually_exclusive(tmp_path):
     )
     assert proc.returncode != 0
     assert "mutually exclusive" in proc.stderr
+
+
+def test_dispatch_log_file_env_override(tmp_path, monkeypatch):
+    from spctr.dispatch import _dispatch_log_file
+
+    monkeypatch.setenv("SPCTR_DISPATCH_LOG", str(tmp_path / "custom" / "dispatch.log"))
+    assert _dispatch_log_file() == tmp_path / "custom" / "dispatch.log"
+
+
+def test_dispatch_log_file_read_only_home_falls_back_to_temp(
+    tmp_path, monkeypatch
+):
+    """spc-1153: a read-only home must not crash the dispatch at startup."""
+    from spctr.dispatch import _dispatch_log_file
+
+    ro_home = tmp_path / "ro-home"
+    ro_home.mkdir()
+    (ro_home / ".spctr").write_text("")  # mkdir(parents) will fail: file exists
+    monkeypatch.setenv("HOME", str(ro_home))
+    monkeypatch.delenv("SPCTR_DISPATCH_LOG", raising=False)
+
+    log = _dispatch_log_file()
+    assert log.parent.exists()

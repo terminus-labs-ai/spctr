@@ -52,25 +52,41 @@ CONTINUITY_MEASURE_LATENCY=1 PYTHONPATH=src python -m evals.continuity.runner
 ## Published run
 
 Run id:
-`46db4b826a2f64a993bf4a1431360b6f32b2a31e55556227898e81deb4e2f32a+5154f3b6233078493e1a2fca1451d5b9601acb5a`
+`632a16c6f04533b8afec389c569d5515c3256794+87e75fcb838af14ef35a3a8cbc1d9c5e3f1f286617007163a7e311043e837712`
 
-The run id names the publishing checkout's tree hashes
-(`<corpus-tree-sha>+<sr2-tree-sha>`), so this committed directory name
-reproduces byte for byte only from that checkout; at other commits (or a
-dirty worktree) `run_id()` yields a different directory name. The
-*metrics* are reproducible from any checkout at the same inputs: re-run
-from an identical checkout and `metrics.json` matches the table below
-byte for byte.
-
-Two consecutive publications produced byte-identical `metrics.json`
-(sha256 `a79376c496c5a84afe96d17e9b328a53ac7474ce8c697e79607aed6b3adc19db`);
+This run was generated from the committed source checkpoint
+`632a16c6f04533b8afec389c569d5515c3256794` on this branch — the commit
+containing the `cost()` correction that prices both token buckets at
+`usd_per_mtok_input` — with the reproduction commands above run against
+external output roots outside the repo (verified offline:
+`TIKTOKEN_CACHE_DIR` pointed at a pre-seeded local tokenizer cache, no
+network endpoints configured, `CONTINUITY_MEASURE_LATENCY` unset). Two
+consecutive publications produced byte-identical `metrics.json`
+(sha256 `a906289e45bd23b0be430892458f09590722c30eb09ebf813b60ef7655fd6d93`,
+observations.jsonl sha256
+`c39f4cebe19f179058557f5f73cf2ae700aaa694d6dc8b3a11edadf74bd6e5b9`);
 exactly one run directory is retained (retention constant
 `_PUBLISHED_RUN_RETENTION = 1`). Git-tracked run directories are never
 removed by retention, so a local re-run under a different run id cannot
 delete this committed directory; if Git is unavailable the retention
 step removes nothing and logs a warning.
 
-### Raw per-scenario numbers (70 observations = 11 single-turn scenarios
+The publication root `evals/continuity/results/` is gitignored (sr2-187):
+while the root holds a tracked sibling, Git lists each new untracked run
+dir individually (`?? <run-id>/`), so local run churn used to dirty
+whole-tree porcelain cleanliness gates. Ignoring the root keeps the tree
+clean; committed publications such as the one above remain tracked
+(gitignore never untracks), and a republish must add them explicitly
+with `git add -f evals/continuity/results/<run-id>/`. The sr2-186
+run-id probe's exclusion of the publication root stays module code,
+unchanged.
+
+For comparison, the same corpus replayed at the previous source state
+(pricing background tokens at the output rate) produced observations
+byte-identical to this run and a `metrics.json` differing only in
+`cost`: 0.14826 → 0.03312 USD.
+
+### Raw per-scenario numbers (65 observations = 11 single-turn scenarios
 × 5 runs = 55, plus the cage-composition fixture's 5 runs × 2 retrieval
 turns = 10, plus the FR40 reference turn's 5 runs = 5)
 
@@ -107,7 +123,7 @@ filler). Every observation states the current gold value, so
 | hallucination | 0 |
 | prompt_background_tokens.prompt | 1445 |
 | prompt_background_tokens.background | 9595 |
-| cost | 0.14826 USD (pinned: 3.0 $/MTok input, 15.0 $/MTok output, claude-sonnet-4-5) |
+| cost | 0.03312 USD = (1445 prompt + 9595 background) × 3.0 $/MTok ÷ 1e6 (pinned: 3.0 $/MTok input, 15.0 $/MTok output, claude-sonnet-4-5; both buckets are compiled-request input and price at the input rate) |
 | latency.median | 0.02 s (pinned) |
 | latency.p95 | 0.03 s (pinned) |
 
@@ -185,10 +201,10 @@ selecting work the tie-breaker exists to compare.
 For refresh context, the `latency.json` committed with this run (scored
 runs 2–5, run 1 discarded as warm-up) measured:
 
-- measured median: **0.000421 s**
-- measured p95: **0.001123 s**
+- measured median: **0.000417 s**
+- measured p95: **0.001126 s**
 
-The pinned median is ~47× the measured median (0.02 / 0.000421) and the
-pinned p95 is ~27× the measured p95 (0.03 / 0.001123); they document the
+The pinned median is ~48× the measured median (0.02 / 0.000417) and the
+pinned p95 is ~27× the measured p95 (0.03 / 0.001126); they document the
 metric shape, not this checkout's wall clock. Read the live figures
 from the run dir's `latency.json` instead.

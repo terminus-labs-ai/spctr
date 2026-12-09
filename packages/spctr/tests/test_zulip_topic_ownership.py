@@ -3,11 +3,21 @@
 Two fake agents (EDI user_id 101, Miranda user_id 102) drive the real
 ``ZulipInterface`` one message at a time — no concurrency harness: events
 are awaited sequentially, alternating instances. Both fakes share ONE
-test-owned per-topic message list, so the opener fetch sees the same
-first message for every bot; ``get_topic_opener`` calls are counted and
-the opener path can be made to fail. Fakes record Session probes
+test-owned per-topic message list, so the seed fetch sees the same topic
+history for every bot; seed fetches are counted into ``opener_calls`` and
+the seed path can be made to fail. Fakes record Session probes
 (``create_session``), model turns (``stream_message``) and replies so a
 drop can be asserted as zero Session and zero runtime work.
+
+spc-1137 (FR 38): an unrecorded topic is seeded from its newest
+``owner_window`` messages — the most recent BOT mention in that window —
+not from the opener alone; no bot mention in the window records
+``unowned``, and a failed fetch records nothing. The fake answers the seed
+as the bounded history read (rows r1, r3, r5 and r10 pin the window over
+the opener-only, the opener-plus-human-window and opener-only histories),
+and ``test_topic_opener_lookup_through_real_client`` pins the new fetch's
+wire shape against a loopback server. The live rule — a later bot mention
+moves the owner, a human mention never does — is unchanged.
 
 Identities: human Diego user_id 5; bots 101 (EDI) and 102 (Miranda).
 """
@@ -97,8 +107,21 @@ class _FakeAgent:
 
 class _FakeClient:
     """Per-interface transport; every instance reads ONE shared topics map
-    (keyed ``(channel_id, topic)``), so the opener fetch returns the same
-    first message whichever bot asks."""
+    (keyed ``(channel_id, topic)``), so the seed fetch answers the same
+    topic for every bot.
+
+    spc-1137 (FR 38) moved the seed of an unrecorded topic from the opener
+    to the topic's newest ``owner_window`` messages. The seed is therefore
+    the BOUNDED window read ``get_topic_window(num_before=...)`` — spelled
+    to mirror the real client's ``get_topic_messages`` keyword, so one
+    client signature serves both the fake side and the real-client row
+    below. This fake counts it into ``opener_calls``, fails it on
+    ``opener_fails`` and answers with the topic's newest ``num_before``
+    messages; the unbounded history read stays the Session's cold-topic
+    probe, answered (empty) exactly as before. The opener read keeps its
+    single-first-message shape: the seed no longer uses it, and its shape
+    stays pinned at the client seam below.
+    """
 
     def __init__(self, topics: dict, *, opener_fails: bool = False) -> None:
         self._topics = topics
@@ -113,14 +136,34 @@ class _FakeClient:
     async def get_events(self, queue_id: str, last_event_id: int) -> dict:
         return {"events": []}
 
-    async def get_topic_opener(self, channel_id: int, topic: str) -> dict:
+    async def get_topic_opener(self, channel_id: int, topic: str,
+                               **query: Any) -> dict:
         self.opener_calls.append((channel_id, topic))
         if self._opener_fails:
-            raise ZulipTransportError("synthetic opener failure")
+            raise ZulipTransportError("synthetic seed failure")
         messages = self._topics.get((channel_id, topic)) or []
         return {"messages": messages[:1]}
 
-    async def get_topic_messages(self, channel_id: int, topic: str) -> dict:
+    async def get_topic_window(
+            self, channel_id: int, topic: str, *, num_before: int) -> dict:
+        # The seed's window read (FR 38): counted, failed and answered like
+        # the opener read — newest-``num_before`` entries of the topic.
+        # Spelled ``num_before`` to mirror the real ``ZulipClient``'s
+        # ``get_topic_messages`` keyword, so ONE client signature satisfies
+        # this fake side and the real-client row
+        # (test_owner_seed_window_through_real_client) together.
+        key = (channel_id, topic)
+        self.opener_calls.append(key)
+        if self._opener_fails:
+            raise ZulipTransportError("synthetic seed failure")
+        messages = list(self._topics.get(key) or [])
+        if isinstance(num_before, int):
+            messages = messages[-num_before:] if num_before > 0 else []
+        return {"messages": messages}
+
+    async def get_topic_messages(self, channel_id: int, topic: str,
+                                 **query: Any) -> dict:
+        # The Session's cold-topic history probe — unchanged.
         self.history_calls.append((channel_id, topic))
         return {"messages": []}
 
@@ -150,12 +193,13 @@ def _msg(content: str, sender: int = DIEGO_ID,
 
 
 def _iface(name: str, user_id: int, client: _FakeClient,
-           *, mention_only: bool = False, routing: bool = True):
+           *, mention_only: bool = False, routing: bool = True,
+           **config_over: Any):
     """One real ``ZulipInterface`` bound to a fake agent and transport."""
     config = ZulipConfig(
         zuliprc="/unused.zuliprc", api_url="http://zulip.test",
         users=[DIEGO_ID], mention_only=mention_only,
-        topic_owner_routing=routing, edit_stream_interval=0,
+        topic_owner_routing=routing, edit_stream_interval=0, **config_over,
     )
     iface = ZulipInterface(config)
     agent = _FakeAgent(name)
@@ -250,9 +294,18 @@ async def test_r2_self_recorded_topic_exempts_mention_only_other_drops():
 
 
 async def test_r3_untagged_opener_unowned_for_both_no_followup_claim():
+    """FR 38 seed: the window's most recent mention is a HUMAN one, which
+    decides nothing — only a bot mention is owner material. A follow-up
+    never re-records, and the cached value (``unowned`` included) costs one
+    fetch each."""
     opener = _msg("anyone here?")
     follow_up = _msg("still nobody")
-    topics = {_key(): [opener]}
+    # AFTER the opener, in the same window: a HUMAN mention. Under spc-1131
+    # only the opener was read, so this message decided nothing; under
+    # spc-1137 the newest mention in the window decides, and a human's
+    # mentions nothing — the seed stays ``unowned`` for both bots.
+    late_human = _msg("@**Diego** heads up")
+    topics = {_key(): [opener, late_human]}
     edi, ea, mir, ma = _pair(topics)
 
     await edi._handle_message(opener, reload=False)
@@ -327,21 +380,23 @@ async def test_r4_handover_and_reclaim_sequence():
 
 
 # ---------------------------------------------------------------------------
-# r5 — opener mentioning a human (not a bot): both record other, both drop
+# r5 — opener mentioning a human (not a bot): no bot mention in the window,
+# so both seed unowned (FR 38) and each admits per its own config
 # ---------------------------------------------------------------------------
 
 
-async def test_r5_human_mentioned_opener_records_other_for_both():
+async def test_r5_human_mentioned_opener_seeds_unowned_for_both():
     opener = _msg("@**Diego** heads up")
     topics = {_key(): [opener]}
     edi, ea, mir, ma = _pair(topics)
 
     await edi._handle_message(opener, reload=False)
     await mir._handle_message(opener, reload=False)
-    assert edi._topic_owners[_key()] is TopicOwner.OTHER
-    assert mir._topic_owners[_key()] is TopicOwner.OTHER
-    assert ea.turns == [] and ma.turns == []
-    assert edi._client.sends == [] and mir._client.sends == []
+    assert edi._topic_owners[_key()] is TopicOwner.UNOWNED
+    assert mir._topic_owners[_key()] is TopicOwner.UNOWNED
+    assert ea.turns == []                      # EDI is mention-only
+    assert ma.turns == ["@**Diego** heads up"]  # Miranda admits untagged
+    assert edi._client.sends == []
 
 
 # ---------------------------------------------------------------------------
@@ -707,10 +762,9 @@ async def test_unowned_topic_later_self_mention_claims_via_dispatch():
 
 
 async def test_human_opener_topic_reclaim_via_dispatch():
-    """Topic whose opener mentioned a human (recorded OTHER) through
-    ``_dispatch``: a later message mentioning this bot re-claims the
-    topic — SELF again, its own turns admitted, the other bot back to
-    dropping."""
+    """Topic whose opener mentioned a human (seeded UNOWNED, FR 38) through
+    ``_dispatch``: a later message mentioning this bot claims the
+    topic — SELF, its own turns admitted, the other bot dropping."""
     opener = _msg("@**Diego** heads up")
     reclaim = _msg("@**EDI** actually you")
     followup = _msg("follow-up")
@@ -720,9 +774,9 @@ async def test_human_opener_topic_reclaim_via_dispatch():
     edi._dispatch(opener, set(), edi._config)
     mir._dispatch(opener, set(), mir._config)
     await _settle(edi, mir)
-    # A human mention in the opener records OTHER for every bot.
-    assert edi._topic_owners[_key()] is TopicOwner.OTHER
-    assert mir._topic_owners[_key()] is TopicOwner.OTHER
+    # A human mention is no bot mention: both seed UNOWNED (FR 38).
+    assert edi._topic_owners[_key()] is TopicOwner.UNOWNED
+    assert mir._topic_owners[_key()] is TopicOwner.UNOWNED
     assert ea.turns == [] and ma.turns == []
     assert edi._client.sends == [] and mir._client.sends == []
 
@@ -829,7 +883,9 @@ async def zulip_endpoint():
         })
         return web.json_response({
             "messages": [
-                {"id": 1, "sender_id": DIEGO_ID, "content": "the opener"}
+                {"id": 1, "sender_id": DIEGO_ID, "content": "the opener"},
+                {"id": 2, "sender_id": DIEGO_ID,
+                 "content": "@**EDI** can you take this"},
             ],
             "result": "success", "msg": "",
         })
@@ -892,6 +948,47 @@ async def test_topic_opener_lookup_through_real_client(zulip_endpoint):
     assert opener == {"id": 1, "sender_id": DIEGO_ID, "content": "the opener"}
 
 
+async def test_owner_seed_window_through_real_client(zulip_endpoint):
+    """spc-1137 (FR 38), real producer: the seed rule consumes a REAL
+    ``ZulipClient`` window answer — unwrapping its ``messages`` array and
+    its failure boundary — rather than a hand-shaped fake, and the fetch it
+    issues is a bounded newest-first window, not the opener read.
+
+    The fixture's endpoint answers every ``GET /messages`` with the opener
+    (no mention) plus a newer message mentioning EDI. The opener alone —
+    what ``test_topic_opener_lookup_through_real_client`` above reads from
+    the same answer — seeds ``unowned``; recording OTHER therefore proves
+    the newest-mention window was read, unwrapped and decided. The opener
+    read's own ``anchor: oldest`` shape stays pinned by
+    ``test_client_get_topic_opener_wire_shape``."""
+    url, requests = zulip_endpoint
+    client = ZulipClient(
+        credentials=ZulipCredentials(
+            email="b@test.local", api_key="k", site="https://x.invalid"),
+        config=ZulipConfig(zuliprc="/x", api_url=url, users=[],
+                           topic_owner_routing=True),
+    )
+    iface, _agent = _iface(MIRANDA_NAME, MIRANDA_ID, client)
+    try:
+        dropped = await iface._dropped_by_owner(CHANNEL, TOPIC, "untagged")
+    finally:
+        await client.aclose()
+    assert iface._topic_owners[(CHANNEL, TOPIC)] is TopicOwner.OTHER
+    assert dropped is True
+    assert len(requests) == 1, f"one bounded seed fetch: {requests!r}"
+    query = requests[0]["query"]
+    # Same wire shape as the real client's newest-first window read: the
+    # seed fetches the topic's newest window — ``num_before`` messages back
+    # from the newest — never the opener read's ``anchor: oldest``.
+    assert query["anchor"] == "newest", (
+        f"the seed fetches the topic's newest window, not its opener: "
+        f"{query!r}")
+    assert query["num_before"] == str(
+        ZulipConfig(zuliprc="/x").owner_window), (
+        f"the seed window is bounded by the configured owner_window: "
+        f"{query!r}")
+
+
 # ---------------------------------------------------------------------------
 # spc-1084 — the !stop fast path races the queued first message for the
 # same unrecorded topic. The opener fetch must run exactly once per topic
@@ -902,23 +999,27 @@ async def test_topic_opener_lookup_through_real_client(zulip_endpoint):
 
 
 class _DelayedClient(_FakeClient):
-    """_FakeClient whose opener fetch holds for ``delay`` seconds, so a
-    concurrent caller is guaranteed to arrive while the fetch is in
-    flight (equal-latency race: both callers see the topic unrecorded)."""
+    """_FakeClient whose SEED fetch holds for ``delay`` seconds, so a
+    concurrent caller is guaranteed to arrive while the fetch is in flight
+    (equal-latency race: both callers see the topic unrecorded). The seed
+    may be expressed by either topic read (spc-1137), so both hold."""
 
     def __init__(self, topics: dict, *, delay: float = 0.03,
                  **kwargs: Any) -> None:
         super().__init__(topics, **kwargs)
         self._delay = delay
 
-    async def get_topic_opener(self, channel_id: int, topic: str) -> dict:
-        self.opener_calls.append((channel_id, topic))
+    async def get_topic_opener(self, channel_id: int, topic: str,
+                               **query: Any) -> dict:
         if self._delay:
             await asyncio.sleep(self._delay)
-        if self._opener_fails:
-            raise ZulipTransportError("synthetic opener failure")
-        messages = self._topics.get((channel_id, topic)) or []
-        return {"messages": messages[:1]}
+        return await super().get_topic_opener(channel_id, topic, **query)
+
+    async def get_topic_window(self, channel_id: int, topic: str, *,
+                               num_before: int) -> dict:
+        if self._delay:
+            await asyncio.sleep(self._delay)
+        return await super().get_topic_window(channel_id, topic, num_before=num_before)
 
 
 async def test_ac1_concurrent_stop_shares_single_opener_fetch():
@@ -992,7 +1093,7 @@ async def test_ac2_opener_class_recorded_once_and_claim_overrides():
     recorded exactly once (not overwritten by either caller), the !stop is
     dropped silently (no reply), and a later self-mention still claims the
     topic without a second opener fetch."""
-    opener = _msg("@**Diego** help")
+    opener = _msg("@**Miranda** help")  # FR 38: the window's bot mention seeds OTHER
     topics = {_key(): [opener]}
     client = _DelayedClient(topics)
     edi, ea = _iface(EDI_NAME, EDI_ID, client)

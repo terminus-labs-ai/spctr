@@ -970,21 +970,52 @@ def test_r14_cost_uses_pinned_pricing_table_without_network(tmp_path):
     assert crunner.load_pricing() == pricing, (
         "R14: load_pricing() must return the pinned pricing.json contents"
     )
-    # cost == tokens × pinned price table.
-    expected = (
-        1000 * float(pricing["usd_per_mtok_input"]) / 1e6
-        + 500 * float(pricing["usd_per_mtok_output"]) / 1e6
-    )
+    # cost == tokens × pinned price table. Both buckets are compiled-request
+    # input and price at usd_per_mtok_input (explicit arithmetic oracle).
+    expected = (1000 + 500) * float(pricing["usd_per_mtok_input"]) / 1e6
     assert abs(crunner.cost(1000, 500, pricing) - expected) < 1e-12, (
-        f"R14: cost(1000, 500, pricing) must equal {expected!r} (per-bucket pinned prices / 1e6)"
+        f"R14: cost(1000, 500, pricing) must equal {expected!r} (both buckets at the pinned input price / 1e6)"
     )
     assert crunner.cost(0, 0, pricing) == 0.0
+    # COST2: local unequal-rate table — every nonzero bucket uses the input
+    # price, and changing only the output price changes no cost.
+    local_pricing = {"usd_per_mtok_input": 2.0, "usd_per_mtok_output": 40.0}
+    assert abs(crunner.cost(700, 0, local_pricing) - 700 * 2.0 / 1e6) < 1e-12, (
+        "R14: prompt-only counts must price at usd_per_mtok_input"
+    )
+    assert abs(crunner.cost(0, 300, local_pricing) - 300 * 2.0 / 1e6) < 1e-12, (
+        "R14: background counts are model input and must price at usd_per_mtok_input"
+    )
+    assert abs(crunner.cost(700, 300, local_pricing) - 1000 * 2.0 / 1e6) < 1e-12, (
+        "R14: mixed counts must sum and price at usd_per_mtok_input"
+    )
+    assert crunner.cost(0, 0, local_pricing) == 0.0, (
+        "R14: zero/zero counts must cost zero"
+    )
+    output_only = dict(local_pricing, usd_per_mtok_output=80.0)
+    assert crunner.cost(700, 0, output_only) == crunner.cost(700, 0, local_pricing), (
+        "R14: changing only the output price must not change prompt-only cost"
+    )
+    assert crunner.cost(0, 300, output_only) == crunner.cost(0, 300, local_pricing), (
+        "R14: changing only the output price must not change background cost"
+    )
+    assert crunner.cost(700, 300, output_only) == crunner.cost(700, 300, local_pricing), (
+        "R14: changing only the output price must not change mixed cost"
+    )
     # Network-disabled full run still produces a cost (no network at run time).
     run_dir = _run_under_network_block(tmp_path)
     metrics = json.loads((run_dir / "metrics.json").read_text())
     cost_val = metrics["cost"]
     assert isinstance(cost_val, (int, float)) and not isinstance(cost_val, bool)
     assert cost_val > 0.0, "R14: cost aggregate must be positive after a network-disabled run"
+    totals = metrics["prompt_background_tokens"]
+    expected_run_cost = (
+        (int(totals["prompt"]) + int(totals["background"]))
+        * float(pricing["usd_per_mtok_input"]) / 1e6
+    )
+    assert abs(cost_val - expected_run_cost) < 1e-12, (
+        f"R14: returned metrics cost must equal (prompt + background) × pinned input price / 1e6 = {expected_run_cost!r}, got {cost_val!r}"
+    )
 
 
 # ===========================================================================

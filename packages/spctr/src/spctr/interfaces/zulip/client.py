@@ -278,14 +278,16 @@ class ZulipClient:
         ]
 
     async def get_topic_messages(
-        self, channel_id: int, topic: str
+        self, channel_id: int, topic: str, *, num_before: int = 100
     ) -> dict[str, Any]:
         """Fetch one topic's history (GET /api/v1/messages).
 
         The narrow is JSON-encoded per the construct-narrow contract: a
         ``channel`` operator with the integer channel ID and a ``topic``
         operator with the exact topic string. The answer's ``messages``
-        key holds the protocol message list.
+        key holds the protocol message list. ``num_before`` bounds the
+        read from the newest anchor (the cold-topic restore, FR 37,
+        carries its configured ``history_restore_limit``).
         """
         return await self._request(
             "GET",
@@ -293,10 +295,17 @@ class ZulipClient:
             query={
                 "narrow": json.dumps(self._topic_narrow(channel_id, topic)),
                 "anchor": "newest",
-                "num_before": 100,
+                "num_before": num_before,
                 "num_after": 0,
             },
         )
+
+    async def get_topic_window(
+        self, channel_id: int, topic: str, *, num_before: int
+    ) -> dict[str, Any]:
+        """The owner seed's read (FR 38): the topic's newest ``num_before``
+        messages, the same request as :meth:`get_topic_messages`."""
+        return await self.get_topic_messages(channel_id, topic, num_before=num_before)
 
     async def get_topic_opener(
         self, channel_id: int, topic: str
@@ -316,6 +325,45 @@ class ZulipClient:
                 "anchor": "oldest",
                 "num_before": 0,
                 "num_after": 1,
+            },
+        )
+
+    async def get_message(self, message_id: int) -> dict[str, Any]:
+        """Fetch one message by id (GET /api/v1/messages/{message_id}) and
+        return the protocol message itself (the answer's ``message`` key).
+
+        The wake-anchor read (spc-1136, FR 36): fetched whatever stream it
+        lives in; admission decides downstream.
+        """
+        answer = await self._request("GET", f"/messages/{int(message_id)}")
+        message = answer.get("message")
+        if not isinstance(message, dict):
+            raise ZulipTransportError(
+                f"GET /messages/{int(message_id)} answered no message"
+            )
+        return message
+
+    async def get_messages(
+        self, *, anchor: int, num_after: int, stream_id: int | None = None
+    ) -> dict[str, Any]:
+        """Fetch up to ``num_after`` messages newer than ``anchor``
+        (GET /api/v1/messages), in one channel when ``stream_id`` is given,
+        otherwise in every channel the account sees (spc-1136, FR 36).
+        The answer's ``messages`` key holds the protocol message list.
+        """
+        narrow = (
+            [] if stream_id is None
+            else [{"operator": "channel", "operand": stream_id}]
+        )
+        return await self._request(
+            "GET",
+            "/messages",
+            query={
+                "narrow": json.dumps(narrow),
+                "anchor": anchor,
+                "num_before": 0,
+                "num_after": num_after,
+                "include_anchor": "false",
             },
         )
 

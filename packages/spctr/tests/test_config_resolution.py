@@ -61,7 +61,7 @@ class TestResolveSr2Home:
 
 
 # ---------------------------------------------------------------------------
-# RemindersConfig.resolved_store_path — SR2_HOME-rooted default (spc-160)
+# RemindersConfig.resolved_store_path — SR2_HOME-rooted default (spc-160, FR 39 layout spc-1138)
 # ---------------------------------------------------------------------------
 
 class TestRemindersStorePathResolution:
@@ -77,7 +77,7 @@ class TestRemindersStorePathResolution:
         monkeypatch.setenv("SR2_HOME", str(home))
         path = Path(RemindersConfig(enabled=True).resolved_store_path("miranda"))
         assert path == (
-            resolve_sr2_home() / "state" / "miranda" / "reminders.sqlite"
+            resolve_sr2_home() / "reminders" / "miranda"
         )
 
     def test_default_tracks_sr2_home_changes(self, monkeypatch, tmp_path):
@@ -86,12 +86,12 @@ class TestRemindersStorePathResolution:
         monkeypatch.setenv("SR2_HOME", str(first))
         assert (
             Path(RemindersConfig(enabled=True).resolved_store_path("miranda"))
-            == resolve_sr2_home() / "state" / "miranda" / "reminders.sqlite"
+            == resolve_sr2_home() / "reminders" / "miranda"
         )
         second = tmp_path / "second"
         monkeypatch.setenv("SR2_HOME", str(second))
         path = Path(RemindersConfig(enabled=True).resolved_store_path("miranda"))
-        assert path == resolve_sr2_home() / "state" / "miranda" / "reminders.sqlite"
+        assert path == resolve_sr2_home() / "reminders" / "miranda"
         assert path.is_relative_to(second.resolve())
 
     def test_agent_name_interpolated_into_default(self, monkeypatch, tmp_path):
@@ -99,18 +99,17 @@ class TestRemindersStorePathResolution:
         monkeypatch.setenv("SR2_HOME", str(tmp_path / "home"))
         path = Path(RemindersConfig(enabled=True).resolved_store_path("other-bot"))
         assert path == (
-            resolve_sr2_home() / "state" / "other-bot" / "reminders.sqlite"
+            resolve_sr2_home() / "reminders" / "other-bot"
         )
 
-    def test_default_without_sr2_home_env_is_tilde_sr2_state(self, monkeypatch):
-        """AC2: SR2_HOME unset — default is ~/.sr2/state/<agent>/reminders.sqlite."""
+    def test_default_without_sr2_home_env_is_tilde_sr2_reminders(self, monkeypatch):
+        """AC2: SR2_HOME unset — default is ~/.sr2/reminders/<agent> (FR 39)."""
         monkeypatch.delenv("SR2_HOME", raising=False)
         path = Path(RemindersConfig(enabled=True).resolved_store_path("miranda"))
         expected = (
             Path("~/.sr2").expanduser().resolve()
-            / "state"
+            / "reminders"
             / "miranda"
-            / "reminders.sqlite"
         )
         assert path == expected
 
@@ -149,10 +148,8 @@ class TestRemindersStorePathResolution:
         home = tmp_path / "sr2_home"
         monkeypatch.setenv("SR2_HOME", str(home))
         path = Path(RemindersConfig(enabled=True).resolved_store_path("miranda"))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
+        path.mkdir(parents=True, exist_ok=True)
         assert path.resolve().is_relative_to(home.resolve())
-        assert path.read_bytes() == b""
 
     def test_enabled_config_needs_no_store_path_for_wiring(self, monkeypatch, tmp_path):
         """AC1: enabled=True is constructible with empty store_path (spc-138 regression)."""

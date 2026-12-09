@@ -82,6 +82,10 @@ class ModelConfig(BaseModel):
     stream_retries: int = Field(default=2, ge=0)
     # Wait before retry k is this * 2**(k-1) seconds.
     stream_retry_backoff_seconds: float = Field(default=2.0, ge=0)
+    # spc-1149: the model accepts image content parts (vision). When True,
+    # chat interfaces pass image attachments as base64 image_url parts
+    # instead of naming them in the prompt text only.
+    vision: bool = False
 
 
 class McpServerConfig(BaseModel):
@@ -119,10 +123,11 @@ class RemindersConfig(BaseModel):
         enabled: Register the tool and start the delivery loop.
         timezone: IANA zone; ``at`` times and all rendered times use it.
             Required (nonempty) when enabled.
-        store_path: SQLite file for this agent's reminders. Defaults to
-            ``$SR2_HOME/state/{agent}/reminders.sqlite`` (SR2_HOME
-            defaulting to ``~/.sr2``) — the interface substitutes
-            ``{agent}`` with the agent name at wiring time.
+        store_path: Directory for this agent's reminder files (one
+            ``<id>.md`` per reminder, FR 39). Defaults to
+            ``$SR2_HOME/reminders/{agent}`` (SR2_HOME defaulting to
+            ``~/.sr2``) — the interface substitutes ``{agent}`` with the
+            agent name at wiring time.
         poll_seconds: Delivery loop poll interval.
         zulip_topic: Topic reminders are posted to on Zulip (FR9).
     """
@@ -137,13 +142,16 @@ class RemindersConfig(BaseModel):
         """Store path with ``{agent}`` substituted, then expanded.
 
         An empty ``store_path`` resolves under the active SR2_HOME
-        (spc-160): ``$SR2_HOME/state/<agent_name>/reminders.sqlite``.
+        (spc-160) to the FR 39 layout ``$SR2_HOME/reminders/<agent_name>``;
+        the store migrates a pre-spc-1138
+        ``$SR2_HOME/state/<agent_name>/reminders.sqlite`` into it once on
+        first start and leaves that file renamed.
         """
         if self.store_path:
             return str(
                 Path(self.store_path.replace("{agent}", agent_name)).expanduser()
             )
-        return str(resolve_sr2_home() / "state" / agent_name / "reminders.sqlite")
+        return str(resolve_sr2_home() / "reminders" / agent_name)
 
 
 class ScheduleTextsConfig(BaseModel):

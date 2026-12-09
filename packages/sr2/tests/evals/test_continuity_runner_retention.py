@@ -19,7 +19,9 @@ with anything else (another pytest, a ``run_baseline`` run, or a human)
 inside the same worktree: a concurrent process could create or remove
 run dirs mid-test, and the teardowns remove exactly the dirs they made
 but the retention loop under test removes by mtime order, so a
-concurrent untracked dir could be deleted out from under it.
+concurrent untracked dir could be deleted out from under it. The
+sr2-187 publication-root test below likewise runs a real default-root
+``run_baseline`` here and removes its own run dir in teardown.
 """
 
 from __future__ import annotations
@@ -38,8 +40,8 @@ from evals.continuity import runner as crunner
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESULTS_ROOT = REPO_ROOT / "evals" / "continuity" / "results"
 TRACKED_PUBLISHED_DIR = RESULTS_ROOT / (
-    "46db4b826a2f64a993bf4a1431360b6f32b2a31e55556227898e81deb4e2f32a"
-    "+5154f3b6233078493e1a2fca1451d5b9601acb5a"
+    "632a16c6f04533b8afec389c569d5515c3256794"
+    "+87e75fcb838af14ef35a3a8cbc1d9c5e3f1f286617007163a7e311043e837712"
 )
 
 # Two untracked stale run dirs, ordered by mtime (A older than B).
@@ -302,3 +304,40 @@ def test_tracked_result_dirs_hostile_git_dir_env(monkeypatch):
         "AC1: under an exported absolute GIT_DIR the helper must either "
         "report the published dir (every dir under the results root) or "
         f"return None; got {tracked!r}")
+
+
+def test_publication_root_ignored_keeps_porcelain_clean():
+    """sr2-187: a real default-root ``run_baseline`` publishes a new run
+    dir under the tracked results root; while the root holds a tracked
+    sibling, Git lists each new untracked run dir individually
+    (``?? <run-dir>/``), which dirties whole-tree porcelain cleanliness
+    gates. The publication root is therefore gitignored (option (a)):
+    the run dir is still published on disk — invisibility comes from
+    the ignore rule, not removal — and scoped porcelain over the root
+    prints nothing."""
+    current = RESULTS_ROOT / crunner.run_id()  # before the run dir exists
+    try:
+        run_dir = crunner.run_baseline()
+        assert Path(run_dir) == current, (
+            f"the run must publish to the default root under run_id(); "
+            f"got {Path(run_dir)!r}, expected {current!r}")
+        assert run_dir.is_dir(), (
+            "the run dir must exist on disk — invisibility must come "
+            "from the ignore rule, not removal")
+        assert (run_dir / "observations.jsonl").is_file(), (
+            "the run dir must contain observations.jsonl (publication "
+            "happened and was not deleted)")
+        porcelain = _git("status", "--porcelain",
+                         "--", "evals/continuity/results")
+        assert porcelain.returncode == 0
+        assert porcelain.stdout.decode().strip() == "", (
+            "a default-root run must not dirty whole-tree porcelain "
+            f"gates over the publication root; got {porcelain.stdout!r}")
+        check_ignore = _git("check-ignore", "-q", str(run_dir))
+        assert check_ignore.returncode == 0, (
+            "the created run dir must be covered by the publication "
+            "root's ignore rule (mechanism: gitignore, sr2-187 option "
+            "(a))")
+    finally:
+        if current.exists():
+            shutil.rmtree(current)

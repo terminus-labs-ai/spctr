@@ -493,6 +493,9 @@ discord:
   thinking_message: "⏳ Thinking..."
   auto_thread: false
   channel_areas: {}
+  inbox_dir: ""
+  max_attachment_mb: 25
+  attachments_header: "Attachments:"
 ```
 
 | Field | Type | Default | Description |
@@ -512,6 +515,9 @@ discord:
 | `thinking_message` | str | `"⏳ Thinking..."` | The placeholder sent to the channel when a turn starts, before the model call; the answer replaces it by edit, and the in-progress message shows it until streamed text arrives |
 | `auto_thread` | bool | `false` | Start a thread for each new conversation |
 | `channel_areas` | dict[str, str] | `{}` | Channel ID (as a **string**) to area name. Overrides the name derived from the channel. `""` means "this channel has no area". Keyed on the **parent** channel for threads |
+| `inbox_dir` | str | `""` | Directory where inbound message attachments are saved before the agent's turn runs. `""` means the default `<workspace_root>/inbox/discord/`, created on demand |
+| `max_attachment_mb` | int | `25` | Size cap for a single inbound attachment, in MiB; larger attachments are skipped and named in the prompt block. **Declared-only:** cap enforcement lands with the hardening slice (spc-1144) |
+| `attachments_header` | str | `"Attachments:"` | The first line of the attachments block appended to the agent's prompt when a message carried attachments; one line per saved, skipped or failed file follows it |
 
 `users`, `guilds`, and `channels` are conjunctive access filters for both
 inbound messages and native slash commands. An empty filter is unrestricted.
@@ -743,6 +749,16 @@ queue — it fetches no history and makes no model request.
   same way.
 - `stop()` closes all interface-owned Sessions and the transport.
 
+### Ephemeral chat instance flags (spc-1136)
+
+Two CLI flags, for a chat instance Harbinger starts on demand. Neither needs a YAML key; each sets the `zulip` block field of the same name for that run only. Absent, the interface behaves as before.
+
+| Flag | Field | Effect |
+|---|---|---|
+| `--idle-ttl SECONDS` | `idle_ttl` (float, default `0`) | Exit 0 after `SECONDS` with no admitted inbound message, no running turn and no schedule run in flight. The clock restarts on every admitted message, at the end of every turn and at the start and end of every schedule run. `0` never exits on idle. |
+| `--wake-anchor ID` | `wake_anchor` (str or null, default `null`) | After registering the queue, fetch message `ID` and up to `wake_catch_up_limit` (int, default `50`) newer messages per configured channel, and pass them through normal admission in id order. A later live copy of a message id this process already handled is dropped. A failed fetch logs one error and the process continues on its live queue. |
+| `--wake-anchor schedule-<stamp>` | `wake_anchor` | Fetch nothing; the schedule engine's start-up catch-up runs as usual. |
+
 ### Config reload (Zulip)
 
 The Zulip interface re-reads the **whole** resolved config on every inbound
@@ -766,13 +782,21 @@ agent:
     timezone: America/Phoenix
     poll_seconds: 30.0
     zulip_topic: reminders
-    # store_path: ~/.sr2/state/{agent}/reminders.sqlite   # default
+    # store_path: ~/.sr2/reminders/{agent}   # default (directory)
 ```
 
 One switch enables BOTH the `reminder` tool and the delivery loop; disabled
 (the default) registers neither. `timezone` is required (nonempty) when
 enabled and renders all reminder times. `store_path` supports `~` and
 `${VAR}`; `{agent}` is substituted with the agent name at wiring time.
+
+The store is a DIRECTORY holding one `<id>.md` file per reminder (spc-1138,
+harbinger FR 39): YAML frontmatter between `---` fences carries the schedule
+store's shape (`next_run_at`, `status`, `channel`, `topic`, plus the
+delivery details) and the body is the reminder text. An existing sqlite
+store at the old default (`state/{agent}/reminders.sqlite`) migrates once
+on first start — its rows become files and the sqlite file is renamed
+`reminders.sqlite.migrated-<stamp>` in place, never deleted.
 
 ### Delivery is per platform (spc-176)
 

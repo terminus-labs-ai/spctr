@@ -30,6 +30,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import time
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field
@@ -250,14 +251,33 @@ async def _dispatch_async(
     )
 
 
+def _dispatch_log_file() -> Path:
+    """Log file for a dispatched agent turn (spc-1153).
+
+    ``~/.spctr`` is fine on a normal workstation but is hostile to
+    hardened containers where the home directory root is a read-only
+    image layer and only bind mounts are writable. Operators can point
+    the log anywhere with ``SPCTR_DISPATCH_LOG``; otherwise a default
+    that cannot be created falls back to the temp dir instead of
+    crashing the dispatch before it starts.
+    """
+    env = os.environ.get("SPCTR_DISPATCH_LOG")
+    if env:
+        return Path(env)
+    default = Path.home() / ".spctr" / "spctr-dispatch.log"
+    try:
+        default.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return Path(tempfile.gettempdir()) / "spctr-dispatch.log"
+    return default
+
+
 def run_dispatch(argv: list[str]) -> int:
     """Synchronous entry point for 'spctr dispatch ...'. Returns the exit code."""
     args = _parse_dispatch_args(argv)
     prompt = _resolve_prompt(args)
 
-    _configure_logging("INFO", str(
-        Path.home() / ".spctr" / "spctr-dispatch.log"
-    ))
+    _configure_logging("INFO", str(_dispatch_log_file()))
 
     try:
         config_path = resolve_agent_config_path(
