@@ -35,6 +35,7 @@ of the protocol message, exactly as the Zulip API delivers it.
 """
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -460,3 +461,18 @@ def test_owner_window_config_strict_int_and_default():
         ZulipConfig(zuliprc="/x", owner_window=0)
     with pytest.raises(Exception):
         ZulipConfig(zuliprc="/x", owner_window="3")
+
+
+def test_retired_refusal_phrases_stay_out_of_docs_and_docstring():
+    """spctr-15: the retired unsupported-history refusal must not be
+    re-documented — neither phrase may survive in the Zulip docs or the
+    interface module docstring (FR 37 shipped; only the probe-failure
+    reply remains)."""
+    root = Path(__file__).resolve().parents[1]
+    for rel in ("docs/CONFIG-REFERENCE.md",
+                "src/spctr/interfaces/zulip/interface.py"):
+        text = (root / rel).read_text()
+        for phrase in ("unsupported-history",
+                       "Until history restoration ships"):
+            assert phrase not in text, (
+                f"{rel} re-documents the retired refusal ({phrase!r})")

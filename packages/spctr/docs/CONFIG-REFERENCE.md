@@ -607,9 +607,11 @@ zulip:
   users: []               # empty = any human
   mention_only: false     # stream mode only
   topic_owner_routing: false  # stream mode only: one owner bot per topic
+  owner_window: 50        # stream mode only: newest messages read to seed that owner
   channels: []            # empty = every channel the queue delivers
   channel_areas:
     "2": ""
+  history_restore_limit: 100  # stream mode only: newest messages restored into a cold topic
   # working indicator (stream mode)
   max_message_length: 10000
   thinking_message: "⏳ Thinking..."
@@ -641,8 +643,10 @@ zulip:
 | `users` | list[int] | `[]` | Both modes: user IDs that may trigger a turn. Empty admits any human; nonempty admits only the listed **integer** IDs. A bot (marked `is_bot` in the registration's `realm_users`) or the bot's own account never triggers, whatever this list holds. Replaces `allowed_user_ids`: a config that still carries `allowed_user_ids` fails startup with an error naming `users`. Direct mode's `peer_id` restriction still applies |
 | `mention_only` | bool | `false` | Stream mode: when `true`, a message in a topic with no active Session in this process triggers only if it mentions the bot — `@**<full name>**`, `@**<full name>\|<user id>**` or the silent `@_**…**` form of either. Wildcard mentions (`@**all**`, `@**everyone**`, `@**channel**`, `@**topic**`) do not count. A topic that already has an active Session needs no mention. Direct mode ignores it |
 | `topic_owner_routing` | bool | `false` | Stream mode: when `true`, one owner bot answers per topic. On the first event for an unrecorded topic, the topic's newest `owner_window` messages (default 50) are read once in a bounded window fetch and the owner is seeded: a bot mention in the triggering message decides first, otherwise the most recent bot mention among the window decides — `self` for this bot, `other` for another registered bot (by name or `\|id`). Bot-authored messages in the window name no owner (loop guard), a human mention or wildcard never decides, and no bot mention anywhere records `unowned`. After the seed only bot mentions move the owner — a mention of this bot claims the topic, a mention of another registered bot hands it over, and a mention of a human never does. A message in a topic recorded `other` is dropped silently before the `!stop` check, the Session probe and the indicator; a topic recorded `self` satisfies `mention_only` like an active Session. A failed window fetch records nothing — not even a claim from the trigger's own mentions — and evaluation proceeds unchanged, with the next event retrying. The map is in-process and cleared on restart. Direct mode ignores it |
+| `owner_window` | int | `50` | Stream mode: under `topic_owner_routing`, how many of an unrecorded topic's newest messages that one bounded seed fetch reads — the most recent bot mention among them names the owner, otherwise the topic records `unowned`. Read from the config in force at each unrecorded topic's first event; a topic already recorded keeps its owner. Strict positive integer: a string, float, boolean, `0` or negative fails config validation. Direct mode ignores it |
 | `channels` | list[int] | `[]` | Stream mode: channel IDs that may trigger a turn. Empty admits every channel the event queue delivers (every public channel, plus private channels the bot is subscribed to); nonempty admits only the listed IDs. Entries are **integer** IDs — a quoted `"42"` is rejected, and the old ID→area mapping form fails validation |
 | `channel_areas` | dict[str, str] | `{}` | Stream mode: channel ID **written as a string** (`"42"`) to area identity; `""` means explicitly no area. An integer key is rejected. A channel with no key takes its area from its name, as Discord does |
+| `history_restore_limit` | int | `100` | Stream mode (spc-1137, FR 37): how many of a topic's newest messages build a no-archive Session's history when a cold topic is admitted. This account's own messages become assistant turns; every other sender's become user turns prefixed with the sender's name, oldest first. The trigger and any message this process already admitted are excluded by ID. The same bound caps the probe fetch, so a message older than the window is never read, and a fetch that fails to arrive blocks the turn with an explicit reply. Strict positive integer: a string, float, boolean, `0` or negative fails config validation. Direct mode ignores it |
 | `max_message_length` | int | `10000` | Stream mode: the longest single message the bot sends (Zulip's limit). A longer answer is split with the same chunking Discord uses: the first chunk replaces the placeholder and the rest follow as new messages in order. Direct mode ignores it |
 | `thinking_message` | str | `"⏳ Thinking..."` | Stream mode: the placeholder posted in the triggering topic as soon as a turn is admitted, before the model call; the answer replaces it by edit. Direct mode ignores it |
 | `empty_response_message` | str | `"(No response generated)"` | Stream mode: what the placeholder shows when the model answers with no text. Direct mode ignores it |
@@ -739,16 +743,21 @@ queue — it fetches no history and makes no model request.
   as new messages; if the final edit fails (for example the realm's edit
   time limit expired on a long turn), the answer is sent as new messages.
   A model error edits the placeholder to `error_message`. No send or edit
-  failure stops the event loop. The unsupported-history refusal and
-  reminder deliveries stay plain messages with no placeholder.
+  failure stops the event loop. The probe-failure reply and reminder
+  deliveries stay plain messages with no placeholder.
 - Model turns are serialized globally; concurrent messages in the same
   topic share one Session and keep ordered history, and distinct topics
   stay isolated.
-- Until history restoration ships, a topic that holds any message
-  besides the trigger and messages this process already admitted —
-  including bot-only alerts — gets an explicit unsupported-history reply
-  with no model/tool work, and a failed history probe blocks the turn the
-  same way.
+- History restoration (spc-1137, FR 37): a cold topic — no archive to
+  restore, no active Session in this process — is restored from Zulip
+  history, never refused. One bounded fetch reads the topic's newest
+  `history_restore_limit` messages (the same bound caps the probe) and
+  rebuilds the new Session's history oldest first: this account's own
+  messages as assistant turns — context, never commands — and every other
+  sender's, another bot's included, as user turns prefixed with the
+  sender's name. The trigger and messages this process already admitted
+  are excluded by ID, so they never masquerade as prior content. Only a
+  failed fetch still blocks: one explicit reply, no model or tool work.
 - `stop()` closes all interface-owned Sessions and the transport.
 
 ### Ephemeral chat instance flags (spc-1136)
