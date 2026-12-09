@@ -435,3 +435,82 @@ def test_shared_discord_resume_double_pins_the_turn_seq_pair():
     # AC2: created-session double — same contract (kills M1).
     restored.seed_turn_seq(9)
     assert restored.turn_seq == 9
+
+
+# ---------------------------------------------------------------------------
+# 6. The Discord interface READS the pair at its two carry sites (spctr-17)
+# ---------------------------------------------------------------------------
+
+# Behavioural replacement for the source-string grep spc-1162's G pass left
+# behind: ``test_interfaces_call_sites_use_the_public_surface`` pins the
+# literal text of the two carry assignments, so ``pass`` in either spot
+# survives every assertion-level test in the documented suite (mutants M3
+# and M4). The two tests below read the assignment *semantics*: each fails
+# deterministically when its carry line is replaced by ``pass``.
+
+
+async def test_resume_channel_carries_the_restored_sessions_turn_seq():
+    """AC1 (kills M4): ``_resume_channel`` copies the restored session's
+    ``turn_seq`` — read through the public accessor — onto the channel.
+
+    A fresh ``ChannelSession`` starts at the dataclass default -1. The
+    created-session double, seeded through its public pair to a sentinel
+    no default could coincide with, is what the real
+    ``DiscordInterface._resume_channel`` reads under the carry line. Under
+    mutant M4 (``session.turn_seq = restored.turn_seq`` replaced by
+    ``pass``) the first assertion fails: the field stays at -1. The second
+    clause pins the default-side carry (PROBE2): an unseeded pair double
+    reads -1, so a fresh channel ends at -1.
+    """
+    from spctr.interfaces.discord.config import DiscordConfig
+    from spctr.interfaces.discord.interface import DiscordInterface
+    from spctr.interfaces.discord.session_map import ChannelSession
+
+    agent = _seed_resume_doubles(MagicMock())
+    restored = agent.create_session.return_value
+    restored.seed_turn_seq(41)  # sentinel through the double's public pair
+
+    iface = DiscordInterface(DiscordConfig(edit_stream_interval=0))
+    iface._agent = agent
+
+    session = ChannelSession(channel_id=10, session_id="discord-10")
+    await iface._resume_channel(session)
+    assert session.turn_seq == 41
+    assert session.restored is True
+
+    # Default clause: the freshly seeded pair double reads -1.
+    agent2 = _seed_resume_doubles(MagicMock())
+    iface._agent = agent2
+    default_session = ChannelSession(channel_id=20, session_id="discord-20")
+    await iface._resume_channel(default_session)
+    assert default_session.turn_seq == -1
+    assert default_session.restored is True
+
+
+async def test_run_agent_carries_the_turn_seq_onto_the_channel(monkeypatch, tmp_path):
+    """AC2 (kills M3): each real turn's end-of-turn carry lands the facade
+    agent's ``turn_seq`` on the channel's ``ChannelSession``.
+
+    Two turns through ``interface._run_agent`` against the real
+    Agent + SQLite provenance harness (reused ``test_resume_discord.start``:
+    real facade, FakeLLM, FakeAdapter). The expected numbers are stated
+    independently of the interface: a fresh archive numbers its first turn
+    0 and its second 1. The ``== 0`` clause pins the first turn; the
+    ``== 1`` clause is what kills M3 (the ``finally:`` carry in
+    ``_process_through_agent`` replaced by ``pass``): the session number
+    then never leaves whatever the resume carried, so it fails
+    deterministically no matter what a fresh child frame reads.
+    """
+    from test_resume_discord import start
+
+    agent, interface, _llm = await start(monkeypatch, tmp_path / "provenance.db")
+    try:
+        session = interface._session_map.get_or_create(10)
+        await interface._run_agent("first", 10)
+        assert agent.turn_seq == 0
+        assert session.turn_seq == 0
+        await interface._run_agent("second", 10)
+        assert agent.turn_seq == 1
+        assert session.turn_seq == 1  # the M3 discriminator
+    finally:
+        await agent.aclose()
