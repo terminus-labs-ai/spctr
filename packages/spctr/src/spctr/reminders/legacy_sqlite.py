@@ -19,7 +19,6 @@ from spctr.reminders.base_sqlite import (  # noqa: F401
     _SCHEMA,
     _TS_BINDINGS,
     Column,
-    LEGACY_SQLITE_FALLBACK,
     Reminder,
     SqliteReminderStore,
 )

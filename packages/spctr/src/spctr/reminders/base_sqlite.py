@@ -32,14 +32,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, NamedTuple
 
-# Marker (not a status value): a legacy sqlite path handed to the FR 39
-# facade :class:`spctr.reminders.store.ReminderStore` that could not be
-# migrated to files falls back to this sqlite implementation.  ``None``
-# would be ambiguous against ``:memory:``; an exception would break the
-# constructor.  ``store.py`` owns the migration and pops this from
-# ``__init__`` before calling ``super().__init__``.
-LEGACY_SQLITE_FALLBACK = object()
-
 # The reminder column set, the single source of truth (spc-144,
 # spc-145). One ordered tuple of ``Column`` entries defines every column
 # exactly once; the CREATE TABLE body (``_SCHEMA``), the ``_COLUMNS``
