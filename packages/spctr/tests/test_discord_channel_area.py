@@ -24,6 +24,8 @@ the silent-substitution bug this feature exists to remove (FR 10, NFR
 from __future__ import annotations
 
 import logging
+import sys
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -35,7 +37,10 @@ from spctr.interfaces.discord.config import DiscordConfig
 from spctr.interfaces.discord.config_source import DiscordConfigSource
 from spctr.interfaces.discord.interface import DiscordInterface
 from spctr.interfaces.discord.session_map import ChannelSession
-from spctr.resume import ResumeResult
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from discord_resume_support import _seed_resume_doubles  # noqa: E402
 
 PARENT_ID = 555
 THREAD_ID = 999
@@ -198,18 +203,7 @@ def _make_recording_agent() -> MagicMock:
     agent.history = []
     agent.session_id = "discord-test"
     agent.run_context = None
-    # spc-1026: a fresh channel's first turn restores its archive through
-    # a created Session — an awaitable restore, an archive continuation
-    # that leaves this empty channel at turn -1, a synchronous close.
-    restored = agent.create_session.return_value
-    restored.restore_history = AsyncMock(return_value=ResumeResult([], False, False))
-    restored.sr2.continue_archive = AsyncMock()
-    restored.sr2._engine.turn_seq = -1
-    restored.close = MagicMock()
-    agent.sr2._engine.turn_seq = 0
-    # Rewinds write through the Runtime's shared store (awaitable write).
-    agent.provenance_store = MagicMock()
-    agent.provenance_store.write = AsyncMock()
+    _seed_resume_doubles(agent)
     state: dict[str, Any] = {"ctx": None}
     seen: list[Any] = []
 

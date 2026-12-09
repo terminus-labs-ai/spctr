@@ -18,6 +18,7 @@ streaming scripted events, mirroring
 """
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -28,7 +29,10 @@ import yaml
 from spctr.events import AgentDone, AgentTextDelta, AgentToolResult, AgentToolStart
 from spctr.interfaces.discord.config import DiscordConfig
 from spctr.interfaces.discord.interface import DiscordInterface
-from spctr.resume import ResumeResult
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from discord_resume_support import _seed_resume_doubles  # noqa: E402
 
 #: Pre-bead literals — the byte-for-byte contract with the old code.
 THINKING = "⏳ Thinking..."
@@ -46,15 +50,7 @@ def _make_mock_agent(events: list) -> MagicMock:
     agent = MagicMock()
     agent.history = []
     agent.session_id = "discord-renderer-test"
-    # spc-1026: a fresh channel's first turn restores its archive through
-    # a created Session — an awaitable restore, an archive continuation
-    # that leaves this empty channel at turn -1, a synchronous close.
-    restored = agent.create_session.return_value
-    restored.restore_history = AsyncMock(return_value=ResumeResult([], False, False))
-    restored.sr2.continue_archive = AsyncMock()
-    restored.sr2._engine.turn_seq = -1
-    restored.close = MagicMock()
-    agent.sr2._engine.turn_seq = 0
+    _seed_resume_doubles(agent)
     agent.stream_message = _scripted_stream(events)
     return agent
 
@@ -127,13 +123,7 @@ async def _drive(
     agent = MagicMock()
     agent.history = []
     agent.session_id = "discord-renderer-test"
-    # spc-1026: fresh-channel first-use restoration (see _make_mock_agent).
-    restored = agent.create_session.return_value
-    restored.restore_history = AsyncMock(return_value=ResumeResult([], False, False))
-    restored.sr2.continue_archive = AsyncMock()
-    restored.sr2._engine.turn_seq = -1
-    restored.close = MagicMock()
-    agent.sr2._engine.turn_seq = 0
+    _seed_resume_doubles(agent)
     agent.stream_message = _scripted_stream(events, progress_after)
     with patch("spctr.interfaces.discord.interface.DiscordBotAdapter") as MockAdapter:
         mock_adapter = _make_mock_adapter()
