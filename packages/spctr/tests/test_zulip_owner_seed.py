@@ -30,7 +30,7 @@ runs the same seam through the real client, so one client signature satisfies
 both sides).
 
 Real: ``ZulipInterface``'s owner gate, the claim rules of
-``classify_topic_opener`` / ``_claimed_owner``, the ``mention_only`` gate.
+``_claimed_owner``, the ``mention_only`` gate.
 """
 from __future__ import annotations
 
@@ -148,13 +148,6 @@ class _FakeZulip:
 
     async def get_events(self, queue_id: str, last_event_id: int) -> dict:
         return {"events": []}
-
-    async def get_topic_opener(self, channel_id: int, topic: str,
-                               **query: Any) -> dict:
-        raise AssertionError(
-            "the owner seed must no longer fetch the topic opener "
-            f"(channel {channel_id}, topic {topic!r})"
-        )
 
     async def get_topic_window(
             self, channel_id: int, topic: str, *, num_before: int) -> dict:

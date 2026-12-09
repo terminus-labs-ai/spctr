@@ -685,8 +685,9 @@ A missing, unreadable, malformed or incomplete zuliprc fails startup with `Zulip
 mode it also sets `all_public_streams`, so public channels deliver
 messages without a bot subscription),
 `get_events(queue_id, last_event_id)`, `get_topic_messages(channel_id,
-topic)`, `get_topic_opener(channel_id, topic)` (one oldest message,
-used by `topic_owner_routing`), `send_message(type=, to=, topic=,
+topic)`, `get_topic_window(channel_id, topic, num_before=N)` (the newest
+`N` messages; the `topic_owner_routing` seed's bounded read),
+`send_message(type=, to=, topic=,
 content=)` (returns the new
 message ID) and `update_message(message_id, content)` (edits one message
 with `PATCH /api/v1/messages/{id}`). Requests go only

@@ -121,7 +121,6 @@ from spctr.interfaces.zulip.config import (
     bot_names_from_registration,
     is_configured_no_area_channel,
     mentions_bot,
-    mentions_other,
     mentions_other_bot,
     resolve_channel_area,
     validate_no_area_only_routing,
@@ -336,45 +335,6 @@ def _claimed_owner(
         # Another bot's mention hands the topic over (dec: dec-713).
         return TopicOwner.OTHER
     return None
-
-
-def classify_topic_opener(
-    opener: dict[str, Any],
-    *,
-    full_name: str | None,
-    user_id: int | None,
-    bot_ids: set[int],
-) -> TopicOwner:
-    """Ownership class of a topic's opener (spc-1071, Diego's rule 2026-11-15).
-
-    The realm-mention syntax is exactly spc-1013's (see
-    :func:`spctr.interfaces.zulip.config.mentions_bot` and
-    :func:`mentions_other`): literal ``@**<name>**`` /
-    ``@**<name>|<id>**`` or the silent ``@_**…**`` form of either; plain
-    typed ``@edi`` is no mention, and a wildcard (``@**all**``,
-    ``@**everyone**``, ...) names no user and is never ownership
-    material. Unlike the later-message rule (:func:`_claimed_owner`),
-    ANY non-wildcard mention decides an opener — a human's included: a
-    mention resolving to this bot records ``self``, any other records
-    ``other``, none records ``unowned``. An opener sent by a bot or by
-    this very account (the loop-guard classes) always records
-    ``unowned``.
-    """
-    sender_id = opener.get("sender_id")
-    if isinstance(sender_id, int) and (
-        sender_id in bot_ids or sender_id == user_id
-    ):
-        return TopicOwner.UNOWNED
-    content = opener.get("content")
-    if not isinstance(content, str):
-        return TopicOwner.UNOWNED
-    if mentions_bot(content, full_name=full_name, user_id=user_id):
-        return TopicOwner.SELF
-    if mentions_other(content, full_name=full_name, user_id=user_id):
-        # An opener mentioning someone else — a human included — makes
-        # this bot record other and drop the topic. (dec: dec-712)
-        return TopicOwner.OTHER
-    return TopicOwner.UNOWNED
 
 
 class ZulipInterface:
@@ -1187,39 +1147,6 @@ class ZulipInterface:
             config=config,
             bot_user_id=self._bot_user_id,
         )
-
-    async def _topic_opener(
-        self, channel_id: int, topic: str
-    ) -> dict[str, Any] | None:
-        """The topic's oldest message, or None when the lookup failed.
-
-        One bounded fetch (``anchor: "oldest"``, the client's request
-        timeout applies). ANY failure — a transport exception, an empty
-        answer, or a malformed first entry — is one warning and a fail-open
-        ``None``: the caller records nothing (not even a claim from the
-        trigger message itself), evaluates as today, and the next event
-        retries the fetch. A lookup failure is never a lockout.
-        """
-        try:
-            response = await self._client.get_topic_opener(channel_id, topic)
-            messages = (
-                response.get("messages") if isinstance(response, dict) else None
-            )
-            opener = messages[0] if isinstance(messages, list) and messages else None
-            if not (
-                isinstance(opener, dict)
-                and isinstance(opener.get("id"), int)
-            ):
-                raise TypeError("opener answer carries no message with an id")
-        except Exception as exc:  # noqa: BLE001 — fail-open by contract (spc-1071)
-            logger.warning(
-                "Topic opener lookup failed for channel %s topic %r (fail-open): %s",
-                channel_id,
-                topic,
-                exc,
-            )
-            return None
-        return opener
 
     async def _topic_seed_window(
         self, channel_id: int, topic: str, limit: int

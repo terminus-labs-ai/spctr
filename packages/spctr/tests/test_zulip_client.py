@@ -1196,10 +1196,9 @@ class TestMessageReadsAreRawMarkdown:
     @pytest.mark.parametrize("read", [
         lambda c: c.get_topic_messages(CHANNEL, TOPIC),
         lambda c: c.get_topic_window(CHANNEL, TOPIC, num_before=5),
-        lambda c: c.get_topic_opener(CHANNEL, TOPIC),
         lambda c: c.get_messages(anchor=6328, num_after=5),
         lambda c: c.get_message(6328),
-    ], ids=["topic_messages", "topic_window", "topic_opener", "messages", "message"])
+    ], ids=["topic_messages", "topic_window", "messages", "message"])
     async def test_apply_markdown_is_false(
         self, read: Callable[[Any], Any], harness: TransportHarness,
         make_client: Callable[..., Any], synthetic_zuliprc: str,
