@@ -188,6 +188,14 @@ r8  two consecutive re-runs on identical inputs -> metrics.json
     reproduces byte-identically (byte-identity rule; the R18 cage row
     carried from the sr2-100 test_continuity_bakeoff.py tradition onto
     the amended corpus and the bakeoff driver itself).
+r9  two stage-2 survivors where irrelevant context (and, in r9b,
+    hallucination) separates them while cost points the other way -> the
+    (irrelevant_context, hallucination) stage decides before cost is ever
+    consulted and names itself the deciding stage (FR21 stages 3 before 4;
+    sr2-190, closing D-check 7.2 of the sr2-182 verification record).
+r10 survivors TIED on irrelevant context AND hallucination but differing
+    on cost -> cost decides, and only then (FR21 "then token cost";
+    sr2-190).
 
 Free: the FR44 scenario's exact id and prose content (discovered by the
 normalized id); report keys beyond those pinned; the pinned absolute
@@ -626,6 +634,142 @@ def test_r6_final_stage_ranks_by_measured_median_or_records_tie():
         f"missing latency.json; got {no_lat!r}")
     assert verdict["candidates"]["has_latency"]["unresolved_tie"] is False, (
         "r6(b): only the missing-artifact arm carries the unresolved tie")
+
+
+# ===========================================================================
+# r9 / r9b / r10 — stages 3 and 4 (sr2-190, closing D-check 7.2 of the
+#      sr2-182 verification record): the frozen cage covered stages 1, 2
+#      and the final latency stage only (r4, r5, and r6 over survivors
+#      that tie on stages 3–4), and the published sr2-182 run never
+#      reached stages 3–4 (stage 2 decided the no-go). These rows produce
+#      two or more stage-2 survivors and pin the FR21 lexicographic order
+#      between them: "then minimize irrelevant context/hallucination; then
+#      token cost; then latency" — stage 3 outranks stage 4 regardless of
+#      the cost delta, and cost decides only after a full tie on stage 3.
+#
+#      Every surviving arm of every gate call below receives a latency doc
+#      of EQUAL median: the final stage then reorders nothing, AND no arm
+#      can trip the unresolved-tie override (an arm lacking
+#      ``latency.json`` forces ``deciding_stage`` to the FINAL stage, so a
+#      missing artifact would silently knock stages 3–4 off the table —
+#      the assertions here demand the measured artifact on every survivor).
+# ===========================================================================
+
+
+def test_r9_irrelevant_context_stage_outranks_cost():
+    gate = _gate_callable()
+    stages = _gate_stages()
+    # Stage 3's FIRST component, irrelevant_context, separates the
+    # survivors, and stage 4 (cost) votes the other way by a ~95x margin:
+    # the lexicographic reading must pick the low-irrelevant-context arm
+    # regardless of the cost delta.
+    baseline = _totals(correctness=0.9, recall=0.9)
+    quality = dict(correctness=0.95, recall=0.9)  # both survive 1–2 on quality
+    verdict = gate(
+        baseline,
+        {"clean_costly": _totals(**quality, irrelevant_context=0.1,
+                                 hallucination=0.0, cost=0.95),
+         "messy_cheap": _totals(**quality, irrelevant_context=0.6,
+                                hallucination=0.4, cost=0.01)},
+        {"clean_costly": _latency_doc(0.05),
+         "messy_cheap": _latency_doc(0.05)},
+    )
+    assert verdict["status"] == "selected", (
+        f"r9: both arms pass stages 1–2, so a default is selected; got {verdict!r}")
+    assert verdict["survivors"] == ["clean_costly", "messy_cheap"], (
+        "r9: both arms survive stages 1–2 (equal policy_leak/stale_current, "
+        "no regression, one strict improvement), and stage 3 ranks the low "
+        "irrelevant-context arm first even though its cost is ~95x higher — "
+        "the (irrelevant_context, hallucination) stage is consulted BEFORE "
+        f"cost; got {verdict['survivors']!r}")
+    assert verdict["selected_default"] == "clean_costly", (
+        "r9: FR21 minimizes irrelevant context/hallucination BEFORE token "
+        f"cost; the cheaper-but-messy arm cannot win; got "
+        f"{verdict['selected_default']!r}")
+    assert verdict["deciding_stage"] == stages[2], (
+        f"r9: irrelevant_context is what actually separated the survivors, "
+        f"so the deciding stage is stage 3 ({stages[2]!r}) — not the cost "
+        f"stage and not the final latency stage (both arms carry equal-"
+        f"median latency docs); got {verdict['deciding_stage']!r}")
+    for arm in ("clean_costly", "messy_cheap"):
+        assert verdict["candidates"][arm]["unresolved_tie"] is False, (
+            f"r9: {arm!r} carries a measured latency doc, so it records no "
+            f"unresolved tie; got {verdict['candidates'][arm]!r}")
+
+
+def test_r9b_hallucination_component_of_stage_3_outranks_cost():
+    gate = _gate_callable()
+    stages = _gate_stages()
+    # Stage 3's SECOND component: the arms tie on irrelevant_context, and
+    # hallucination separates them while cost again votes the other way.
+    # Hallucination belongs to stage 3, so it too outranks stage 4.
+    baseline = _totals(correctness=0.9, recall=0.9)
+    quality = dict(correctness=0.95, recall=0.9)
+    verdict = gate(
+        baseline,
+        {"low_halluc_costly": _totals(**quality, irrelevant_context=0.2,
+                                      hallucination=0.0, cost=0.95),
+         "high_halluc_cheap": _totals(**quality, irrelevant_context=0.2,
+                                      hallucination=1, cost=0.01)},
+        {"low_halluc_costly": _latency_doc(0.05),
+         "high_halluc_cheap": _latency_doc(0.05)},
+    )
+    assert verdict["status"] == "selected", (
+        f"r9b: both arms pass stages 1–2, so a default is selected; got {verdict!r}")
+    assert verdict["survivors"] == ["low_halluc_costly", "high_halluc_cheap"], (
+        "r9b: hallucination is a stage-3 component, so the lower-"
+        "hallucination arm ranks first even at ~95x the cost — the "
+        "irrelevant_context tie does NOT fall through to cost; got "
+        f"{verdict['survivors']!r}")
+    assert verdict["selected_default"] == "low_halluc_costly", (
+        "r9b: FR21 reads 'irrelevant context/hallucination' as one stage "
+        "ahead of 'token cost'; the low-hallucination arm wins; got "
+        f"{verdict['selected_default']!r}")
+    assert verdict["deciding_stage"] == stages[2], (
+        f"r9b: hallucination is what actually separated the survivors, so "
+        f"the deciding stage is stage 3 ({stages[2]!r}); got "
+        f"{verdict['deciding_stage']!r}")
+    for arm in ("low_halluc_costly", "high_halluc_cheap"):
+        assert verdict["candidates"][arm]["unresolved_tie"] is False, (
+            f"r9b: {arm!r} carries a measured latency doc, so it records "
+            f"no unresolved tie; got {verdict['candidates'][arm]!r}")
+
+
+def test_r10_token_cost_decides_only_after_a_full_stage_three_tie():
+    gate = _gate_callable()
+    stages = _gate_stages()
+    # Stage 4 gets its turn exactly when stage 3 does not: the arms tie on
+    # BOTH irrelevant_context AND hallucination and differ on cost, so the
+    # cheaper arm wins and names the cost stage as the deciding one.
+    baseline = _totals(correctness=0.9, recall=0.9)
+    quality = dict(correctness=0.95, recall=0.9, irrelevant_context=0.2,
+                   hallucination=0)
+    verdict = gate(
+        baseline,
+        {"pricey": _totals(**quality, cost=0.9),
+         "thrifty": _totals(**quality, cost=0.02)},
+        {"pricey": _latency_doc(0.05), "thrifty": _latency_doc(0.05)},
+    )
+    assert verdict["status"] == "selected", (
+        f"r10: both arms pass stages 1–2, so a default is selected; got {verdict!r}")
+    assert verdict["survivors"] == ["thrifty", "pricey"], (
+        "r10: a full tie on stage 3 (irrelevant_context AND hallucination) "
+        "lets stage 4 rank the survivors by cost, best first — cost is the "
+        "last comparator ahead of latency; got "
+        f"{verdict['survivors']!r}")
+    assert verdict["selected_default"] == "thrifty", (
+        "r10: FR21's 'then token cost' applies among stage-3 ties; the "
+        f"cheaper arm is the selected default; got "
+        f"{verdict['selected_default']!r}")
+    assert verdict["deciding_stage"] == stages[3], (
+        f"r10: cost is what actually separated the survivors, so the "
+        f"deciding stage is stage 4 ({stages[3]!r}) — stage 3 tied and the "
+        f"equal-median latency docs never reordered anything; got "
+        f"{verdict['deciding_stage']!r}")
+    for arm in ("pricey", "thrifty"):
+        assert verdict["candidates"][arm]["unresolved_tie"] is False, (
+            f"r10: {arm!r} carries a measured latency doc, so it records "
+            f"no unresolved tie; got {verdict['candidates'][arm]!r}")
 
 
 # ===========================================================================
