@@ -46,6 +46,11 @@ _DEFAULT_EVENT_POLL_TIMEOUT = 300.0
 _DEFAULT_IDLE_QUEUE_TIMEOUT = 3600
 
 
+#: spc-1156: every message read asks for raw Markdown, the form the event
+#: queue delivers; the REST default is rendered HTML, in which mention,
+#: ownership and stop detection (all matching ``@**Name**`` text) find nothing.
+RAW_MARKDOWN = {"apply_markdown": "false"}
+
 class ZulipError(Exception):
     """Base for the declared Zulip failure boundaries below."""
 
@@ -297,6 +302,7 @@ class ZulipClient:
                 "anchor": "newest",
                 "num_before": num_before,
                 "num_after": 0,
+                **RAW_MARKDOWN,
             },
         )
 
@@ -325,6 +331,7 @@ class ZulipClient:
                 "anchor": "oldest",
                 "num_before": 0,
                 "num_after": 1,
+                **RAW_MARKDOWN,
             },
         )
 
@@ -335,7 +342,9 @@ class ZulipClient:
         The wake-anchor read (spc-1136, FR 36): fetched whatever stream it
         lives in; admission decides downstream.
         """
-        answer = await self._request("GET", f"/messages/{int(message_id)}")
+        answer = await self._request(
+            "GET", f"/messages/{int(message_id)}", query=dict(RAW_MARKDOWN)
+        )
         message = answer.get("message")
         if not isinstance(message, dict):
             raise ZulipTransportError(
@@ -364,6 +373,7 @@ class ZulipClient:
                 "num_before": 0,
                 "num_after": num_after,
                 "include_anchor": "false",
+                **RAW_MARKDOWN,
             },
         )
 
