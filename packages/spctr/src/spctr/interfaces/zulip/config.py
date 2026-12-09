@@ -179,9 +179,11 @@ class ZulipConfig(BaseModel):
     model_list_message: str = "Available models: {names}"
     model_unknown_message: str = "Unknown model '{name}'. Available: {names}"
     model_switched_message: str = "Switched to model '{name}'."
-    # Ephemeral chat instance (spc-1136, FR35/FR36; CLI-flagged, no YAML key
-    # required — the fields carry the values so embedders and tests set them
-    # without argv).
+    # Ephemeral chat instance (spc-1136, FR35/FR36): settable `zulip` block
+    # fields, read once at startup (the startup block is pinned for the life
+    # of the process) and therefore needing a restart to change. The CLI
+    # flags `--idle-ttl` and `--wake-anchor` set the same fields for that
+    # run only, overriding the YAML value.
     idle_ttl: float = 0
     wake_anchor: str | None = None
     wake_catch_up_limit: int = 50

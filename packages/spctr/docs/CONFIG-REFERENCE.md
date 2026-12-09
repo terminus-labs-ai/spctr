@@ -612,6 +612,9 @@ zulip:
   channel_areas:
     "2": ""
   history_restore_limit: 100  # stream mode only: newest messages restored into a cold topic
+  idle_ttl: 0                # stream mode only: exit 0 after this many idle seconds (0 = never)
+  wake_anchor: null          # stream mode only: startup catch-up message id or schedule-<stamp>
+  wake_catch_up_limit: 50    # stream mode only: newer messages fetched per channel at wake
   # working indicator (stream mode)
   max_message_length: 10000
   thinking_message: "⏳ Thinking..."
@@ -644,6 +647,9 @@ zulip:
 | `mention_only` | bool | `false` | Stream mode: when `true`, a message in a topic with no active Session in this process triggers only if it mentions the bot — `@**<full name>**`, `@**<full name>\|<user id>**` or the silent `@_**…**` form of either. Wildcard mentions (`@**all**`, `@**everyone**`, `@**channel**`, `@**topic**`) do not count. A topic that already has an active Session needs no mention. Direct mode ignores it |
 | `topic_owner_routing` | bool | `false` | Stream mode: when `true`, one owner bot answers per topic. On the first event for an unrecorded topic, the topic's newest `owner_window` messages (default 50) are read once in a bounded window fetch and the owner is seeded: a bot mention in the triggering message decides first, otherwise the most recent bot mention among the window decides — `self` for this bot, `other` for another registered bot (by name or `\|id`). Bot-authored messages in the window name no owner (loop guard), a human mention or wildcard never decides, and no bot mention anywhere records `unowned`. After the seed only bot mentions move the owner — a mention of this bot claims the topic, a mention of another registered bot hands it over, and a mention of a human never does. A message in a topic recorded `other` is dropped silently before the `!stop` check, the Session probe and the indicator; a topic recorded `self` satisfies `mention_only` like an active Session. A failed window fetch records nothing — not even a claim from the trigger's own mentions — and evaluation proceeds unchanged, with the next event retrying. The map is in-process and cleared on restart. Direct mode ignores it |
 | `owner_window` | int | `50` | Stream mode: under `topic_owner_routing`, how many of an unrecorded topic's newest messages that one bounded seed fetch reads — the most recent bot mention among them names the owner, otherwise the topic records `unowned`. Read from the config in force at each unrecorded topic's first event; a topic already recorded keeps its owner. Strict positive integer: a string, float, boolean, `0` or negative fails config validation. Direct mode ignores it |
+| `idle_ttl` | float | `0` | Stream mode (spc-1136, FR 35): seconds of idle after which the interface stops the process with exit 0 — no admitted inbound message, no turn running and no schedule run in flight the whole time. The clock restarts on every admitted message, at the end of every turn and at the start and end of every schedule run. `0` (the default) never exits on idle; the poll loop runs until stopped. Read from the startup-pinned block (the idle timer is armed at start, before any config reload) — a restart is required to change it. The CLI flag `--idle-ttl` sets the same field for that run only. Direct mode ignores it |
+| `wake_anchor` | str or null | `null` | Stream mode (spc-1136, FR 36): the wake anchor, a message ID or `schedule-<stamp>`. After the queue is registered at startup, a numeric anchor makes the interface fetch that message and the newer messages of the configured channels (every channel when none is configured), bounded by `wake_catch_up_limit` per channel, and feed them in id order through the same admission path the poller uses — a live queue copy of a message id this process already handled is dropped. `schedule-<stamp>` fetches nothing (the schedule engine's own start catch-up runs); a failed fetch logs one error and the process continues on its live queue. `null` (the default) fetches nothing. Read from the startup-pinned block (the wake fetch runs at startup, before any config reload) — a restart is required to change it. The CLI flag `--wake-anchor` sets the same field for that run only. Direct mode ignores it |
+| `wake_catch_up_limit` | int | `50` | Stream mode (spc-1136, FR 36): how many messages newer than the `wake_anchor` the one bounded startup catch-up fetch takes per channel (the `num_after` of that fetch). Read from the startup-pinned block (the wake fetch runs at startup, before any config reload) — a restart is required to change it. Direct mode ignores it |
 | `channels` | list[int] | `[]` | Stream mode: channel IDs that may trigger a turn. Empty admits every channel the event queue delivers (every public channel, plus private channels the bot is subscribed to); nonempty admits only the listed IDs. Entries are **integer** IDs — a quoted `"42"` is rejected, and the old ID→area mapping form fails validation |
 | `channel_areas` | dict[str, str] | `{}` | Stream mode: channel ID **written as a string** (`"42"`) to area identity; `""` means explicitly no area. An integer key is rejected. A channel with no key takes its area from its name, as Discord does |
 | `history_restore_limit` | int | `100` | Stream mode (spc-1137, FR 37): how many of a topic's newest messages build a no-archive Session's history when a cold topic is admitted. This account's own messages become assistant turns; every other sender's become user turns prefixed with the sender's name, oldest first. The trigger and any message this process already admitted are excluded by ID. The same bound caps the probe fetch, so a message older than the window is never read, and a fetch that fails to arrive blocks the turn with an explicit reply. Strict positive integer: a string, float, boolean, `0` or negative fails config validation. Direct mode ignores it |
@@ -762,7 +768,7 @@ queue — it fetches no history and makes no model request.
 
 ### Ephemeral chat instance flags (spc-1136)
 
-Two CLI flags, for a chat instance Harbinger starts on demand. Neither needs a YAML key; each sets the `zulip` block field of the same name for that run only. Absent, the interface behaves as before.
+Two CLI flags, for a chat instance Harbinger starts on demand. Both are `zulip` block fields — settable in YAML (`idle_ttl`, `wake_anchor`) — and each flag sets the field of the same name for that run only, overriding the YAML value. Absent, the interface behaves as before. These fields are read once from the startup-pinned block (the idle timer and the wake fetch are armed before any config reload), so changing them needs a restart — see [What needs a restart](#what-needs-a-restart).
 
 | Flag | Field | Effect |
 |---|---|---|
@@ -777,10 +783,12 @@ event batch — not just this section — so `channels`, `channel_areas`,
 `users`, `mention_only`, `topic_owner_routing`, the working-indicator fields and everything outside `zulip` apply to the next message, with the same
 last-good guarantees as the [Live reload](#live-reload) section below: a
 malformed or mid-save file keeps the last known-good config in force and
-never takes the process down. `zuliprc` and `api_url` are the interface's
-own pinned fields — the transport, the registered event queue and the
-Session identities were built from them — so edits to those need a
-restart.
+never takes the process down. `zuliprc`, `api_url`, `idle_ttl`,
+`wake_anchor` and `wake_catch_up_limit` are the interface's own pinned
+fields — the transport, the registered event queue and the Session
+identities were built from the first two, and the idle timer and the wake
+fetch were armed from the last three at start, before any reload — so
+edits to any of them need a restart.
 
 ---
 
@@ -1013,6 +1021,7 @@ value the process started with stays in force.
 | `provenance_store_path` | Backs a connection opened once at startup |
 | `discord.token` | The gateway session was opened with it |
 | `zulip.zuliprc`, `zulip.api_url` | The transport, registered event queue and Session identities were built from them |
+| `zulip.idle_ttl`, `zulip.wake_anchor`, `zulip.wake_catch_up_limit` | The idle timer and the wake fetch are armed from the startup-pinned block before any config reload |
 
 A change to one of these logs a warning **once** — not per message — then keeps
 the startup value:
