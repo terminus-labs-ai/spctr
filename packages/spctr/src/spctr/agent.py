@@ -129,6 +129,24 @@ class Agent:
         """
         return self._runtime.provenance_store
 
+    @property
+    def turn_seq(self) -> int:
+        """The facade frame's current archive turn number (obsidian-qaf0).
+
+        Delegated to ``Session.turn_seq`` — the highest archived turn number
+        this frame holds, -1 before its first turn. Read by the Discord
+        interface to carry a turn's archive number back to its channel.
+        """
+        return self._session.turn_seq
+
+    def seed_turn_seq(self, turn_seq: int) -> None:
+        """Re-seat the facade frame's archive turn number (obsidian-qaf0).
+
+        Delegated to ``Session.seed_turn_seq``: restores the last archived
+        turn number before the frame's next turn (REPL takeover re-seat).
+        """
+        self._session.seed_turn_seq(turn_seq)
+
     async def restore_history(self) -> Any:
         """Restore the facade's Session from its archive (delegated to Session).
 

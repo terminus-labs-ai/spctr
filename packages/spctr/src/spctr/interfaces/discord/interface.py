@@ -1305,7 +1305,7 @@ class DiscordInterface:
         finally:
           # The facade switches to another channel as soon as the lock
           # exits; carry this turn's archive number back to the channel.
-          session.turn_seq = self._agent.sr2._engine.turn_seq
+          session.turn_seq = self._agent.turn_seq
 
     if stream_error is not None:
       session.pending_message_id = None
@@ -1654,7 +1654,7 @@ class DiscordInterface:
           agent.config.agent.resume.restore_failed_notice
         )
       await restored.sr2.continue_archive()
-      session.turn_seq = restored.sr2._engine.turn_seq
+      session.turn_seq = restored.turn_seq
       session.restored = True
     finally:
       restored.close()

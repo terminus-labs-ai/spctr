@@ -1339,7 +1339,7 @@ class REPLInterface:
         # seeded); re-seat the adopted key's turn number at the archived max
         # (turns 0..N, so the next turn is N+1) — exactly what this key's
         # first-turn ``continue_archive`` would have seeded.
-        agent.sr2._engine.seed_turn_seq(_max_archived_turn(result.history))
+        agent.seed_turn_seq(_max_archived_turn(result.history))
         self._listing = []
         markup, style = render_takeover_line(
             session_id,
