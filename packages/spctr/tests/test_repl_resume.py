@@ -172,12 +172,12 @@ def _local(ts: datetime) -> str:
 def _engine_stub() -> MagicMock:
     """A minimal SR2 stand-in for takeover tests.
 
-    Mirrors the shape the takeover re-seat walks on the real object
-    (``SR2._engine.seed_turn_seq``) and records the seeded turn numbers, so
-    the adopted Session's next-turn numbering is observable without a real
-    pipeline.
+    Mirrors the shape the takeover re-seat walks since obsidian-qaf0
+    (``Agent.seed_turn_seq``, the public accessor delegating toward the
+    engine) and records the seeded turn numbers, so the adopted Session's
+    next-turn numbering is observable without a real pipeline. ``turn_seq``
+    reflects the seeded value, as the real accessor pair does.
     """
-    engine = MagicMock()
     sr2 = MagicMock()
     sr2.seeded_seq: list[int] = []
     sr2._seq = -1
@@ -186,9 +186,9 @@ def _engine_stub() -> MagicMock:
     def _seed(turn_seq: int) -> None:
         sr2.seeded_seq.append(turn_seq)
         sr2._seq = turn_seq
+        sr2.turn_seq = turn_seq
 
-    engine.seed_turn_seq = _seed
-    sr2._engine = engine
+    sr2.seed_turn_seq = _seed
     return sr2
 
 
@@ -199,7 +199,9 @@ class _TakeoverAgent:
     replaces the internal Session, which starts with fresh history and its own
     SR2. Here the replacement SR2 is a stub engine recording the continuation
     re-seat, so the takeover's per-identity state is observable without a
-    pipeline.
+    pipeline. The re-seat arrives through the public accessors added by
+    obsidian-qaf0: ``seed_turn_seq`` forwards to the stub SR2, and
+    ``turn_seq`` reads back what the stub last seeded.
     """
 
     def __init__(self, session_id: str, store) -> None:
@@ -220,6 +222,13 @@ class _TakeoverAgent:
         self._session_id = value
         self.history = []
         self.sr2 = _engine_stub()
+
+    @property
+    def turn_seq(self) -> int:
+        return self.sr2.turn_seq
+
+    def seed_turn_seq(self, turn_seq: int) -> None:
+        self.sr2.seed_turn_seq(turn_seq)
 
 
 async def _fake_turn(agent, store) -> None:
