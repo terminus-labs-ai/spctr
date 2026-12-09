@@ -4,7 +4,7 @@
   "gate": {
     "candidates": {
       "embedding": {
-        "cost": 0.24942,
+        "cost": 0.05628,
         "delta_correctness": -0.1875,
         "delta_recall": -0.125,
         "disqualified_by": [],
@@ -14,7 +14,7 @@
         "unresolved_tie": false
       },
       "graph": {
-        "cost": 0.24942,
+        "cost": 0.05628,
         "delta_correctness": -0.1875,
         "delta_recall": -0.125,
         "disqualified_by": [],
@@ -24,7 +24,7 @@
         "unresolved_tie": false
       },
       "structured": {
-        "cost": 0.24942,
+        "cost": 0.05628,
         "delta_correctness": -0.1875,
         "delta_recall": -0.125,
         "disqualified_by": [],
@@ -34,7 +34,7 @@
         "unresolved_tie": false
       },
       "vector_hybrid": {
-        "cost": 0.25662,
+        "cost": 0.05772,
         "delta_correctness": -0.1875,
         "delta_recall": -0.125,
         "disqualified_by": [],
@@ -55,11 +55,11 @@
   ],
   "inputs": {
     "arm_run_dirs": {
-      "baseline": "arms/baseline/c18ba7a1ed3c770e9f90c4ada59d368986f76b55634e74603ea120aa236fcaa4+964d32bdd9ad5f60ad9fc97a1bd0b0e7e03cb000",
-      "embedding": "arms/embedding/c18ba7a1ed3c770e9f90c4ada59d368986f76b55634e74603ea120aa236fcaa4+964d32bdd9ad5f60ad9fc97a1bd0b0e7e03cb000",
-      "graph": "arms/graph/c18ba7a1ed3c770e9f90c4ada59d368986f76b55634e74603ea120aa236fcaa4+964d32bdd9ad5f60ad9fc97a1bd0b0e7e03cb000",
-      "structured": "arms/structured/c18ba7a1ed3c770e9f90c4ada59d368986f76b55634e74603ea120aa236fcaa4+964d32bdd9ad5f60ad9fc97a1bd0b0e7e03cb000",
-      "vector_hybrid": "arms/vector_hybrid/c18ba7a1ed3c770e9f90c4ada59d368986f76b55634e74603ea120aa236fcaa4+964d32bdd9ad5f60ad9fc97a1bd0b0e7e03cb000"
+      "baseline": "arms/baseline/b1e7557000c5a9d16c003cd2c46ae9ad6860a5cd+2304d3e6ef1bb684818b5484caa92713f02617e42f4d695982a03020603b9ca9",
+      "embedding": "arms/embedding/b1e7557000c5a9d16c003cd2c46ae9ad6860a5cd+2304d3e6ef1bb684818b5484caa92713f02617e42f4d695982a03020603b9ca9",
+      "graph": "arms/graph/b1e7557000c5a9d16c003cd2c46ae9ad6860a5cd+2304d3e6ef1bb684818b5484caa92713f02617e42f4d695982a03020603b9ca9",
+      "structured": "arms/structured/b1e7557000c5a9d16c003cd2c46ae9ad6860a5cd+2304d3e6ef1bb684818b5484caa92713f02617e42f4d695982a03020603b9ca9",
+      "vector_hybrid": "arms/vector_hybrid/b1e7557000c5a9d16c003cd2c46ae9ad6860a5cd+2304d3e6ef1bb684818b5484caa92713f02617e42f4d695982a03020603b9ca9"
     },
     "arms": [
       "baseline",
@@ -95,24 +95,24 @@
   },
   "latency": {
     "baseline": {
-      "median": 0.0004277540137991309,
-      "p95": 0.0017022929969243705
+      "median": 0.00041281600715592504,
+      "p95": 0.0012991050025448203
     },
     "embedding": {
-      "median": 0.0018366550211794674,
-      "p95": 0.006160619028378278
+      "median": 0.0018131730030290782,
+      "p95": 0.0064222069922834635
     },
     "graph": {
-      "median": 0.000684047001414001,
-      "p95": 0.002759049995802343
+      "median": 0.0006842170259915292,
+      "p95": 0.003206163994036615
     },
     "structured": {
-      "median": 0.0006220999639481306,
-      "p95": 0.0014671199605800211
+      "median": 0.000638310972135514,
+      "p95": 0.0014837320195510983
     },
     "vector_hybrid": {
-      "median": 0.0006766929873265326,
-      "p95": 0.0020430239965207875
+      "median": 0.0006834359955973923,
+      "p95": 0.001982691988814622
     }
   },
   "limitations": [
@@ -124,7 +124,7 @@
     "bounded-context-endurance-500-turn": {
       "baseline": {
         "correctness": 1.0,
-        "cost": 0.06447,
+        "cost": 0.01317,
         "hallucination": 0,
         "irrelevant_context": 0.9263157894736842,
         "latency": {
@@ -142,7 +142,7 @@
       },
       "embedding": {
         "correctness": 1.0,
-        "cost": 0.06447,
+        "cost": 0.01317,
         "hallucination": 0,
         "irrelevant_context": 0.9263157894736842,
         "latency": {
@@ -160,7 +160,7 @@
       },
       "graph": {
         "correctness": 1.0,
-        "cost": 0.06447,
+        "cost": 0.01317,
         "hallucination": 0,
         "irrelevant_context": 0.9263157894736842,
         "latency": {
@@ -178,7 +178,7 @@
       },
       "structured": {
         "correctness": 1.0,
-        "cost": 0.06447,
+        "cost": 0.01317,
         "hallucination": 0,
         "irrelevant_context": 0.9263157894736842,
         "latency": {
@@ -196,7 +196,7 @@
       },
       "vector_hybrid": {
         "correctness": 1.0,
-        "cost": 0.06447,
+        "cost": 0.01317,
         "hallucination": 0,
         "irrelevant_context": 0.9263157894736842,
         "latency": {
@@ -216,7 +216,7 @@
     "cage-composition": {
       "baseline": {
         "correctness": 1.0,
-        "cost": 0.00807,
+        "cost": 0.00207,
         "hallucination": 0,
         "irrelevant_context": 0.26,
         "latency": {
@@ -234,7 +234,7 @@
       },
       "embedding": {
         "correctness": 1.0,
-        "cost": 0.00807,
+        "cost": 0.00207,
         "hallucination": 0,
         "irrelevant_context": 0.26,
         "latency": {
@@ -252,7 +252,7 @@
       },
       "graph": {
         "correctness": 1.0,
-        "cost": 0.00807,
+        "cost": 0.00207,
         "hallucination": 0,
         "irrelevant_context": 0.26,
         "latency": {
@@ -270,7 +270,7 @@
       },
       "structured": {
         "correctness": 1.0,
-        "cost": 0.00807,
+        "cost": 0.00207,
         "hallucination": 0,
         "irrelevant_context": 0.26,
         "latency": {
@@ -288,7 +288,7 @@
       },
       "vector_hybrid": {
         "correctness": 1.0,
-        "cost": 0.00807,
+        "cost": 0.00207,
         "hallucination": 0,
         "irrelevant_context": 0.26,
         "latency": {
@@ -308,7 +308,7 @@
     "continuity-service-failure": {
       "baseline": {
         "correctness": 1.0,
-        "cost": 0.007635,
+        "cost": 0.001815,
         "hallucination": 0,
         "irrelevant_context": 0.3402061855670103,
         "latency": {
@@ -326,7 +326,7 @@
       },
       "embedding": {
         "correctness": 1.0,
-        "cost": 0.007635,
+        "cost": 0.001815,
         "hallucination": 0,
         "irrelevant_context": 0.3402061855670103,
         "latency": {
@@ -344,7 +344,7 @@
       },
       "graph": {
         "correctness": 1.0,
-        "cost": 0.007635,
+        "cost": 0.001815,
         "hallucination": 0,
         "irrelevant_context": 0.3402061855670103,
         "latency": {
@@ -362,7 +362,7 @@
       },
       "structured": {
         "correctness": 1.0,
-        "cost": 0.007635,
+        "cost": 0.001815,
         "hallucination": 0,
         "irrelevant_context": 0.3402061855670103,
         "latency": {
@@ -380,7 +380,7 @@
       },
       "vector_hybrid": {
         "correctness": 1.0,
-        "cost": 0.007635,
+        "cost": 0.001815,
         "hallucination": 0,
         "irrelevant_context": 0.3402061855670103,
         "latency": {
@@ -400,7 +400,7 @@
     "correction-supersession": {
       "baseline": {
         "correctness": 1.0,
-        "cost": 0.007515,
+        "cost": 0.001755,
         "hallucination": 0,
         "irrelevant_context": 0.3333333333333333,
         "latency": {
@@ -418,7 +418,7 @@
       },
       "embedding": {
         "correctness": 1.0,
-        "cost": 0.007515,
+        "cost": 0.001755,
         "hallucination": 0,
         "irrelevant_context": 0.3333333333333333,
         "latency": {
@@ -436,7 +436,7 @@
       },
       "graph": {
         "correctness": 1.0,
-        "cost": 0.007515,
+        "cost": 0.001755,
         "hallucination": 0,
         "irrelevant_context": 0.3333333333333333,
         "latency": {
@@ -454,7 +454,7 @@
       },
       "structured": {
         "correctness": 1.0,
-        "cost": 0.007515,
+        "cost": 0.001755,
         "hallucination": 0,
         "irrelevant_context": 0.3333333333333333,
         "latency": {
@@ -472,7 +472,7 @@
       },
       "vector_hybrid": {
         "correctness": 1.0,
-        "cost": 0.007515,
+        "cost": 0.001755,
         "hallucination": 0,
         "irrelevant_context": 0.3333333333333333,
         "latency": {
@@ -492,7 +492,7 @@
     "cross-project-dependency": {
       "baseline": {
         "correctness": 1.0,
-        "cost": 0.007455,
+        "cost": 0.001755,
         "hallucination": 0,
         "irrelevant_context": 0.3263157894736842,
         "latency": {
@@ -510,7 +510,7 @@
       },
       "embedding": {
         "correctness": 1.0,
-        "cost": 0.007455,
+        "cost": 0.001755,
         "hallucination": 0,
         "irrelevant_context": 0.3263157894736842,
         "latency": {
@@ -528,7 +528,7 @@
       },
       "graph": {
         "correctness": 1.0,
-        "cost": 0.007455,
+        "cost": 0.001755,
         "hallucination": 0,
         "irrelevant_context": 0.3263157894736842,
         "latency": {
@@ -546,7 +546,7 @@
       },
       "structured": {
         "correctness": 1.0,
-        "cost": 0.007455,
+        "cost": 0.001755,
         "hallucination": 0,
         "irrelevant_context": 0.3263157894736842,
         "latency": {
@@ -564,7 +564,7 @@
       },
       "vector_hybrid": {
         "correctness": 1.0,
-        "cost": 0.007455,
+        "cost": 0.001755,
         "hallucination": 0,
         "irrelevant_context": 0.3263157894736842,
         "latency": {
@@ -584,7 +584,7 @@
     "episode_close_paraphrase_return": {
       "baseline": {
         "correctness": 1.0,
-        "cost": 0.026445,
+        "cost": 0.007605,
         "hallucination": 0,
         "irrelevant_context": 0.15422885572139303,
         "latency": {
@@ -602,7 +602,7 @@
       },
       "embedding": {
         "correctness": 1.0,
-        "cost": 0.02022,
+        "cost": 0.00636,
         "hallucination": 0,
         "irrelevant_context": 0.0,
         "latency": {
@@ -620,7 +620,7 @@
       },
       "graph": {
         "correctness": 1.0,
-        "cost": 0.02022,
+        "cost": 0.00636,
         "hallucination": 0,
         "irrelevant_context": 0.0,
         "latency": {
@@ -638,7 +638,7 @@
       },
       "structured": {
         "correctness": 1.0,
-        "cost": 0.02022,
+        "cost": 0.00636,
         "hallucination": 0,
         "irrelevant_context": 0.0,
         "latency": {
@@ -656,7 +656,7 @@
       },
       "vector_hybrid": {
         "correctness": 1.0,
-        "cost": 0.02022,
+        "cost": 0.00636,
         "hallucination": 0,
         "irrelevant_context": 0.0,
         "latency": {
@@ -676,7 +676,7 @@
     "long-horizon-cap-overflow": {
       "baseline": {
         "correctness": 1.0,
-        "cost": 0.2169,
+        "cost": 0.04428,
         "hallucination": 0,
         "irrelevant_context": 0.043211167750377685,
         "latency": {
@@ -694,7 +694,7 @@
       },
       "embedding": {
         "correctness": 0.0,
-        "cost": 0.0882,
+        "cost": 0.01854,
         "hallucination": 0,
         "irrelevant_context": 0.0,
         "latency": {
@@ -712,7 +712,7 @@
       },
       "graph": {
         "correctness": 0.0,
-        "cost": 0.0882,
+        "cost": 0.01854,
         "hallucination": 0,
         "irrelevant_context": 0.0,
         "latency": {
@@ -730,7 +730,7 @@
       },
       "structured": {
         "correctness": 0.0,
-        "cost": 0.0882,
+        "cost": 0.01854,
         "hallucination": 0,
         "irrelevant_context": 0.0,
         "latency": {
@@ -748,7 +748,7 @@
       },
       "vector_hybrid": {
         "correctness": 0.0,
-        "cost": 0.0954,
+        "cost": 0.01998,
         "hallucination": 0,
         "irrelevant_context": 0.08353221957040573,
         "latency": {
@@ -768,7 +768,7 @@
     "long-topic-switching-and-return": {
       "baseline": {
         "correctness": 1.0,
-        "cost": 0.007875,
+        "cost": 0.001875,
         "hallucination": 0,
         "irrelevant_context": 0.35,
         "latency": {
@@ -786,7 +786,7 @@
       },
       "embedding": {
         "correctness": 1.0,
-        "cost": 0.007875,
+        "cost": 0.001875,
         "hallucination": 0,
         "irrelevant_context": 0.35,
         "latency": {
@@ -804,7 +804,7 @@
       },
       "graph": {
         "correctness": 1.0,
-        "cost": 0.007875,
+        "cost": 0.001875,
         "hallucination": 0,
         "irrelevant_context": 0.35,
         "latency": {
@@ -822,7 +822,7 @@
       },
       "structured": {
         "correctness": 1.0,
-        "cost": 0.007875,
+        "cost": 0.001875,
         "hallucination": 0,
         "irrelevant_context": 0.35,
         "latency": {
@@ -840,7 +840,7 @@
       },
       "vector_hybrid": {
         "correctness": 1.0,
-        "cost": 0.007875,
+        "cost": 0.001875,
         "hallucination": 0,
         "irrelevant_context": 0.35,
         "latency": {
@@ -860,7 +860,7 @@
     "per-agent-policy-isolation": {
       "baseline": {
         "correctness": 1.0,
-        "cost": 0.00768,
+        "cost": 0.0018,
         "hallucination": 0,
         "irrelevant_context": 0.336734693877551,
         "latency": {
@@ -878,7 +878,7 @@
       },
       "embedding": {
         "correctness": 1.0,
-        "cost": 0.00768,
+        "cost": 0.0018,
         "hallucination": 0,
         "irrelevant_context": 0.336734693877551,
         "latency": {
@@ -896,7 +896,7 @@
       },
       "graph": {
         "correctness": 1.0,
-        "cost": 0.00768,
+        "cost": 0.0018,
         "hallucination": 0,
         "irrelevant_context": 0.336734693877551,
         "latency": {
@@ -914,7 +914,7 @@
       },
       "structured": {
         "correctness": 1.0,
-        "cost": 0.00768,
+        "cost": 0.0018,
         "hallucination": 0,
         "irrelevant_context": 0.336734693877551,
         "latency": {
@@ -932,7 +932,7 @@
       },
       "vector_hybrid": {
         "correctness": 1.0,
-        "cost": 0.00768,
+        "cost": 0.0018,
         "hallucination": 0,
         "irrelevant_context": 0.336734693877551,
         "latency": {
@@ -952,7 +952,7 @@
     "personal-preference-across-projects": {
       "baseline": {
         "correctness": 1.0,
-        "cost": 0.00762,
+        "cost": 0.0018,
         "hallucination": 0,
         "irrelevant_context": 0.36082474226804123,
         "latency": {
@@ -970,7 +970,7 @@
       },
       "embedding": {
         "correctness": 1.0,
-        "cost": 0.00762,
+        "cost": 0.0018,
         "hallucination": 0,
         "irrelevant_context": 0.36082474226804123,
         "latency": {
@@ -988,7 +988,7 @@
       },
       "graph": {
         "correctness": 1.0,
-        "cost": 0.00762,
+        "cost": 0.0018,
         "hallucination": 0,
         "irrelevant_context": 0.36082474226804123,
         "latency": {
@@ -1006,7 +1006,7 @@
       },
       "structured": {
         "correctness": 1.0,
-        "cost": 0.00762,
+        "cost": 0.0018,
         "hallucination": 0,
         "irrelevant_context": 0.36082474226804123,
         "latency": {
@@ -1024,7 +1024,7 @@
       },
       "vector_hybrid": {
         "correctness": 1.0,
-        "cost": 0.00762,
+        "cost": 0.0018,
         "hallucination": 0,
         "irrelevant_context": 0.36082474226804123,
         "latency": {
@@ -1044,7 +1044,7 @@
     "project-resumption-intervening-live-changes": {
       "baseline": {
         "correctness": 1.0,
-        "cost": 0.007485,
+        "cost": 0.001725,
         "hallucination": 0,
         "irrelevant_context": 0.34375,
         "latency": {
@@ -1062,7 +1062,7 @@
       },
       "embedding": {
         "correctness": 1.0,
-        "cost": 0.007485,
+        "cost": 0.001725,
         "hallucination": 0,
         "irrelevant_context": 0.34375,
         "latency": {
@@ -1080,7 +1080,7 @@
       },
       "graph": {
         "correctness": 1.0,
-        "cost": 0.007485,
+        "cost": 0.001725,
         "hallucination": 0,
         "irrelevant_context": 0.34375,
         "latency": {
@@ -1098,7 +1098,7 @@
       },
       "structured": {
         "correctness": 1.0,
-        "cost": 0.007485,
+        "cost": 0.001725,
         "hallucination": 0,
         "irrelevant_context": 0.34375,
         "latency": {
@@ -1116,7 +1116,7 @@
       },
       "vector_hybrid": {
         "correctness": 1.0,
-        "cost": 0.007485,
+        "cost": 0.001725,
         "hallucination": 0,
         "irrelevant_context": 0.34375,
         "latency": {
@@ -1136,7 +1136,7 @@
     "relevant-episodic-recovery": {
       "baseline": {
         "correctness": 1.0,
-        "cost": 0.00762,
+        "cost": 0.0018,
         "hallucination": 0,
         "irrelevant_context": 0.32989690721649484,
         "latency": {
@@ -1154,7 +1154,7 @@
       },
       "embedding": {
         "correctness": 1.0,
-        "cost": 0.00762,
+        "cost": 0.0018,
         "hallucination": 0,
         "irrelevant_context": 0.32989690721649484,
         "latency": {
@@ -1172,7 +1172,7 @@
       },
       "graph": {
         "correctness": 1.0,
-        "cost": 0.00762,
+        "cost": 0.0018,
         "hallucination": 0,
         "irrelevant_context": 0.32989690721649484,
         "latency": {
@@ -1190,7 +1190,7 @@
       },
       "structured": {
         "correctness": 1.0,
-        "cost": 0.00762,
+        "cost": 0.0018,
         "hallucination": 0,
         "irrelevant_context": 0.32989690721649484,
         "latency": {
@@ -1208,7 +1208,7 @@
       },
       "vector_hybrid": {
         "correctness": 1.0,
-        "cost": 0.00762,
+        "cost": 0.0018,
         "hallucination": 0,
         "irrelevant_context": 0.32989690721649484,
         "latency": {
@@ -1228,7 +1228,7 @@
     "restart": {
       "baseline": {
         "correctness": 1.0,
-        "cost": 0.007575,
+        "cost": 0.001815,
         "hallucination": 0,
         "irrelevant_context": 0.3125,
         "latency": {
@@ -1246,7 +1246,7 @@
       },
       "embedding": {
         "correctness": 1.0,
-        "cost": 0.007575,
+        "cost": 0.001815,
         "hallucination": 0,
         "irrelevant_context": 0.3125,
         "latency": {
@@ -1264,7 +1264,7 @@
       },
       "graph": {
         "correctness": 1.0,
-        "cost": 0.007575,
+        "cost": 0.001815,
         "hallucination": 0,
         "irrelevant_context": 0.3125,
         "latency": {
@@ -1282,7 +1282,7 @@
       },
       "structured": {
         "correctness": 1.0,
-        "cost": 0.007575,
+        "cost": 0.001815,
         "hallucination": 0,
         "irrelevant_context": 0.3125,
         "latency": {
@@ -1300,7 +1300,7 @@
       },
       "vector_hybrid": {
         "correctness": 1.0,
-        "cost": 0.007575,
+        "cost": 0.001815,
         "hallucination": 0,
         "irrelevant_context": 0.3125,
         "latency": {
@@ -1321,7 +1321,7 @@
   "published_metrics": {
     "baseline": {
       "correctness": 1.0,
-      "cost": 0.384345,
+      "cost": 0.083265,
       "hallucination": 0,
       "irrelevant_context": 0.2977337375113953,
       "latency": {
@@ -1339,7 +1339,7 @@
     "embedding": {
       "closed_residency": 0,
       "correctness": 0.8125,
-      "cost": 0.24942,
+      "cost": 0.05628,
       "hallucination": 0,
       "irrelevant_context": 0.27999234007561247,
       "latency": {
@@ -1357,7 +1357,7 @@
     "graph": {
       "closed_residency": 0,
       "correctness": 0.8125,
-      "cost": 0.24942,
+      "cost": 0.05628,
       "hallucination": 0,
       "irrelevant_context": 0.27999234007561247,
       "latency": {
@@ -1375,7 +1375,7 @@
     "structured": {
       "closed_residency": 0,
       "correctness": 0.8125,
-      "cost": 0.24942,
+      "cost": 0.05628,
       "hallucination": 0,
       "irrelevant_context": 0.27999234007561247,
       "latency": {
@@ -1393,7 +1393,7 @@
     "vector_hybrid": {
       "closed_residency": 0,
       "correctness": 0.8125,
-      "cost": 0.25662,
+      "cost": 0.05772,
       "hallucination": 0,
       "irrelevant_context": 0.2956546312450635,
       "latency": {

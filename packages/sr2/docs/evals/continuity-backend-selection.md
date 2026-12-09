@@ -22,6 +22,19 @@ recall against the full-history baseline and was eliminated at stage 2. See
 "## The re-run (sr2-182) — verdict: second NO-GO" below for the raw table,
 gate journey and commit identities.
 
+**Status (re-publication at the integrated head, sr2-182):** the
+sr2-182 branch was merged with `origin/main` (`c1a4cf5`, integrating
+sr2-186/-187/-188 — input-rate pricing, run-id corpus identity,
+gitignored publication root) and the bakeoff was re-published at the
+integrated head (`b1e7557`, retention protection fix). The verdict is
+**unchanged: no_go** — same stage, same deltas, same per-arm quality
+aggregates; only the cost column moved (input-rate pricing, sr2-186) and
+the run-id changed (the run-id now includes the corpus-tree hash per
+sr2-188). Two consecutive `run_bakeoff` calls at the same HEAD produced
+byte-identical per-arm `metrics.json` (r17-style determinism; the measured
+`latency.json` is outside the byte-identity proof by design — it is wall
+clock and varies run to run).
+
 The original verdict document with every raw number lives on the delivery
 branch — `packages/sr2/docs/evals/continuity-backend-selection.md` at
 `build/sr2-100` (`f2de3af`) — together with its raw artifacts
@@ -186,6 +199,12 @@ amendment dropped a now-false claim that the sr2-179 sweep-cage rows
 contradicted the FR44 corpus addition — they do not on the committed shape),
 results publication `fb6beab`.
 
+The integrated re-publication (this section's tables) was produced at the
+merged head of `build/sr2-182`: merge `c1a4cf5` (integrating `origin/main`
+`49016d2` — sr2-186 input-rate pricing, sr2-187 gitignored publication root,
+sr2-188 run-id corpus identity), retention protection fix `b1e7557`, and
+results publication `b1e75570…+2304d3e6…` per arm.
+
 **What ran (AC19, Amendment 2026-11-17).** Five arms — `baseline`
 (`run_baseline`), `embedding`, `graph`, `structured`, `vector_hybrid`
 (`run_candidate`) — over the amended 13-scenario corpus
@@ -194,21 +213,28 @@ and budgets, deterministic extraction double, pinned price table. The
 machine-readable report is
 `packages/sr2/evals/continuity/results/backend-bakeoff.json`; each arm's
 published `metrics.json`, `latency.json` and `observations.jsonl` sit in
-`results/arms/<arm>/c18ba7a1…+964d32b…/`, named per arm in the report's
-`inputs.arm_run_dirs`. Two consecutive runs at the same HEAD produced
-byte-identical per-arm `metrics.json` (r17-style determinism; the measured
-`latency.json` is outside the byte-identity proof by design).
+`results/arms/<arm>/b1e75570…+2304d3e6…/`, named per arm in the report's
+`inputs.arm_run_dirs`. The run-id's leading hash is the publishing HEAD
+(`b1e7557`, the retention protection fix); the suffix is the corpus-tree
+hash (sr2-188 run-id corpus identity).
 
-**Per-arm published aggregates** (whole-corpus; the sr2-180 Fix's identical
-scored set makes the arms comparable on their face):
+**Per-arm published aggregates** (whole-corpus, input-rate priced per
+sr2-186; the sr2-180 Fix's identical scored set makes the arms comparable
+on their face):
 
 | Arm | correctness | recall | cost (USD) | irr. context | hallucination | stale | leak | background tokens |
 |---|---|---|---|---|---|---|---|---|
-| baseline | 1.0000 | 0.9375 | 0.384345 | 0.2977 | 0 | 0 | 80 | 25090 |
-| embedding | 0.8125 | 0.8125 | 0.249420 | 0.2800 | 0 | 0 | 60 | 16095 |
-| graph | 0.8125 | 0.8125 | 0.249420 | 0.2800 | 0 | 0 | 60 | 16095 |
-| structured | 0.8125 | 0.8125 | 0.249420 | 0.2800 | 0 | 0 | 60 | 16095 |
-| vector_hybrid | 0.8125 | 0.8125 | 0.256620 | 0.2957 | 0 | 0 | 75 | 16575 |
+| baseline | 1.0000 | 0.9375 | 0.083265 | 0.2977 | 0 | 0 | 80 | 25090 |
+| embedding | 0.8125 | 0.8125 | 0.056280 | 0.2800 | 0 | 0 | 60 | 16095 |
+| graph | 0.8125 | 0.8125 | 0.056280 | 0.2800 | 0 | 0 | 60 | 16095 |
+| structured | 0.8125 | 0.8125 | 0.056280 | 0.2800 | 0 | 0 | 60 | 16095 |
+| vector_hybrid | 0.8125 | 0.8125 | 0.057720 | 0.2957 | 0 | 0 | 75 | 16575 |
+
+Cost is priced on **input tokens only** (pinned `evals/continuity/pricing.json`,
+`usd_per_mtok_input` = 3.0, `usd_per_mtok_output` = 15.0, sr2-186): the
+old table's cost column (baseline 0.384345, candidates 0.249420 / 0.256620,
+run `c18ba7a1…`) was a blended input+output reading under the pre-sr2-186
+scorer and is superseded, not a backend change.
 
 **Raw per-scenario correctness / recall** (from the report's `per_scenario`
 table; FR44's `long-horizon-cap-overflow` is the amended corpus's new
@@ -259,11 +285,11 @@ warm-up discarded; outside the byte-identity proof):
 
 | Arm | median | p95 |
 |---|---|---|
-| baseline | 0.000428 s | 0.001702 s |
-| embedding | 0.001837 s | 0.006161 s |
-| graph | 0.000684 s | 0.002759 s |
-| structured | 0.000622 s | 0.001467 s |
-| vector_hybrid | 0.000677 s | 0.002043 s |
+| baseline | 0.000413 s | 0.001299 s |
+| embedding | 0.001813 s | 0.006422 s |
+| graph | 0.000684 s | 0.003206 s |
+| structured | 0.000638 s | 0.001484 s |
+| vector_hybrid | 0.000683 s | 0.001983 s |
 
 These medians vary run to run (wall clock) and never entered the decision:
 they are published for the spec session's evidence.
