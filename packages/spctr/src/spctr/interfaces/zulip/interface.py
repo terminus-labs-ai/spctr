@@ -29,44 +29,45 @@ whole-config reload:
   per https://zulip.com/api/register-queue; a message event never carries an
   invented bot flag.
 - A triggered cold topic is probed through the topic history API
-  (https://zulip.com/api/get-messages, narrow JSON-encoded). The current
-  trigger and eligible siblings from the same event batch are already in
-  that fetch, so their message IDs are excluded. Of what is left, a message
-  sent from this process's own registration account (the response's
-  ``user_id``) is context, not prior content (FR 9a): when every remaining
-  message carries that sender, the turn is admitted and those messages are
-  placed in the new Session's history in chronological order before the
-  trigger as assistant-authored context — never as commands. Any other
-  sender's message, another bot's included, refuses the topic with an
-  explicit unsupported-history reply and NO model/tool work until complete
-  history restoration ships. Fresh messages this process already admitted
-  in-process never make a new topic look populated. A probe failure or
-  malformed answer blocks the model turn with an explicit error.
+  (https://zulip.com/api/get-messages, narrow JSON-encoded) and restored
+  (spc-1137, FR 37), never refused: the fetch is bounded to the topic's
+  newest ``history_restore_limit`` messages, and the current trigger and
+  eligible siblings from the same event batch are already in it, so their
+  message IDs are excluded. What remains becomes the new Session's
+  history, oldest first: a message sent from this process's own
+  registration account (the response's ``user_id``) is assistant context,
+  never a command (FR 9a); every other sender's message — another bot's
+  included — is a user turn prefixed with the sender's name. An entry
+  without a readable id or text is skipped. Fresh messages this process
+  already admitted in-process never make a new topic look populated.
+  Only a probe failure or malformed answer still blocks the model turn:
+  one explicit reply, no model/tool work.
 - Humans the ``users`` list admits (empty = any human) in admitted
   channels trigger turns; bots and the bot's own account (registration
   ``realm_users``/``user_id``) never do, and unadmitted channels are
   ignored without model work. With ``mention_only`` a topic with no active
   Session starts only on a mention of the bot (spc-1013).
 - With ``topic_owner_routing`` (spc-1071) one owner bot answers per topic:
-  the first event for an unrecorded topic resolves that topic's opener
-  (its oldest message, one bounded fetch via ``anchor: "oldest"``) and
-  records the owner — ``self`` when the opener mentions this bot,
-  ``other`` when it mentions a non-wildcard realm identity that is not
-  this bot (a human's included), ``unowned`` when it carries no such
-  mention or was itself bot-/self-authored. After the opener only BOT
-  mentions move the owner (Diego ruling 2026-11-16): a later message
-  mentioning this bot re-records ``self``, one mentioning another
-  registered bot (by name or ``|id``) re-records ``other``, and a
-  mention of a human — a quote-reply ``@_**Name|id** [said]``
-  attribution included — or an untagged message changes nothing. A
-  message in a topic recorded ``other`` is dropped silently before the
-  ``!stop`` check, the Session probe, the ``mention_only`` gate and the
-  indicator; a topic recorded ``self`` plays the role an active Session
-  plays for ``mention_only``. A failed opener fetch records nothing —
-  not even a claim from the trigger message itself — and evaluation
-  proceeds as today (fail-open: a transport error is never a lockout,
-  and the next event retries the fetch). The map is in-process, survives
-  whole-config reloads, and clears on restart.
+  the first event for an unrecorded topic reads that topic's newest
+  ``owner_window`` messages in one bounded fetch and seeds the owner —
+  a bot mention in the triggering message decides first, otherwise the
+  most recent bot mention among the window decides: ``self`` for this
+  bot, ``other`` for another registered bot (by name or ``|id``).
+  Bot- or self-authored entries name no owner (loop guard), a human
+  mention or wildcard never decides, and no bot mention anywhere records
+  ``unowned``. After the seed only BOT mentions move the owner (Diego
+  ruling 2026-11-16): a later message mentioning this bot re-records
+  ``self``, one mentioning another registered bot (by name or ``|id``)
+  re-records ``other``, and a mention of a human — a quote-reply
+  ``@_**Name|id** [said]`` attribution included — or an untagged message
+  changes nothing. A message in a topic recorded ``other`` is dropped
+  silently before the ``!stop`` check, the Session probe, the
+  ``mention_only`` gate and the indicator; a topic recorded ``self``
+  plays the role an active Session plays for ``mention_only``. A failed
+  seed fetch records nothing — not even a claim from the trigger message
+  itself — and evaluation proceeds as today (fail-open: a transport
+  error is never a lockout, and the next event retries the fetch). The
+  map is in-process, survives whole-config reloads, and clears on restart.
 - An admitted turn posts ``thinking_message`` in its topic before the
   model call, streams through ``Session.stream_message``, and the answer
   (or ``error_message``) replaces the placeholder by edit, chunked past

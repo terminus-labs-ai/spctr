@@ -743,16 +743,21 @@ queue — it fetches no history and makes no model request.
   as new messages; if the final edit fails (for example the realm's edit
   time limit expired on a long turn), the answer is sent as new messages.
   A model error edits the placeholder to `error_message`. No send or edit
-  failure stops the event loop. The unsupported-history refusal and
-  reminder deliveries stay plain messages with no placeholder.
+  failure stops the event loop. The probe-failure reply and reminder
+  deliveries stay plain messages with no placeholder.
 - Model turns are serialized globally; concurrent messages in the same
   topic share one Session and keep ordered history, and distinct topics
   stay isolated.
-- Until history restoration ships, a topic that holds any message
-  besides the trigger and messages this process already admitted —
-  including bot-only alerts — gets an explicit unsupported-history reply
-  with no model/tool work, and a failed history probe blocks the turn the
-  same way.
+- History restoration (spc-1137, FR 37): a cold topic — no archive to
+  restore, no active Session in this process — is restored from Zulip
+  history, never refused. One bounded fetch reads the topic's newest
+  `history_restore_limit` messages (the same bound caps the probe) and
+  rebuilds the new Session's history oldest first: this account's own
+  messages as assistant turns — context, never commands — and every other
+  sender's, another bot's included, as user turns prefixed with the
+  sender's name. The trigger and messages this process already admitted
+  are excluded by ID, so they never masquerade as prior content. Only a
+  failed fetch still blocks: one explicit reply, no model or tool work.
 - `stop()` closes all interface-owned Sessions and the transport.
 
 ### Ephemeral chat instance flags (spc-1136)
