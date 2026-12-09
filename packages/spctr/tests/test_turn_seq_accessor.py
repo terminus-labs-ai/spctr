@@ -25,6 +25,7 @@ Covers the AC3 pinning requirements:
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import re
 import sys
@@ -216,11 +217,9 @@ def test_session_seed_and_read_survive_an_sr2_rebuild():
     session.seed_turn_seq(5)
     assert session.turn_seq == 5
 
-    # Mark stale and let the next turn rebuild (no LLM call needed: the
-    # rebuild happens at the top of _stream_turn under the lock).
+    # Mark stale and let the next turn rebuild (the rebuild happens at the
+    # top of _stream_turn under the lock, before the LLM boundary is used).
     session.apply_config(_config(), rebuild_sr2=True)
-
-    import asyncio
 
     async def _one_turn() -> int:
         async for _ in session._stream_turn("hi"):
@@ -338,8 +337,8 @@ def test_repl_takeover_reseats_through_the_public_accessor(tmp_path, monkeypatch
     ``Agent.seed_turn_seq`` and never touches the private engine path."""
     import asyncio
 
-    from sr2.models import Message, TextBlock
-    from test_repl_resume import BASE, _capturing_iface, _entry, _seeded_store
+    from sr2.models import Message, TextBlock  # noqa: F401  (parity with sibling suite)
+    from test_repl_resume import BASE, _capturing_iface, _seeded_store
 
     P = "miranda-repl-20261030-110000"
     store = asyncio.run(_seeded_store([(P, 1, BASE)]))  # archived turn 0
