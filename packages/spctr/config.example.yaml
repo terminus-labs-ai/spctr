@@ -176,6 +176,7 @@ pipeline:
 # Zulip interface (--interface zulip) — see docs/CONFIG-REFERENCE.md
 # zulip:
 #   zuliprc: ~/.sr2/secrets/zulip/miranda.zuliprc   # bot credentials; never inline
+#   api_url: null           # optional API origin override (loopback/testing); the zuliprc site stays canonical
 #   mode: stream            # default; only stream or direct are accepted
 #   peer_id: null           # direct requires an unquoted integer user ID; missing/null fails startup
 #                           # strings, booleans and floats are rejected; ignored in stream mode
@@ -188,6 +189,11 @@ pipeline:
 #   channel_areas:          # string channel ID -> area; "" = no area; else the channel name
 #     "2": ""
 #   history_restore_limit: 100  # stream mode: newest messages restored into a cold topic's Session
+#   # ephemeral chat instance (spc-1136): read once at startup; a restart
+#   # (not a config reload) is required to change these
+#   idle_ttl: 0                       # stream mode: exit 0 after this many idle seconds; 0 = never
+#   wake_anchor: null                 # stream mode: startup catch-up message id or schedule-<stamp>
+#   wake_catch_up_limit: 50           # stream mode: newer messages fetched per channel at wake
 #   # working indicator (stream mode): placeholder, then the answer by edit
 #   max_message_length: 10000                    # longer answers are chunked
 #   thinking_message: "⏳ Thinking..."            # posted before the model call
