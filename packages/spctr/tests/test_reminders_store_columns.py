@@ -27,9 +27,15 @@ from spctr import reminders
 from spctr.reminders.store import (
     _COLUMNS,
     _RETRY_COLUMN,
-    Reminder,
-    ReminderStore,
 )
+
+# spc-1154: everything in this file drives the sqlite implementation
+# (the column single source, the `_connect` seam, the spc-1075
+# construction/migration lifecycle).  The dual-mode facade is gone, so
+# the store under test is the sqlite class itself, imported under the
+# historical name the pins were written against.
+from spctr.reminders.base_sqlite import SqliteReminderStore as ReminderStore
+from spctr.reminders.base_sqlite import Reminder
 
 UTC = timezone.utc
 
@@ -525,6 +531,30 @@ def test_retry_after_failed_pass_reaches_the_retry_schedule(tmp_path: Path):
     # The retry schedule, not due_at, decides when the next attempt is due.
     assert [r.id for r in store.due(now=retry_at)] == ["r1"]
     assert store.due(now=retry_at - timedelta(minutes=1)) == []
+
+
+def test_cancel_writes_the_fr20_cancelled_status(tmp_path: Path):
+    """FR20 on the sqlite implementation: cancel moves a pending row to
+    ``cancelled`` and returns True only when this call won the race.
+
+    spc-1154 re-anchor: this sqlite status semantic was previously
+    reached by handing a ``.sqlite`` path to the dual-mode facade; the
+    sqlite class is now constructed directly (the file store's own
+    completed state, ``delivered``, is pinned by
+    test_reminders_files.py::test_complete_operates_on_files).
+    """
+    store = ReminderStore(tmp_path / "reminders.sqlite")
+    store.create(_row())
+    assert store.cancel("r1") is True
+    assert store.get("r1").status == "cancelled"
+    # Already cancelled: a second cancel wins nothing.
+    assert store.cancel("r1") is False
+    # And a delivered row is never cancelled by cancel().
+    store.create(_row(id="ignored"))
+    store.claim("r2")
+    store.mark_delivered("r2", NOW)
+    assert store.cancel("r2") is False
+    assert store.get("r2").status == "delivered"
 
 
 def test_fresh_path_migrates_exactly_once_across_two_operations(

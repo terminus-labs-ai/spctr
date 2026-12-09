@@ -798,6 +798,12 @@ store at the old default (`state/{agent}/reminders.sqlite`) migrates once
 on first start — its rows become files and the sqlite file is renamed
 `reminders.sqlite.migrated-<stamp>` in place, never deleted.
 
+An explicit `store_path` ending in `.sqlite` or `.db` is the one exception:
+the wiring serves it with the legacy sqlite implementation, selected at
+construction (spc-1154) — the file store itself has no sqlite code path. A
+legacy sqlite file named this way keeps its semantics for its whole life;
+it never migrates to files.
+
 ### Delivery is per platform (spc-176)
 
 An agent's reminders live in ONE store shared by every interface of that

@@ -26,9 +26,15 @@ from spctr.interfaces.discord.interface import DiscordInterface
 from spctr.reminders import (
   DeliveryLoop,
   Reminder,
-  ReminderStore,
   ReminderTool,
 )
+
+# spc-1154: every store here is an explicit ``*.sqlite`` path (the
+# Runtime's own wiring, through the selector, hands such a path to the
+# sqlite implementation), so the alias this file's annotations use is
+# that class, imported directly.
+from spctr.reminders.base_sqlite import SqliteReminderStore as ReminderStore
+
 from spctr.reminders.tool import turn_scope
 
 UTC = ZoneInfo("UTC")

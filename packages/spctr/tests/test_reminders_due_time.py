@@ -39,9 +39,13 @@ from spctr.reminders import (
     DeliveryLoop,
     Reminder,
     ReminderOrigin,
-    ReminderStore,
     ReminderTool,
 )
+
+# spc-1154: this file's store is an explicit ``*.sqlite`` path, so the
+# store under test is the sqlite implementation — built directly now
+# that the dual-mode facade is gone.  Semantics unchanged.
+from spctr.reminders.base_sqlite import SqliteReminderStore as ReminderStore
 from spctr.reminders.tool import (
     NO_INTERFACE_ERROR,
     turn_scope,

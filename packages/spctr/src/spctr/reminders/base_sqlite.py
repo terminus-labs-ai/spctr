@@ -185,15 +185,7 @@ class SqliteReminderStore:
         # directory is guaranteed to exist, so migrating at construction
         # creates nothing new and preserves the pre-lazy-init behaviour
         # that test_reminders_due_time.py::test_r4 relies on.
-        if (
-            self._path != ":memory:"
-            and getattr(self, "_sqlite_store", True) is not False
-            and Path(self._path).exists()
-        ):
-            # The construction-time pass runs only for a real sqlite
-            # file: a subclass whose path is a markdown directory
-            # (``_sqlite_store`` false, set before ``super().__init__``)
-            # never touches it.
+        if self._path != ":memory:" and Path(self._path).exists():
             self._ensure_ready()
 
     def _ensure_ready(self) -> None:
@@ -233,14 +225,6 @@ class SqliteReminderStore:
         self._ready = True
 
     def _connect(self) -> sqlite3.Connection:
-        # A subclass whose path is not a sqlite file at all (the FR 39
-        # directory store, ``spctr.reminders.store.ReminderStore``) sets
-        # this and never reaches the sqlite connection.
-        if getattr(self, "_sqlite_store", True) is False:
-            raise sqlite3.OperationalError(
-                "reminder store is a markdown file store; no sqlite "
-                f"connection exists for {self._path!r}"
-            )
         self._ensure_ready()
         conn = sqlite3.connect(self._path, timeout=10.0)
         # Map rows to Reminder by column name, never by position (spc-144).
@@ -311,6 +295,23 @@ class SqliteReminderStore:
             else:
                 values.append(getattr(row, col))
         return tuple(values)
+
+    def _scan(self) -> list[Reminder]:
+        """Every stored row, in due order (``ORDER BY due_at, id``, the
+        FR19 list's order) — the whole table, unfiltered by status,
+        platform or due time.
+
+        The FR19 list reads it through ``_scan_async``: pending rows plus
+        failed ones inside the window are the tool's choice to make, not
+        the store's.
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT {", ".join(_COLUMNS)}
+                    FROM reminders
+                    ORDER BY due_at, id"""
+            ).fetchall()
+        return [self._row_to_reminder(r) for r in rows]
 
     def due(
         self,
@@ -490,6 +491,9 @@ class SqliteReminderStore:
         return Reminder(**values)
 
     # ---- async facades (run the sync core off the event loop) --------------
+
+    async def _scan_async(self) -> list[Reminder]:
+        return await asyncio.to_thread(self._scan)
 
     async def create_async(self, row: Reminder) -> str:
         return await asyncio.to_thread(self.create, row)
