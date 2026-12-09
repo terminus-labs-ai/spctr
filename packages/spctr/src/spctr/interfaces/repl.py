@@ -820,6 +820,21 @@ class REPLInterface:
         escaping the await still cancels the turn; if it escapes the loop
         entirely, Ctrl-C behaves as it always did there: hard exit.
         """
+        # Skill-file freshness (spc-1151): the seam Runtime.apply_config
+        # already provides for per-message rescans (spc-110) only fires where
+        # an interface calls apply_config, and the repl historically called
+        # it just for /model — so a long-lived session served skill content
+        # as of bootstrap. Handing the agent its UNCHANGED config before the
+        # turn runs the rescan and nothing else: every other branch of
+        # apply_config is gated on an observed change, and a failed rescan
+        # keeps the last-good catalog and returns normally, so a turn can
+        # neither crash nor block on it. An unchanged filesystem costs one
+        # stat pass and no log output.
+        try:
+            agent.apply_config(agent.config)
+        except Exception:  # noqa: BLE001 — freshness is best-effort; never eat a turn
+            pass
+
         turn = asyncio.create_task(self._stream_turn(agent, text))
         loop = asyncio.get_running_loop()
         previous_handler = signal.getsignal(signal.SIGINT)
