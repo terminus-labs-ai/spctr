@@ -1,4 +1,6 @@
 """Tests for GrepTool."""
+import os
+
 import pytest
 
 from spctr.tools.registry import ToolRegistry
@@ -492,3 +494,73 @@ async def test_grep_nul_byte_file_skipped(tmp_path) -> None:
     assert "text.txt" in result
     # The NUL-containing binary is skipped, contributing no matches.
     assert "data.bin" not in result
+
+
+# ---------------------------------------------------------------------------
+# Walk safety regression pin (bead spc-1163, AC3)
+#
+# os.walk runs with followlinks=False by default, so the grep walk refuses
+# symlinked directories and cannot cycle. These tests pin that behavior:
+# against an implementation that ever started following links, they fail
+# (duplicated paths / missing results), not just hang.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_grep_walk_does_not_follow_symlink_cycle(tmp_path) -> None:
+    """a/ with up -> ..: grep completes and each file matches exactly once."""
+    from spctr.tools.builtins.grep import GrepTool
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "file.txt").write_text("needle\n", encoding="utf-8")
+    os.symlink("..", str(tmp_path / "a" / "up"))
+
+    tool = GrepTool()
+    result = await tool(pattern="needle", path=str(tmp_path), regex=False)
+
+    # Only the real file, on its real line.
+    assert result.count("needle") == 1
+    assert "a/file.txt" in result
+    # A following implementation would re-enter the loop and emit duplicates
+    # such as a/up/a/file.txt.
+    assert "up/" not in result
+
+
+@pytest.mark.asyncio
+async def test_grep_walk_does_not_descend_symlink_outside_root(tmp_path) -> None:
+    """A symlinked dir pointing outside the root contributes no matches."""
+    from spctr.tools.builtins.grep import GrepTool
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("needle\n", encoding="utf-8")
+
+    inside = tmp_path / "root"
+    inside.mkdir()
+    (inside / "real.txt").write_text("needle\n", encoding="utf-8")
+    os.symlink(str(outside), str(inside / "link"))
+
+    tool = GrepTool()
+    result = await tool(pattern="needle", path=str(inside), regex=False)
+
+    assert "real.txt" in result
+    assert "secret.txt" not in result
+
+
+@pytest.mark.asyncio
+async def test_grep_walk_counts_each_dir_once_with_mutual_symlinks(tmp_path) -> None:
+    """a/ -> b and b/ -> a: files under both are found, each exactly once."""
+    from spctr.tools.builtins.grep import GrepTool
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a" / "a.txt").write_text("needle\n", encoding="utf-8")
+    (tmp_path / "b" / "b.txt").write_text("needle\n", encoding="utf-8")
+    os.symlink("../b", str(tmp_path / "a" / "link_b"))
+    os.symlink("../a", str(tmp_path / "b" / "link_a"))
+
+    tool = GrepTool()
+    result = await tool(pattern="needle", path=str(tmp_path), regex=False)
+
+    assert result.count("needle") == 2
+    assert "a/a.txt" in result
+    assert "b/b.txt" in result

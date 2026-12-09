@@ -6,6 +6,11 @@ import pytest
 from spctr.tools.registry import ToolRegistry
 
 
+def _write_file(path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("", encoding="utf-8")
+
+
 # ---------------------------------------------------------------------------
 # Schema / class-attribute contract
 # ---------------------------------------------------------------------------
@@ -195,3 +200,148 @@ async def test_glob_empty_result_returns_string_not_raise(tmp_path) -> None:
     assert isinstance(result, str)
     # Non-error string signalling that nothing was found.
     assert "no file" in result.lower()
+
+# ---------------------------------------------------------------------------
+# Symlink safety in recursive "**" walks (bead spc-1163)
+#
+# Python's glob.glob(..., recursive=True) descends into symlinked directories,
+# so a symlink cycle (a dir containing "up -> ..") made the walk loop until
+# OS path-length limits: 41+ duplicate paths for one real file. The tool runs
+# in an executor thread a turn timeout cannot cancel, so the walk itself must
+# be safe: never follow symlinked directories, never visit a directory twice.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_glob_recursive_does_not_follow_symlink_cycle(tmp_path) -> None:
+    """a/ with up -> .. plus a real file: each match appears exactly once."""
+    from spctr.tools.builtins.glob import GlobTool
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "target.py").write_text("", encoding="utf-8")
+    os.symlink("..", str(tmp_path / "a" / "up"))
+
+    tool = GlobTool()
+    result = await tool(pattern="**/target.py", path=str(tmp_path))
+
+    assert result.splitlines() == ["a/target.py"]
+
+
+@pytest.mark.asyncio
+async def test_glob_recursive_does_not_follow_self_pointing_symlink(tmp_path) -> None:
+    """a/ with a symlink to itself: terminates, real file once."""
+    from spctr.tools.builtins.glob import GlobTool
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "target.py").write_text("", encoding="utf-8")
+    os.symlink(".", str(tmp_path / "a" / "self"))
+
+    tool = GlobTool()
+    result = await tool(pattern="**/target.py", path=str(tmp_path))
+
+    assert result.splitlines() == ["a/target.py"]
+
+
+@pytest.mark.asyncio
+async def test_glob_recursive_does_not_descend_symlink_outside_root(tmp_path) -> None:
+    """A symlinked dir pointing outside the search root is not descended.
+
+    Documented semantics: recursive '**' never follows symlinked directories.
+    """
+    from spctr.tools.builtins.glob import GlobTool
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "target.py").write_text("", encoding="utf-8")
+
+    inside = tmp_path / "root"
+    inside.mkdir()
+    (inside / "real.py").write_text("", encoding="utf-8")
+    os.symlink(str(outside), str(inside / "link"))
+
+    tool = GlobTool()
+    result = await tool(pattern="**/target.py", path=str(inside))
+    assert "no file" in result.lower()
+
+    result2 = await tool(pattern="**/*.py", path=str(inside))
+    assert result2.splitlines() == ["real.py"]
+
+
+@pytest.mark.asyncio
+async def test_glob_recursive_counts_each_dir_once_with_mutual_symlinks(tmp_path) -> None:
+    """a/ -> b and b/ -> a: real files under both, each exactly once."""
+    from spctr.tools.builtins.glob import GlobTool
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a" / "a.py").write_text("", encoding="utf-8")
+    (tmp_path / "b" / "b.py").write_text("", encoding="utf-8")
+    os.symlink("../b", str(tmp_path / "a" / "link_b"))
+    os.symlink("../a", str(tmp_path / "b" / "link_a"))
+
+    tool = GlobTool()
+    result = await tool(pattern="**/*.py", path=str(tmp_path))
+
+    assert result.splitlines() == ["a/a.py", "b/b.py"]
+
+
+# ---------------------------------------------------------------------------
+# Bounded result count (bead spc-1163, AC2)
+#
+# Mirrors GrepTool's max_matches constructor default: a cap on emitted
+# matches with an early stop and a suppression notice, so a broad pattern
+# cannot flood the turn.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_glob_stops_early_at_max_results(tmp_path) -> None:
+    """At the cap, the walk stops early and the notice says how many more."""
+    from spctr.tools.builtins.glob import GlobTool
+
+    for i in range(250):
+        _write_file(tmp_path / f"d{i:03d}" / f"f{i:03d}.txt")
+
+    tool = GlobTool(max_results=100)
+    result = await tool(pattern="**/*.txt", path=str(tmp_path))
+
+    lines = result.splitlines()
+    # Exactly the cap of matches, then the notice — nothing beyond.
+    assert len(lines) == 101
+    assert lines[0] == "d000/f000.txt"
+    assert lines[99] == "d099/f099.txt"
+    notice = lines[100].lower()
+    assert "100" in notice
+    assert "150" in notice
+    assert "omitted" in notice
+
+
+@pytest.mark.asyncio
+async def test_glob_no_notice_under_max_results(tmp_path) -> None:
+    """Under the cap every match appears and no notice is appended."""
+    from spctr.tools.builtins.glob import GlobTool
+
+    for i in range(5):
+        _write_file(tmp_path / f"d{i}" / f"f{i}.txt")
+
+    tool = GlobTool(max_results=1000)
+    result = await tool(pattern="**/*.txt", path=str(tmp_path))
+
+    lines = result.splitlines()
+    assert len(lines) == 5
+    assert all("omitted" not in line for line in lines)
+
+
+@pytest.mark.asyncio
+async def test_glob_default_max_results_is_positive_and_constructor_default(tmp_path) -> None:
+    """The constructor default bounds output: 5000 matches, default tool."""
+    from spctr.tools.builtins.glob import GlobTool
+
+    for i in range(5000):
+        _write_file(tmp_path / f"d{i:04d}" / f"f{i:04d}.txt")
+
+    tool = GlobTool()
+    result = await tool(pattern="**/*.txt", path=str(tmp_path))
+
+    lines = result.splitlines()
+    assert len(lines) < 5000
+    notice = lines[-1].lower()
+    assert "omitted" in notice
