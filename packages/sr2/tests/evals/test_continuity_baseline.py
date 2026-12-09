@@ -1602,10 +1602,14 @@ def test_ac19_r4_non_gold_rows_excluded_from_means_counted_in_totals(tmp_path):
     assert pbt["prompt"] == 60 and pbt["background"] == 600, (
         f"con-r4: token totals must cover all published rows (60, 600); got {pbt!r}"
     )
-    expected_cost = (60 * float(pricing["usd_per_mtok_input"])
-                     + 600 * float(pricing["usd_per_mtok_output"])) / 1e6
+    # Merge-consequence numeric retarget (sr2-182 n7, mirroring upstream's
+    # R14 retarget at 632a16c): upstream 7a34ef0 (sr2-188) prices BOTH token
+    # buckets at usd_per_mtok_input — prompt and background are compiled-request
+    # input. Both buckets price at the input rate here too.
+    expected_cost = (60 + 600) * float(pricing["usd_per_mtok_input"]) / 1e6
     assert m["cost"] == pytest.approx(expected_cost), (
-        f"con-r4: cost must price the all-row token totals; got {m['cost']!r}"
+        f"con-r4: cost must price the all-row token totals (both buckets at "
+        f"the input rate); got {m['cost']!r}"
     )
     # closed_residency over all published rows (the per-turn flags):
     assert crunner._fr40_closed_residency(records) == 10, (
