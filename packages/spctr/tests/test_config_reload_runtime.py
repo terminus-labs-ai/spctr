@@ -387,11 +387,21 @@ class TestRuntimeApplyConfig:
         assert "failed to register" in caplog.text
 
     def test_a_broken_tool_at_startup_still_fails_fast(self, runtime_factory):
-        # Startup keeps its fail-fast contract: a config that cannot build is a
-        # broken config, and the process should not come up pretending it works.
-        with pytest.raises(Exception):
+        # Startup keeps its fail-fast contract: a tool that cannot be
+        # constructed (a genuine registration failure, not an unresolvable
+        # class_path, which is skipped with a warning) is a broken config,
+        # and the process should not come up pretending it works.
+        with pytest.raises(TypeError):
             runtime_factory(
-                _make_config(tools=[ToolConfig(name="nope", class_path="does.not.Exist")])
+                _make_config(
+                    tools=[
+                        ToolConfig(
+                            name="file_read",
+                            class_path="spctr.tools.builtins.file_read.FileReadTool",
+                            config={"bogus_kwarg": "not accepted"},
+                        )
+                    ]
+                )
             )
 
     def test_pipeline_change_is_reported(self, runtime_factory):
