@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import faulthandler
 import io
 import json
 import logging
@@ -73,6 +74,137 @@ STATUS_EXIT_CODES = {
     "error": 5,
     "cancelled": 6,
 }
+
+# spc-1140: while a turn runs, a SIGALRM-repeating faulthandler dump keeps
+# writing full per-thread Python stacks into a file next to the dispatch
+# log, so the next CPU-bound hang is self-diagnosing without ptrace/py-spy.
+_HANG_DUMP_INTERVAL_S = 600.0
+_HANG_DUMP_INTERVAL_ENV = "SPCTR_DISPATCH_HANG_DUMP_INTERVAL"
+_HANG_DUMP_SUFFIX = ".hang-dumps"
+
+
+def _hang_dump_interval() -> float:
+    """Repeating-dump interval in seconds (env-overridable for tests).
+
+    Non-numeric or non-positive values fall back to the default rather
+    than crashing the dispatch before the turn starts.
+    """
+    raw = os.environ.get(_HANG_DUMP_INTERVAL_ENV)
+    if raw is None:
+        return _HANG_DUMP_INTERVAL_S
+    try:
+        value = float(raw)
+    except ValueError:
+        return _HANG_DUMP_INTERVAL_S
+    return value if value > 0 else _HANG_DUMP_INTERVAL_S
+
+
+def _hang_dump_file() -> Path:
+    """Dump destination: ``<dispatch log dir>/<log stem>.hang-dumps``."""
+    log = _dispatch_log_file()
+    return log.with_name(log.stem + _HANG_DUMP_SUFFIX)
+
+
+# The dump file stays open for the process lifetime: faulthandler writes
+# to it from the signal, and a closed handle means silent no dumps.
+_hang_dump_handle = None
+
+
+def arm_hang_dump() -> bool:
+    """Arm the repeating per-thread stack dump for the process lifetime.
+
+    Returns True when armed. Fails quiet (returns False) where SIGALRM is
+    unavailable or the dump file cannot be created — the turn must still
+    run, self-diagnosis just cannot.
+    """
+    global _hang_dump_handle
+    try:
+        file = _hang_dump_file()
+        file.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(file, "a", encoding="utf-8")
+        faulthandler.dump_traceback_later(
+            _hang_dump_interval(), file=handle, repeat=True
+        )
+        _hang_dump_handle = handle
+        return True
+    except Exception:
+        logger.exception("dispatch: could not arm the hang dump watchdog")
+        return False
+
+
+def cancel_hang_dump() -> None:
+    """Stop the repeating dump (and close the dump file); quiet no-op if
+    it was never armed."""
+    global _hang_dump_handle
+    try:
+        faulthandler.cancel_dump_traceback_later()
+    except Exception:
+        logger.exception("dispatch: could not cancel the hang dump watchdog")
+    if _hang_dump_handle is not None:
+        try:
+            _hang_dump_handle.close()
+        except OSError:
+            pass
+        _hang_dump_handle = None
+
+
+def _thread_cpu_snapshots() -> dict[str, tuple[int, int]]:
+    """Per-thread (utime, stime) clock ticks from /proc/self/task.
+
+    Keys are "tid <comm>" — the raw kernel fields, whitespace-separated
+    and never containing spaces of their own (comm is truncated to 15
+    chars with spaces by the kernel, tids are numeric), so a table row's
+    columns can be parsed positionally. Returns {} where /proc is absent
+    or unreadable: diagnosis must degrade quietly, never crash the turn.
+    """
+    snapshots: dict[str, tuple[int, int]] = {}
+    try:
+        task_dir = Path("/proc/self/task")
+        tids = sorted(task_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return {}
+    for task in tids:
+        try:
+            raw = (task / "stat").read_text(encoding="ascii")
+        except OSError:
+            continue
+        # The comm field is the first parentheses pair and may contain
+        # spaces or parentheses of its own; anchor on the LAST ')'.
+        end = raw.rfind(")")
+        if end < 0:
+            continue
+        comm = raw[raw.find("(") + 1 : end]
+        fields = raw[end + 2 :].split()
+        # state(0) ppid(1) pgrp(2) session(3) tty(4) tpgid(5) flags(6)
+        # minflt(7) cminflt(8) majflt(9) cmajflt(10) utime(11) stime(12)
+        if len(fields) <= 12:
+            continue
+        try:
+            utime, stime = int(fields[11]), int(fields[12])
+        except ValueError:
+            continue
+        snapshots[f"{task.name} {comm}"] = (utime, stime)
+    return snapshots
+
+
+def _thread_cpu_table(
+    before: dict[str, tuple[int, int]],
+    after: dict[str, tuple[int, int]],
+    elapsed_s: float,
+    hertz: int,
+) -> str:
+    """Per-thread utime/stime delta table for the interval between two
+    snapshots; the busiest thread is the one to suspect on a stall."""
+    lines = [f"{'thread':<40} {'d-utime':>9} {'d-stime':>9} {'cpu%':>7}"]
+    for label in sorted(set(before) | set(after)):
+        b_utime, b_stime = before.get(label, (0, 0))
+        a_utime, a_stime = after.get(label, (0, 0))
+        d_utime, d_stime = a_utime - b_utime, a_stime - b_stime
+        # Guard the same-second timeout (elapsed 0): the raw tick deltas
+        # still show the spinner; the share just stays at 0.
+        share = (d_utime + d_stime) / hertz / elapsed_s * 100.0 if elapsed_s > 0 else 0.0
+        lines.append(f"{label:<40} {d_utime:>9} {d_stime:>9} {share:>6.1f}%")
+    return "\n".join(lines)
 
 
 def final_message(output: str) -> str:
@@ -216,6 +348,8 @@ async def _dispatch_async(
     raw_stdout = ""
     error = False
     timed_out = False
+    # spc-1140: per-thread CPU accounting for the timeout post-mortem.
+    cpu_before = _thread_cpu_snapshots()
     try:
         await agent.initialize()
         await interface.start(agent)
@@ -229,6 +363,17 @@ async def _dispatch_async(
         except TimeoutError:
             logger.warning("dispatch: turn timed out after %.0fs", timeout)
             timed_out = True
+            # Name the spinning thread(s) before the envelope goes out:
+            # the per-thread utime/stime delta over the turn shows who
+            # burned the wall time (spc-1140).
+            cpu_after = _thread_cpu_snapshots()
+            logger.warning(
+                "dispatch: thread CPU over the timed-out turn (%.1fs):\n%s",
+                time.monotonic() - started,
+                _thread_cpu_table(
+                    cpu_before, cpu_after, time.monotonic() - started, os.sysconf("SC_CLK_TCK")
+                ),
+            )
     except Exception:
         logger.exception("dispatch: agent run failed")
         error = True
@@ -292,6 +437,12 @@ def run_dispatch(argv: list[str]) -> int:
     agent_name = config.agent.name
     session_id = args.session_id or f"dispatch-{agent_name}-{int(time.time())}"
 
+    # spc-1140: arm before asyncio.run — the turn is the only code that
+    # must be diagnosable while running, and run_dispatch returns after the
+    # turn ends. The CLI exits via os._exit (spc-1112), so interpreter
+    # teardown will NOT cancel the dump for us: the cancel below is the
+    # only thing that stops it.
+    arm_hang_dump()
     try:
         envelope = asyncio.run(_dispatch_async(
             config, agent_name, prompt, session_id, args.timeout
@@ -308,6 +459,8 @@ def run_dispatch(argv: list[str]) -> int:
             duration_s=0.0,
             message="",
         )
+    finally:
+        cancel_hang_dump()
 
     payload = envelope.to_json()
     if args.out:
