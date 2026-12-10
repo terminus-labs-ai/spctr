@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import textwrap
 from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -10,6 +11,20 @@ import pytest
 import yaml
 
 from sr2.protocols.llm import LLMCallable, StreamEvent
+
+
+def run_async(coro):
+    """Run ``coro`` to completion without touching the ambient event-loop policy.
+
+    ``asyncio.run`` closes the loop and unsets it from the policy; other
+    suites' sync tests later call ``asyncio.get_event_loop()`` and would
+    break. A fresh loop that is closed but never set is safe.
+    """
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
 
 
 # ---------------------------------------------------------------------------
@@ -291,12 +306,10 @@ class TestBuildLlmClients:
         fake_response.usage.prompt_tokens = 5
         fake_response.usage.completion_tokens = 3
 
-        import asyncio
-
         request = CompletionRequest(messages=[Message(role="user", content=[TextBlock(text="hi")])])
 
         with patch("sr2.integrations.litellm.litellm.acompletion", return_value=fake_response) as mock_call:
-            asyncio.get_event_loop().run_until_complete(client.complete(request))
+            run_async(client.complete(request))
             call_kwargs = mock_call.call_args.kwargs
             assert call_kwargs.get("api_key") == "sk-ant-test-key"
             assert call_kwargs.get("base_url") == "https://custom.example.com"

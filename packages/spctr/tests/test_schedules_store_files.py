@@ -1245,3 +1245,26 @@ class TestIdValidation:
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
         assert store.cancel("nope") is False  # unknown in-directory id
         assert store.cancel("../nope") is False  # rejected id: same value
+
+    def test_fr43_stem_path_is_the_only_guard(self, tmp_path):
+        """FR43-r3: _stem_path is the sole validation site — the seam
+        returns None for a traversal id, an oversized (65-char) id and
+        an uppercase stem, and for a valid 64-char stem returns the
+        store-dir path for exactly that file (full path pinned, no
+        trailing-fragment match)."""
+        store_dir = tmp_path / "schedules"
+        store = ScheduleStore(store_dir, agent="miranda")
+        assert store._stem_path("../victim") is None
+        assert store._stem_path("a" * 65) is None
+        assert store._stem_path("S1") is None
+        valid_stem = "a" * 64
+        assert store._stem_path(valid_stem) == store_dir / (valid_stem + ".md")
+
+    def test_fr43_id_to_filename_interpolation_is_the_seam_alone(self, tmp_path):
+        """FR43 (grep-level): the stem-to-filename interpolation appears
+        exactly once in store.py — inside _stem_path — so no other code
+        path can form a filename from an id outside the seam."""
+        import spctr.schedules.store as store_module
+
+        source = Path(store_module.__file__).read_text(encoding="utf-8")
+        assert source.count('f"{schedule_id}.md"') == 1
