@@ -1207,7 +1207,7 @@ class TestIdValidation:
         # no temp file appeared inside the store directory either.
         assert victim.is_file()
         assert victim.read_text(encoding="utf-8") == "victim bytes — must survive every call\n"
-        assert [p.name for p in store_dir.iterdir()] == []
+        assert [p.name for p in store_dir.iterdir()] == [], "guard must leave no lock or temp file"
 
         # r8: valid stems remain fully usable through the same instance.
         for row in _valid_stem_rows(store_dir):
