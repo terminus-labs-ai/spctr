@@ -629,12 +629,13 @@ class Runtime:
                     tool_cfg.class_path, tool_config
                 )
             except Exception as exc:  # noqa: BLE001 — see `strict`
-                if strict:
+                if strict and not isinstance(exc, (ModuleNotFoundError, AttributeError)):
                     raise
                 logger.warning(
-                    "Tool '%s' failed to register on config reload (keeping the "
-                    "previous registration if there was one): %s",
+                    "Tool '%s' failed to register at %s (keeping the previous "
+                    "registration if there was one): %s",
                     tool_cfg.class_path,
+                    "startup" if strict else "config reload",
                     exc,
                 )
                 continue
