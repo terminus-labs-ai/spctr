@@ -56,6 +56,21 @@ AGENT_INSTRUCTION_MAX = 4000
 # uppercase stems are invalid files, never silently folded).
 _ID_STEM_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
+
+def _is_valid_id(schedule_id: str) -> bool:
+    """True when *schedule_id* is a valid FR43 stem, safe to interpolate.
+
+    Every id-taking public method of this store gates on this before the
+    id reaches ``f"{schedule_id}.md"``: an id like ``../other/x`` would
+    otherwise resolve outside the store directory, where ``cancel``
+    unlinks the rival file and the other methods read and rewrite it.
+    Invalid ids (including uppercase stems, invalid per FR40) are
+    reported as a miss — the same result an unknown id gives — and no
+    path outside the store directory is touched (FR43).
+    """
+    return bool(_ID_STEM_RE.match(schedule_id))
+
+
 # FR40: keys the store owns.  User keys are config; runtime keys are
 # engine-owned and rewritten after each run.  Any other key is
 # "user-space": accepted and preserved, never clobbered.  These are the
@@ -643,6 +658,8 @@ class ScheduleStore:
         ``next_run_at`` to the sentinel atomically under the lock; a
         second call sees the sentinel and returns False.
         """
+        if not _is_valid_id(schedule_id):  # FR43: never path an invalid id
+            return False
         filename = f"{schedule_id}.md"
         with self._lock():
             loaded, reason = self._load_mutating(filename)
@@ -670,6 +687,8 @@ class ScheduleStore:
         last_error: str | None = None,
     ) -> None:
         """After a run completes, set next_run_at and record the outcome."""
+        if not _is_valid_id(schedule_id):  # FR43: never path an invalid id
+            return
         filename = f"{schedule_id}.md"
         with self._lock():
             loaded, reason = self._load_mutating(filename)
@@ -699,6 +718,8 @@ class ScheduleStore:
         (``enabled: false``) file is still a schedule and is removed too
         (FR44).
         """
+        if not _is_valid_id(schedule_id):  # FR43: never path an invalid id
+            return False
         filename = f"{schedule_id}.md"
         with self._lock():
             try:
@@ -708,6 +729,8 @@ class ScheduleStore:
             return True
 
     def get(self, schedule_id: str) -> Schedule | None:
+        if not _is_valid_id(schedule_id):  # FR43: never path an invalid id
+            return None
         return self._load_one(f"{schedule_id}.md")
 
     def recover_claimed(self, now: datetime, platform: str | None = None) -> list[Schedule]:
@@ -741,6 +764,8 @@ class ScheduleStore:
         writing nothing, when the file is gone, invalid, paused, claimed,
         or its ``next_run_at`` no longer equals *expected_next_run_at*.
         """
+        if not _is_valid_id(schedule_id):  # FR43: never path an invalid id
+            return False
         filename = f"{schedule_id}.md"
         with self._lock():
             loaded, _reason = self._load_mutating(filename)
