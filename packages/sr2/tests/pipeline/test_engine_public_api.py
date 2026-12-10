@@ -13,6 +13,7 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import ast
 import inspect
 import textwrap
@@ -29,6 +30,20 @@ from sr2.pipeline.models import CompilationTarget
 from sr2.pipeline.models import ResolvedContent
 from sr2.pipeline.token_counting import CharacterTokenCounter
 from sr2.protocols.llm import CompletionRequest
+
+
+def run_async(coro):
+    """Run ``coro`` to completion without touching the ambient event-loop policy.
+
+    ``asyncio.run`` closes the loop and unsets it from the policy; other
+    suites' sync tests later call ``asyncio.get_event_loop()`` and would
+    break. A fresh loop that is closed but never set is safe.
+    """
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
 
 
 # ---------------------------------------------------------------------------
@@ -89,8 +104,7 @@ class TestEngineTurnSeqProperty:
             await engine.start_turn(turn_seq=5)
             assert engine.turn_seq == 5
 
-        import asyncio
-        asyncio.get_event_loop().run_until_complete(_run())
+        run_async(_run())
 
     @pytest.mark.asyncio
     async def test_turn_seq_increments_across_turns(self):

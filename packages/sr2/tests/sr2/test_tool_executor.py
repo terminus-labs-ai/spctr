@@ -28,6 +28,20 @@ from conftest import make_minimal_config, make_user_input, stub_executor
 # ---------------------------------------------------------------------------
 
 
+def run_async(coro):
+    """Run ``coro`` to completion without touching the ambient event-loop policy.
+
+    ``asyncio.run`` closes the loop and unsets it from the policy; other
+    suites' sync tests later call ``asyncio.get_event_loop()`` and would
+    break. A fresh loop that is closed but never set is safe.
+    """
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
+
+
 class MockLLM:
     """Minimal LLMCallable for testing — returns configurable stream events.
 
@@ -155,9 +169,7 @@ class TestToolExecutorConstructorInjection:
 
         # Calling a sync callable where an awaitable is expected must surface an error.
         with pytest.raises((TypeError, ConfigError)):
-            asyncio.get_event_loop().run_until_complete(
-                _collect(sr2.turn(make_user_input()))
-            )
+            run_async(_collect(sr2.turn(make_user_input())))
 
 
 async def _collect(ait: AsyncIterator) -> list:
