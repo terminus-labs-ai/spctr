@@ -29,44 +29,45 @@ whole-config reload:
   per https://zulip.com/api/register-queue; a message event never carries an
   invented bot flag.
 - A triggered cold topic is probed through the topic history API
-  (https://zulip.com/api/get-messages, narrow JSON-encoded). The current
-  trigger and eligible siblings from the same event batch are already in
-  that fetch, so their message IDs are excluded. Of what is left, a message
-  sent from this process's own registration account (the response's
-  ``user_id``) is context, not prior content (FR 9a): when every remaining
-  message carries that sender, the turn is admitted and those messages are
-  placed in the new Session's history in chronological order before the
-  trigger as assistant-authored context — never as commands. Any other
-  sender's message, another bot's included, refuses the topic with an
-  explicit unsupported-history reply and NO model/tool work until complete
-  history restoration ships. Fresh messages this process already admitted
-  in-process never make a new topic look populated. A probe failure or
-  malformed answer blocks the model turn with an explicit error.
+  (https://zulip.com/api/get-messages, narrow JSON-encoded) and restored
+  (spc-1137, FR 37), never refused: the fetch is bounded to the topic's
+  newest ``history_restore_limit`` messages, and the current trigger and
+  eligible siblings from the same event batch are already in it, so their
+  message IDs are excluded. What remains becomes the new Session's
+  history, oldest first: a message sent from this process's own
+  registration account (the response's ``user_id``) is assistant context,
+  never a command (FR 9a); every other sender's message — another bot's
+  included — is a user turn prefixed with the sender's name. An entry
+  without a readable id or text is skipped. Fresh messages this process
+  already admitted in-process never make a new topic look populated.
+  Only a probe failure or malformed answer still blocks the model turn:
+  one explicit reply, no model/tool work.
 - Humans the ``users`` list admits (empty = any human) in admitted
   channels trigger turns; bots and the bot's own account (registration
   ``realm_users``/``user_id``) never do, and unadmitted channels are
   ignored without model work. With ``mention_only`` a topic with no active
   Session starts only on a mention of the bot (spc-1013).
 - With ``topic_owner_routing`` (spc-1071) one owner bot answers per topic:
-  the first event for an unrecorded topic resolves that topic's opener
-  (its oldest message, one bounded fetch via ``anchor: "oldest"``) and
-  records the owner — ``self`` when the opener mentions this bot,
-  ``other`` when it mentions a non-wildcard realm identity that is not
-  this bot (a human's included), ``unowned`` when it carries no such
-  mention or was itself bot-/self-authored. After the opener only BOT
-  mentions move the owner (Diego ruling 2026-11-16): a later message
-  mentioning this bot re-records ``self``, one mentioning another
-  registered bot (by name or ``|id``) re-records ``other``, and a
-  mention of a human — a quote-reply ``@_**Name|id** [said]``
-  attribution included — or an untagged message changes nothing. A
-  message in a topic recorded ``other`` is dropped silently before the
-  ``!stop`` check, the Session probe, the ``mention_only`` gate and the
-  indicator; a topic recorded ``self`` plays the role an active Session
-  plays for ``mention_only``. A failed opener fetch records nothing —
-  not even a claim from the trigger message itself — and evaluation
-  proceeds as today (fail-open: a transport error is never a lockout,
-  and the next event retries the fetch). The map is in-process, survives
-  whole-config reloads, and clears on restart.
+  the first event for an unrecorded topic reads that topic's newest
+  ``owner_window`` messages in one bounded fetch and seeds the owner —
+  a bot mention in the triggering message decides first, otherwise the
+  most recent bot mention among the window decides: ``self`` for this
+  bot, ``other`` for another registered bot (by name or ``|id``).
+  Bot- or self-authored entries name no owner (loop guard), a human
+  mention or wildcard never decides, and no bot mention anywhere records
+  ``unowned``. After the seed only BOT mentions move the owner (Diego
+  ruling 2026-11-16): a later message mentioning this bot re-records
+  ``self``, one mentioning another registered bot (by name or ``|id``)
+  re-records ``other``, and a mention of a human — a quote-reply
+  ``@_**Name|id** [said]`` attribution included — or an untagged message
+  changes nothing. A message in a topic recorded ``other`` is dropped
+  silently before the ``!stop`` check, the Session probe, the
+  ``mention_only`` gate and the indicator; a topic recorded ``self``
+  plays the role an active Session plays for ``mention_only``. A failed
+  seed fetch records nothing — not even a claim from the trigger message
+  itself — and evaluation proceeds as today (fail-open: a transport
+  error is never a lockout, and the next event retries the fetch). The
+  map is in-process, survives whole-config reloads, and clears on restart.
 - An admitted turn posts ``thinking_message`` in its topic before the
   model call, streams through ``Session.stream_message``, and the answer
   (or ``error_message``) replaces the placeholder by edit, chunked past
@@ -88,12 +89,12 @@ whole-config reload:
 from __future__ import annotations
 
 import asyncio
+import collections
 import enum
 import logging
 import time
 import urllib.parse
 from datetime import datetime
-from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Callable
 
 from spctr.core import RunContext, RunMode
@@ -121,7 +122,6 @@ from spctr.interfaces.zulip.config import (
     bot_ids_from_registration,
     bot_names_from_registration,
     mentions_bot,
-    mentions_other,
     mentions_other_bot,
     resolve_channel_area,
     validate_channel_options_shape,
@@ -133,7 +133,7 @@ from spctr.reminders import (
     ReminderOrigin,
 )
 from spctr.reminders import tool as reminders_tool
-from spctr.schedules import ScheduleEngine
+from spctr.schedules import Schedule, ScheduleEngine
 from spctr.tools.schedule_tool import (
     ScheduleOrigin,
     ScheduleTurnScope,
@@ -145,48 +145,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Sent as the explicit reply for a topic this cut cannot restore yet.
-_REFUSAL_TEXT = (
-    "This topic already contains messages I have no saved conversation for, "
-    "and topic history restoration is not available in this build yet. "
-    "I did not process the earlier content. Start a new topic for a fresh "
-    "conversation."
-)
-
+# Sent as the explicit reply when a topic's history fetch fails.
 _PROBE_FAILURE_TEXT = (
     "I could not check the earlier messages in this topic, so I will not "
     "answer without its history. Please try again later."
 )
 
-# FR47: the topic of the schedule whose result is posting in this task.
-# The engine's send seam carries only the destination channel; a Zulip
-# post also needs the row's topic.
-_schedule_post_topic: ContextVar[str] = ContextVar(
-    "spctr_zulip_schedule_post_topic", default=""
-)
-
-
-class _ZulipScheduleEngine(ScheduleEngine):
-    """The schedule engine whose posts carry each row's Zulip topic (FR47).
-
-    Posting stays the engine's (FR26/FR27 forms unchanged); this only
-    exposes the posting row's ``topic`` to the interface's send callable
-    for the duration of that row's posts.
-    """
-
-    async def _handle_command_result(self, sched: Any, result: Any) -> None:
-        token = _schedule_post_topic.set(_expand_schedule_topic(sched.topic))
-        try:
-            await super()._handle_command_result(sched, result)
-        finally:
-            _schedule_post_topic.reset(token)
-
-    async def _handle_agent_result(self, sched: Any, result: Any) -> None:
-        token = _schedule_post_topic.set(_expand_schedule_topic(sched.topic))
-        try:
-            await super()._handle_agent_result(sched, result)
-        finally:
-            _schedule_post_topic.reset(token)
+#: FR 36: how many handled message ids the live-duplicate check remembers.
+_HANDLED_IDS_BOUND = 1000
 
 
 def _expand_schedule_topic(topic: str) -> str:
@@ -207,6 +173,22 @@ def _expand_schedule_topic(topic: str) -> str:
 
 def is_stop_command(content: str) -> bool:
     return content.strip() == "!stop"
+
+
+def is_model_command(content: str) -> bool:
+    """True when *content* is the ``!model`` command (case-insensitive).
+
+    Matches a bare ``!model`` (a listing) or ``!model <profile>``; a word
+    merely starting with the prefix (``!modeling``) is not a command.
+    """
+    stripped = content.strip().lower()
+    return stripped == "!model" or stripped.startswith("!model ")
+
+
+def parse_model_command(content: str) -> str:
+    """The profile name a ``!model`` command names ("" for a bare listing)."""
+    stripped = content.strip()
+    return stripped[len("!model"):].strip().lower()
 
 
 def _format_handoff_duration(duration_s: float) -> str:
@@ -356,45 +338,6 @@ def _claimed_owner(
     return None
 
 
-def classify_topic_opener(
-    opener: dict[str, Any],
-    *,
-    full_name: str | None,
-    user_id: int | None,
-    bot_ids: set[int],
-) -> TopicOwner:
-    """Ownership class of a topic's opener (spc-1071, Diego's rule 2026-11-15).
-
-    The realm-mention syntax is exactly spc-1013's (see
-    :func:`spctr.interfaces.zulip.config.mentions_bot` and
-    :func:`mentions_other`): literal ``@**<name>**`` /
-    ``@**<name>|<id>**`` or the silent ``@_**…**`` form of either; plain
-    typed ``@edi`` is no mention, and a wildcard (``@**all**``,
-    ``@**everyone**``, ...) names no user and is never ownership
-    material. Unlike the later-message rule (:func:`_claimed_owner`),
-    ANY non-wildcard mention decides an opener — a human's included: a
-    mention resolving to this bot records ``self``, any other records
-    ``other``, none records ``unowned``. An opener sent by a bot or by
-    this very account (the loop-guard classes) always records
-    ``unowned``.
-    """
-    sender_id = opener.get("sender_id")
-    if isinstance(sender_id, int) and (
-        sender_id in bot_ids or sender_id == user_id
-    ):
-        return TopicOwner.UNOWNED
-    content = opener.get("content")
-    if not isinstance(content, str):
-        return TopicOwner.UNOWNED
-    if mentions_bot(content, full_name=full_name, user_id=user_id):
-        return TopicOwner.SELF
-    if mentions_other(content, full_name=full_name, user_id=user_id):
-        # An opener mentioning someone else — a human included — makes
-        # this bot record other and drop the topic. (dec: dec-712)
-        return TopicOwner.OTHER
-    return TopicOwner.UNOWNED
-
-
 class ZulipInterface:
     """Zulip chat interface for SR2 spctr (area routing + live reload)."""
 
@@ -480,6 +423,11 @@ class ZulipInterface:
         self._topic_opener_inflight: dict[
             tuple[int, str], asyncio.Task[dict[str, Any] | None]
         ] = {}
+        # In-process ``!model`` selection (spctr-2): the profile name a
+        # !model command last applied, re-asserted after every whole-config
+        # reload so the on-disk active_model never clobbers it. None until
+        # a switch happens; cleared on restart.
+        self._active_model_override: str | None = None
         # Serializes delivery-loop restarts now that turns overlap.
         self._reminders_lock = asyncio.Lock()
         # Reminders (spc-139, FR6): delivery loop + the per-turn origin.
@@ -500,6 +448,15 @@ class ZulipInterface:
         # (spc-140, FR10); empty when the snapshot is unavailable or
         # malformed, and a name then lives only in a later refresh.
         self._channel_names: dict[str, int] = {}
+        # spc-1136 (FR 35): idle clock (the ``clock`` seam) of the last
+        # admitted message, turn end or schedule run, and how many schedule
+        # runs are in flight. (FR 36): message ids this process already
+        # handled, so the live queue's copy of a caught-up message is dropped.
+        self._last_activity = self._progress_clock()
+        self._schedule_runs = 0
+        self._handled_ids: collections.deque[int] = collections.deque(
+            maxlen=_HANDLED_IDS_BOUND
+        )
         self._running = False
 
     # ---- Interface protocol --------------------------------------------------
@@ -517,15 +474,82 @@ class ZulipInterface:
             credentials=self._credentials, config=self._config
         )
         await self._register()
+        await self._wake_catch_up()
         self._wire_reminder_channel_lookup(agent)
         self._start_reminders(agent)
         self._start_schedules(agent)
+        self._mark_activity()
         self._running = True
         logger.info(
             "Zulip interface started: origin=%s queue registered bot=%s",
             self._origin,
             self._credentials.email,
         )
+
+    async def _wake_catch_up(self) -> None:
+        """FR 36 (spc-1136): with a numeric ``wake_anchor``, fetch that
+        message and the newer messages of the configured channels (every
+        channel when none is configured) and feed them, in id order, to
+        the same admission path the poller uses. A ``schedule-`` anchor
+        fetches nothing: the schedule engine's own start catch-up runs.
+        A failed fetch is one error log; the live queue carries on."""
+        anchor = self._startup_config.wake_anchor
+        if anchor is None or anchor.startswith("schedule-"):
+            return
+        if not anchor.isdigit():
+            logger.error("Zulip wake anchor %r is neither a message id nor "
+                         "schedule-<stamp>; fetching nothing", anchor)
+            return
+        anchor_id = int(anchor)
+        limit = self._startup_config.wake_catch_up_limit
+        try:
+            fetched = {anchor_id: await self._client.get_message(anchor_id)}
+            for stream_id in self._startup_config.channels or [None]:
+                answer = await self._client.get_messages(
+                    anchor=anchor_id, num_after=limit, stream_id=stream_id
+                )
+                for entry in answer.get("messages") or []:
+                    if isinstance(entry, dict) and isinstance(entry.get("id"), int):
+                        fetched.setdefault(entry["id"], entry)
+        except ZulipError as exc:
+            logger.error("Zulip wake-anchor catch-up for %s failed; "
+                         "continuing on the live queue: %s", anchor, exc)
+            return
+        config = self._config
+        for message_id in sorted(fetched):
+            self._deliver(fetched[message_id], {message_id}, config)
+
+    def _deliver(self, message: dict[str, Any], batch_ids: set[int],
+                 config: ZulipConfig | None) -> None:
+        """Dispatch a message unless this process already handled its id
+        (FR 36: the live queue's copy of a caught-up message is dropped)."""
+        message_id = message.get("id")
+        if isinstance(message_id, int):
+            if message_id in self._handled_ids:
+                return
+            self._handled_ids.append(message_id)
+        self._dispatch(message, batch_ids, config)
+
+    # ---- idle TTL (spc-1136, FR 35) -------------------------------------------
+
+    def _mark_activity(self) -> None:
+        self._last_activity = self._progress_clock()
+
+    def _idle_expired(self) -> bool:
+        """True once ``idle_ttl`` seconds passed since the last activity
+        with no turn running and no schedule run in flight (FR 35)."""
+        ttl = self._startup_config.idle_ttl
+        if not ttl or self._schedule_runs:
+            return False
+        if any(not task.done() for tasks in self._topic_tasks.values()
+               for task in tasks):
+            return False
+        return self._progress_clock() - self._last_activity >= ttl
+
+    def _schedule_runs_changed(self, runs: int) -> None:
+        """Engine observer: a schedule run starting or ending is activity."""
+        self._schedule_runs = runs
+        self._mark_activity()
 
     async def _register(self) -> None:
         """Register an event queue and take its snapshot (start and expiry)."""
@@ -736,22 +760,31 @@ class ZulipInterface:
         """
         schedules = getattr(agent, "schedules", None)
         if schedules is None:
+            logger.info(
+                "schedules engine not started: agent has no schedules handle "
+                "(config loaded without agent.schedules?)"
+            )
             return
         if not asyncio.iscoroutinefunction(
             getattr(schedules.store, "recover_claimed_async", None)
         ):
+            logger.warning(
+                "schedules engine not started: store.recover_claimed_async is "
+                "missing or not a coroutine function"
+            )
             return
 
-        async def send(channel_id: str, content: str) -> None:
-            # Raised, not swallowed: the engine logs a failed post.
+        async def send(row: Schedule, content: str) -> None:
+            # Raised, not swallowed: the engine logs a failed post. A row
+            # without ``topic`` falls back to schedules.zulip_topic.
             await self._client.send_message(
                 type="stream",
-                to=int(channel_id),
-                topic=_schedule_post_topic.get() or self._schedules_topic(),
+                to=int(row.dest_channel_id),
+                topic=_expand_schedule_topic(row.topic) or self._schedules_topic(),
                 content=content,
             )
 
-        engine = _ZulipScheduleEngine(
+        engine = ScheduleEngine(
             schedules.store,
             send=send,
             poll_seconds=schedules.poll_seconds,
@@ -760,6 +793,7 @@ class ZulipInterface:
             command_timeout=schedules.command_timeout,
             agent_timeout=schedules.agent_timeout,
             platform="zulip",
+            on_runs_changed=self._schedule_runs_changed,
         )
         tool = getattr(schedules, "tool", None)
         if tool is not None:
@@ -831,6 +865,11 @@ class ZulipInterface:
         Returns once polling stops and the turns already running finish.
         """
         while self._running:
+            if self._idle_expired():
+                # FR 35: exit 0 through the same return stop() leaves on.
+                logger.info("Zulip interface idle for %ss; exiting (--idle-ttl)",
+                            self._startup_config.idle_ttl)
+                break
             try:
                 response = await self._client.get_events(
                     self._queue_id, self._last_event_id
@@ -882,7 +921,7 @@ class ZulipInterface:
                     continue
                 message = event.get("message")
                 if isinstance(message, dict):
-                    self._dispatch(message, batch_ids, config)
+                    self._deliver(message, batch_ids, config)
         # The loop ended: let turns already running finish (stop() cancels
         # whatever is still running when it is called).
         await asyncio.gather(
@@ -965,6 +1004,49 @@ class ZulipInterface:
         await self._send_reply(channel_id, topic, text)
         return text
 
+    async def _handle_model_command(
+        self, channel_id: int, topic: str, content: str
+    ) -> None:
+        """The ``!model`` command (spctr-2): switch the active model profile.
+
+        The REPL ``/model`` pattern applied at agent level: the named
+        profile is looked up in ``config.models`` and applied through
+        ``Agent.apply_config`` with ``active_model`` retargeted — the
+        Runtime re-seats the LLM for the next turn of every Session this
+        agent runs. The selection is also kept as an in-process override
+        (``_active_model_override``) and re-applied after every
+        whole-config reload, so the next batch's ``apply_config`` of the
+        on-disk config (which carries the file's own ``active_model``)
+        never clobbers the switch. Restart clears the override; no
+        pointer file is written from this interface.
+        """
+        name = parse_model_command(content)
+        texts = self._config
+        models = getattr(self._agent.config, "models", None) or {}
+        if not models:
+            await self._send_reply(channel_id, topic, texts.model_none_message)
+            return
+        names = ", ".join(models)  # declaration order, as configured
+        if not name:
+            await self._send_reply(
+                channel_id, topic, texts.model_list_message.format(names=names)
+            )
+            return
+        if name not in models:
+            await self._send_reply(
+                channel_id, topic,
+                texts.model_unknown_message.format(name=name, names=names),
+            )
+            return
+        current = self._agent.config
+        self._agent.apply_config(
+            current.model_copy(update={"active_model": name})
+        )
+        self._active_model_override = name
+        await self._send_reply(
+            channel_id, topic, texts.model_switched_message.format(name=name)
+        )
+
     async def _owned_stop(
         self, channel_id: int, topic: str, content: Any
     ) -> str | None:
@@ -1027,7 +1109,16 @@ class ZulipInterface:
         )
         self._config = pinned
         if self._agent is not None:
-            self._agent.apply_config(self._view.source.current)
+            loaded = self._view.source.current
+            # A !model selection (spctr-2) rides above the on-disk
+            # active_model: the freshly loaded config is retargeted before
+            # it is applied, so a switch survives every reload until
+            # restart (or a later !model) changes it.
+            if self._active_model_override is not None:
+                loaded = loaded.model_copy(
+                    update={"active_model": self._active_model_override}
+                )
+            self._agent.apply_config(loaded)
         return pinned
 
     def _is_allowed_message(
@@ -1058,57 +1149,65 @@ class ZulipInterface:
             bot_user_id=self._bot_user_id,
         )
 
-    async def _topic_opener(
-        self, channel_id: int, topic: str
-    ) -> dict[str, Any] | None:
-        """The topic's oldest message, or None when the lookup failed.
+    async def _topic_seed_window(
+        self, channel_id: int, topic: str, limit: int
+    ) -> list[dict[str, Any]] | None:
+        """The topic's newest ``limit`` messages, newest first.
 
-        One bounded fetch (``anchor: "oldest"``, the client's request
-        timeout applies). ANY failure — a transport exception, an empty
-        answer, or a malformed first entry — is one warning and a fail-open
-        ``None``: the caller records nothing (not even a claim from the
-        trigger message itself), evaluates as today, and the next event
-        retries the fetch. A lookup failure is never a lockout.
+        One bounded fetch (``anchor: "newest"``, the client's request
+        timeout applies), the owner seed of an unrecorded topic (FR 38,
+        spc-1137), bounded by the config in force at call time. ANY
+        failure — a transport exception or a malformed answer — is one
+        warning and a fail-open ``None``: the caller records
+        nothing (not even a claim from the trigger message itself),
+        evaluates as today, and the next event retries the fetch. A
+        fetch failure is never a lockout.
         """
         try:
-            response = await self._client.get_topic_opener(channel_id, topic)
+            response = await self._client.get_topic_window(
+                channel_id, topic, num_before=limit
+            )
             messages = (
                 response.get("messages") if isinstance(response, dict) else None
             )
-            opener = messages[0] if isinstance(messages, list) and messages else None
-            if not (
-                isinstance(opener, dict)
-                and isinstance(opener.get("id"), int)
-            ):
-                raise TypeError("opener answer carries no message with an id")
-        except Exception as exc:  # noqa: BLE001 — fail-open by contract (spc-1071)
+            if not isinstance(messages, list):
+                raise TypeError("window answer has no messages array")
+            entries = [
+                entry
+                for entry in messages
+                if isinstance(entry, dict) and isinstance(entry.get("id"), int)
+            ]
+            return list(reversed(sorted(entries, key=lambda e: e["id"])))
+        except Exception as exc:  # noqa: BLE001 — fail-open by contract (FR 38)
             logger.warning(
-                "Topic opener lookup failed for channel %s topic %r (fail-open): %s",
+                "Topic seed window lookup failed for channel %s topic %r "
+                "(fail-open): %s",
                 channel_id,
                 topic,
                 exc,
             )
             return None
-        return opener
 
-    async def _resolve_topic_opener(
-        self, key: tuple[int, str]
-    ) -> dict[str, Any] | None:
-        """One opener fetch per unrecorded topic, shared by concurrent
+    async def _resolve_topic_seed(
+        self, key: tuple[int, str], limit: int
+    ) -> list[dict[str, Any]] | None:
+        """One seed-window fetch per unrecorded topic, shared by concurrent
         callers (spc-1084).
 
         The queued first message and the ``!stop`` fast path can race for
         the same unrecorded topic: both see it absent from
-        ``_topic_owners`` and both would fetch the opener. Whoever arrives
-        first starts the bounded fetch; every other caller awaits that
-        same task. A failed lookup still returns ``None`` and records
+        ``_topic_owners`` and both would fetch the seed window. Whoever
+        arrives first starts the bounded fetch; every other caller awaits
+        that same task. A failed lookup still returns ``None`` and records
         nothing, so the next event retries — the fail-open contract — but
         never a second fetch of the in-flight failure.
         """
         channel_id, topic = key
         task = self._topic_opener_inflight.get(key)
         if task is None:
-            task = asyncio.create_task(self._topic_opener(channel_id, topic))
+            task = asyncio.create_task(
+                self._topic_seed_window(channel_id, topic, limit)
+            )
             self._topic_opener_inflight[key] = task
 
             def _forget(t: asyncio.Task[dict[str, Any] | None]) -> None:
@@ -1130,21 +1229,24 @@ class ZulipInterface:
         Called only under ``topic_owner_routing``, by ``_handle_message``
         (before the ``!stop`` check and all turn machinery) and by the
         ``!stop`` fast path (:meth:`_owned_stop`). The first event for an
-        unrecorded topic resolves the opener — one fetch, cached whatever
-        its value; a failed lookup records nothing (not even a claim from
-        this message's own mentions) and the caller routes as today. Then
+        unrecorded topic resolves the topic's seed window — one bounded
+        fetch, cached whatever its value; a failed fetch records nothing
+        (not even a claim from this message's own mentions) and the caller
+        routes as today. Then
         the later-message claim rule applies to *content*: a self-mention
         claims the topic, a mention of another bot hands it away, and a
         human mention or an untagged message changes nothing.
         """
         key = (channel_id, topic)
         if key not in self._topic_owners:
-            opener = await self._resolve_topic_opener(key)
-            if opener is not None:
+            window = await self._resolve_topic_seed(
+                key, self._config.owner_window
+            )
+            if window is not None:
                 # Re-check after the await: a concurrent caller (the
                 # !stop fast path racing the queued first message) may
                 # have already recorded this key while the fetch was
-                # in flight. If so, the opener classification is stale
+                # in flight. If so, the seed classification is stale
                 # and must not overwrite what the other caller recorded
                 # (spc-1084).
                 if key not in self._topic_owners:
@@ -1156,12 +1258,31 @@ class ZulipInterface:
                         bot_names=self._bot_names,
                     )
                     if claimed is None:
-                        claimed = classify_topic_opener(
-                            opener,
-                            full_name=self._bot_full_name,
-                            user_id=self._bot_user_id,
-                            bot_ids=self._bot_ids,
-                        )
+                        # FR 38 (spc-1137): the seed is the most recent
+                        # BOT mention among the topic's newest
+                        # ``owner_window`` messages — the newest entry
+                        # with one decides, never the opener alone. A
+                        # bot- or self-authored message is loop guard
+                        # (spc-1071): its mentions name no owner. What no
+                        # bot mention decides records ``unowned``.
+                        claimed = TopicOwner.UNOWNED
+                        for entry in window:
+                            sender_id = entry.get("sender_id")
+                            if isinstance(sender_id, int) and (
+                                sender_id in self._bot_ids
+                                or sender_id == self._bot_user_id
+                            ):
+                                continue
+                            owner = _claimed_owner(
+                                entry.get("content"),
+                                full_name=self._bot_full_name,
+                                user_id=self._bot_user_id,
+                                bot_ids=self._bot_ids,
+                                bot_names=self._bot_names,
+                            )
+                            if owner is not None:
+                                claimed = owner
+                                break
                     self._topic_owners[key] = claimed
         if key not in self._topic_owners:
             return False
@@ -1211,6 +1332,15 @@ class ZulipInterface:
             return
         if is_stop_command(str(message.get("content", ""))):
             await self._stop_topic(channel_id, topic)
+            return
+        # The !model switch (spctr-2) intercepts before any Session work:
+        # no probe, no area resolution, no turn — it only retargets the
+        # agent's active model and replies. It rides the topic chain
+        # (_dispatch), so a switch typed while a turn runs applies after
+        # that turn finishes.
+        content = str(message.get("content", ""))
+        if is_model_command(content):
+            await self._handle_model_command(channel_id, topic, content)
             return
         # The area comes from this message's own read: the channel_areas
         # override, else the channel name (display_recipient) derived as
@@ -1273,6 +1403,7 @@ class ZulipInterface:
             source=f"zulip:{channel_id}:{topic}",
             area=area if area is not None else "",
         ))
+        self._mark_activity()  # FR 35: admitted
         await self._run_turn(session, channel_id, topic, message, config)
 
     async def _ensure_session(
@@ -1307,8 +1438,14 @@ class ZulipInterface:
         restored = await session.restore_history()
         if restored.history or restored.restore_failed:
             return session, set()
+        # A cold topic is read ONCE (FR 37): the fetch bounded to the
+        # topic's newest ``history_restore_limit`` messages answers both
+        # the probe (an answer that fails to arrive blocks the turn) and
+        # the restored history itself.
         try:
-            response = await self._client.get_topic_messages(channel_id, topic)
+            response = await self._client.get_topic_messages(
+                channel_id, topic, num_before=self._config.history_restore_limit
+            )
             messages = response.get("messages")
             if not isinstance(messages, list):
                 raise TypeError("history response has no messages array")
@@ -1320,55 +1457,34 @@ class ZulipInterface:
             await self._send_reply(channel_id, topic, _PROBE_FAILURE_TEXT)
             session.close()
             return None
-        # The trigger (and any trigger this process already admitted to a
-        # Session) appears in the fetch without being prior content; each is
-        # excluded by its unique id. Of the rest, a message from this
-        # process's own registration account is context (FR 9a) — never a
-        # command — while any other sender's message, another bot's included,
-        # is prior content.
-        def _is_own_account(entry: Any) -> bool:
-            return (
-                isinstance(entry, dict)
-                and self._bot_user_id is not None
-                and entry.get("sender_id") == self._bot_user_id
-            )
-
-        def _is_prior(entry: Any) -> bool:
-            if not isinstance(entry, dict):
-                return True
-            entry_id = entry.get("id")
-            if entry_id == trigger_id or entry_id in candidate_ids:
-                return False
-            return not _is_own_account(entry)
-
-        if any(_is_prior(entry) for entry in messages):
-            logger.info(
-                "Populated cold topic (channel %s, topic %r): refusing "
-                "without history restoration",
-                channel_id, topic,
-            )
-            await self._send_reply(channel_id, topic, _REFUSAL_TEXT)
-            session.close()
-            return None
-        # FR 9a: what the probe found besides the trigger is this account's
-        # own writing. It enters the new Session as assistant-authored context
-        # in chronological order — never a user turn — so the trigger answers
-        # from it without the model ever being asked to act on it. The
-        # chronological list is built by sorting the probe answer ascending on
-        # the message id, so context order never depends on the order the
-        # probe happened to return. An entry whose text is unreadable carries
-        # no context: it is skipped rather than ending the turn the amendment
-        # just admitted.
+        # FR 37 (spc-1137): a cold topic is restored, never refused. The
+        # newest ``history_restore_limit`` entries become the Session's
+        # history, oldest first (sorted on the id, never the fetch order):
+        # this account's own messages are assistant context (FR 9a, never a
+        # command); every other sender's are user turns prefixed with the
+        # sender's name. The trigger and any trigger this process already
+        # admitted appear in the fetch without being prior content: they
+        # are excluded by id. An entry with no readable id or text is skipped.
         from sr2.models import Message, TextBlock
 
+        def _restorable(entry: Any) -> bool:
+            if not isinstance(entry, dict) or not isinstance(entry.get("id"), int) \
+                    or not isinstance(entry.get("content"), str):
+                return False
+            own = self._bot_user_id is not None and entry.get("sender_id") == self._bot_user_id
+            return own or entry["id"] not in candidate_ids | {trigger_id}
+
+        restorable = sorted(filter(_restorable, messages), key=lambda entry: entry["id"])
         history = getattr(session, "history", None)
-        for entry in sorted(messages, key=lambda e: int(e.get("id", 0))):
-            if not _is_own_account(entry):
-                continue  # the trigger, an admitted sibling, or a malformed entry
-            content = entry.get("content")
-            if not isinstance(content, str) or not isinstance(history, list):
+        for entry in restorable[-self._config.history_restore_limit:]:
+            if not isinstance(history, list):
+                break
+            if self._bot_user_id is not None and entry.get("sender_id") == self._bot_user_id:
+                history.append(Message(role="assistant", content=[TextBlock(text=entry["content"])]))
                 continue
-            history.append(Message(role="assistant", content=[TextBlock(text=content)]))
+            sender = entry.get("sender_full_name") or str(entry.get("sender_id"))
+            history.append(Message(role="user",
+                                   content=[TextBlock(text=f"{sender}: {entry['content']}")]))
         session.set_run_context(
             RunContext(
                 interface="zulip",
@@ -1473,6 +1589,7 @@ class ZulipInterface:
             if schedule_token is not None:
                 schedule_turn_scope.reset(schedule_token)
             reminders_tool.turn_scope.reset(scope_token)
+            self._mark_activity()  # FR 35: the TTL counts from the turn's end
 
     async def _deliver_answer(
         self,

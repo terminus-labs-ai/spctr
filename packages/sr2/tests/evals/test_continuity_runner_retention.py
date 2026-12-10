@@ -19,7 +19,9 @@ with anything else (another pytest, a ``run_baseline`` run, or a human)
 inside the same worktree: a concurrent process could create or remove
 run dirs mid-test, and the teardowns remove exactly the dirs they made
 but the retention loop under test removes by mtime order, so a
-concurrent untracked dir could be deleted out from under it.
+concurrent untracked dir could be deleted out from under it. The
+sr2-187 publication-root test below likewise runs a real default-root
+``run_baseline`` here and removes its own run dir in teardown.
 """
 
 from __future__ import annotations
@@ -38,8 +40,8 @@ from evals.continuity import runner as crunner
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESULTS_ROOT = REPO_ROOT / "evals" / "continuity" / "results"
 TRACKED_PUBLISHED_DIR = RESULTS_ROOT / (
-    "b75ddfa04ce6b4ea3383ab7194cb666aa711205241788d44ec310e054b14f964"
-    "+3a9dbbe8aa119c05afc64314c16fff96dee484c2"
+    "632a16c6f04533b8afec389c569d5515c3256794"
+    "+87e75fcb838af14ef35a3a8cbc1d9c5e3f1f286617007163a7e311043e837712"
 )
 
 # Two untracked stale run dirs, ordered by mtime (A older than B).
@@ -68,11 +70,17 @@ def _make_stale_dir(name: str, age: timedelta) -> Path:
 
 @pytest.fixture
 def tracked_probe(monkeypatch):
-    """Pin the tracked-paths probe to the committed published dir.
+    """Pin the tracked-paths probe to a faithful copy of the real set.
 
-    Verifies the real probe agrees (so the fake is a true stand-in for
-    this worktree), then replaces it via monkeypatch so the retention
-    tests never depend on the repo's incidental tracked state.
+    Verifies the real probe agrees on the committed published dir (so the
+    fake is a true stand-in for this worktree), then replaces it with a
+    frozen copy of what the real probe reports — every Git-tracked dir
+    under the results root, nested bakeoff ``arms/<arm>/<run-id>/`` dirs
+    included (sr2-182 n7). The retention tests therefore never depend on
+    the repo's incidental tracked state EXCEPT what the real probe agrees
+    on, asserted first; a fake narrower than the real set would let the
+    real ``run_baseline`` rmtree committed nested publications and dirty
+    the byte-compare and porcelain rows downstream.
     """
     assert TRACKED_PUBLISHED_DIR.is_dir(), (
         "the committed published run dir must exist in this worktree")
@@ -81,8 +89,7 @@ def tracked_probe(monkeypatch):
         f"committed published dir {TRACKED_PUBLISHED_DIR.name!r} "
         "must appear in git ls-files of the results root")
     monkeypatch.setattr(
-        crunner, "_tracked_result_dirs",
-        lambda root: {TRACKED_PUBLISHED_DIR})
+        crunner, "_tracked_result_dirs", lambda root: set(real))
     yield TRACKED_PUBLISHED_DIR
 
 
@@ -167,9 +174,16 @@ def test_tracked_result_dirs_helper_shape():
     assert TRACKED_PUBLISHED_DIR in tracked
     assert (RESULTS_ROOT / _STALE_A) not in tracked
     assert (RESULTS_ROOT / _STALE_B) not in tracked
-    # Every reported dir sits directly under the results root.
+    # Every reported dir is at or below the results root: the protection
+    # set covers the nested bakeoff publication dirs (``arms/<arm>/<run-id>``
+    # and their parents, sr2-182 n7) in addition to the top-level ones.
     for d in tracked:
-        assert d.parent == RESULTS_ROOT
+        assert RESULTS_ROOT in d.parents or d == RESULTS_ROOT
+    assert (RESULTS_ROOT / "arms" / "baseline"
+            / "c18ba7a1ed3c770e9f90c4ada59d368986f76b55634e74603ea120aa236fcaa4"
+            "+964d32bdd9ad5f60ad9fc97a1bd0b0e7e03cb000") in tracked, (
+        "the nested per-arm bakeoff run dir must be protected (a retention "
+        "loop must never rmtree a committed publication subtree)")
     # Outside any repository: unknown, not "nothing tracked".
     outside = Path("/proc")
     assert subprocess.run(
@@ -182,13 +196,18 @@ def test_tracked_result_dirs_helper_shape():
 def test_committed_results_unchanged_by_branch():
     """AC2: the committed published run's bytes match HEAD exactly (the
     branch must not alter them). Paths are converted to repo-root
-    relative before the HEAD lookup."""
+    relative before the HEAD lookup.
+
+    Every committed file under the results root — including the nested
+    ``arms/`` bakeoff publication — is byte-compared against HEAD: the
+    retention loop in ``run_baseline`` now protects every Git-tracked dir
+    (including nested ones, sr2-182 n7), so a local re-run cannot delete
+    or alter any committed publication artifact."""
     proc = _git("ls-files", "-z", "--", "evals/continuity/results")
     assert proc.returncode == 0
     committed = [n.decode() for n in proc.stdout.split(b"\0") if n]
     assert committed, "the published run dir must be Git-tracked"
     for rel in committed:
-        # ls-files prints cwd-relative paths; HEAD: needs repo-root ones.
         at_root = (REPO_ROOT / rel).resolve().relative_to(
             _repo_toplevel()).as_posix()
         blob = _git("cat-file", "blob", f"HEAD:{at_root}")
@@ -226,10 +245,17 @@ def test_tracked_result_dirs_maps_repo_root_relative_listing(
     prefix = _results_prefix()
     # The listing is repo-root-relative (poisoned GIT_DIR view):
     # paths under *root* are ``<prefix><run-dir>/<file>``, other
-    # repo paths are unrelated.
+    # repo paths are unrelated. The arm publication's nested tracked
+    # file (``<prefix>arms/<arm>/<run-id>/metrics.json``) joins the
+    # simulated listing so the nested-protection branch is exercised in
+    # this poisoned view too (sr2-182 n7).
+    arms_dir = ("arms/baseline/"
+                "c18ba7a1ed3c770e9f90c4ada59d368986f76b55634e74603ea120aa236fcaa4"
+                "+964d32bdd9ad5f60ad9fc97a1bd0b0e7e03cb000/metrics.json")
     published_rel = (
         f"{prefix}{TRACKED_PUBLISHED_DIR.name}/metrics.json\0"
         f"{prefix}{TRACKED_PUBLISHED_DIR.name}/observations.jsonl\0"
+        f"{prefix}{arms_dir}\0"
     )
     listing = (published_rel
                + ".github/workflows/ci.yml\0.gitignore\0")
@@ -256,9 +282,9 @@ def test_tracked_result_dirs_maps_repo_root_relative_listing(
         f"a set lacking it and the retention loop would rmtree it; "
         f"got {tracked!r}")
     for d in tracked:
-        assert d.parent == RESULTS_ROOT, (
-            f"AC1: every reported dir must sit directly under the "
-            f"results root; got {d!r}")
+        assert RESULTS_ROOT in d.parents, (
+            f"AC1: every reported dir must sit at or below the results "
+            f"root; got {d!r}")
     assert (RESULTS_ROOT / "packages") not in tracked
     assert (RESULTS_ROOT / ".github") not in tracked
 
@@ -276,7 +302,45 @@ def test_tracked_result_dirs_hostile_git_dir_env(monkeypatch):
     tracked = crunner._tracked_result_dirs(RESULTS_ROOT)
     assert tracked is None or (
         TRACKED_PUBLISHED_DIR in tracked
-        and all(d.parent == RESULTS_ROOT for d in tracked)), (
+        and all(RESULTS_ROOT in d.parents for d in tracked)), (
         "AC1: under an exported absolute GIT_DIR the helper must either "
-        "report the published dir (every dir under the results root) or "
-        f"return None; got {tracked!r}")
+        "report the published dir (every dir under the results root, "
+        "nested publication dirs included) or return None; "
+        f"got {tracked!r}")
+
+
+def test_publication_root_ignored_keeps_porcelain_clean():
+    """sr2-187: a real default-root ``run_baseline`` publishes a new run
+    dir under the tracked results root; while the root holds a tracked
+    sibling, Git lists each new untracked run dir individually
+    (``?? <run-dir>/``), which dirties whole-tree porcelain cleanliness
+    gates. The publication root is therefore gitignored (option (a)):
+    the run dir is still published on disk — invisibility comes from
+    the ignore rule, not removal — and scoped porcelain over the root
+    prints nothing."""
+    current = RESULTS_ROOT / crunner.run_id()  # before the run dir exists
+    try:
+        run_dir = crunner.run_baseline()
+        assert Path(run_dir) == current, (
+            f"the run must publish to the default root under run_id(); "
+            f"got {Path(run_dir)!r}, expected {current!r}")
+        assert run_dir.is_dir(), (
+            "the run dir must exist on disk — invisibility must come "
+            "from the ignore rule, not removal")
+        assert (run_dir / "observations.jsonl").is_file(), (
+            "the run dir must contain observations.jsonl (publication "
+            "happened and was not deleted)")
+        porcelain = _git("status", "--porcelain",
+                         "--", "evals/continuity/results")
+        assert porcelain.returncode == 0
+        assert porcelain.stdout.decode().strip() == "", (
+            "a default-root run must not dirty whole-tree porcelain "
+            f"gates over the publication root; got {porcelain.stdout!r}")
+        check_ignore = _git("check-ignore", "-q", str(run_dir))
+        assert check_ignore.returncode == 0, (
+            "the created run dir must be covered by the publication "
+            "root's ignore rule (mechanism: gitignore, sr2-187 option "
+            "(a))")
+    finally:
+        if current.exists():
+            shutil.rmtree(current)

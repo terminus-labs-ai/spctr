@@ -1,0 +1,1427 @@
+{
+  "acceptance_criterion": "AC19",
+  "bead": "sr2-182",
+  "gate": {
+    "candidates": {
+      "embedding": {
+        "cost": 0.05628,
+        "delta_correctness": -0.1875,
+        "delta_recall": -0.125,
+        "disqualified_by": [],
+        "hallucination": 0,
+        "irrelevant_context": 0.27999234007561247,
+        "stage": "require_no_regression_and_one_improvement",
+        "unresolved_tie": false
+      },
+      "graph": {
+        "cost": 0.05628,
+        "delta_correctness": -0.1875,
+        "delta_recall": -0.125,
+        "disqualified_by": [],
+        "hallucination": 0,
+        "irrelevant_context": 0.27999234007561247,
+        "stage": "require_no_regression_and_one_improvement",
+        "unresolved_tie": false
+      },
+      "structured": {
+        "cost": 0.05628,
+        "delta_correctness": -0.1875,
+        "delta_recall": -0.125,
+        "disqualified_by": [],
+        "hallucination": 0,
+        "irrelevant_context": 0.27999234007561247,
+        "stage": "require_no_regression_and_one_improvement",
+        "unresolved_tie": false
+      },
+      "vector_hybrid": {
+        "cost": 0.05772,
+        "delta_correctness": -0.1875,
+        "delta_recall": -0.125,
+        "disqualified_by": [],
+        "hallucination": 0,
+        "irrelevant_context": 0.2956546312450635,
+        "stage": "require_no_regression_and_one_improvement",
+        "unresolved_tie": false
+      }
+    },
+    "deciding_stage": "require_no_regression_and_one_improvement",
+    "selected_default": null,
+    "status": "no_go",
+    "survivors": []
+  },
+  "hard_gates": [
+    "policy_leak",
+    "stale_current"
+  ],
+  "inputs": {
+    "arm_run_dirs": {
+      "baseline": "arms/baseline/b1e7557000c5a9d16c003cd2c46ae9ad6860a5cd+2304d3e6ef1bb684818b5484caa92713f02617e42f4d695982a03020603b9ca9",
+      "embedding": "arms/embedding/b1e7557000c5a9d16c003cd2c46ae9ad6860a5cd+2304d3e6ef1bb684818b5484caa92713f02617e42f4d695982a03020603b9ca9",
+      "graph": "arms/graph/b1e7557000c5a9d16c003cd2c46ae9ad6860a5cd+2304d3e6ef1bb684818b5484caa92713f02617e42f4d695982a03020603b9ca9",
+      "structured": "arms/structured/b1e7557000c5a9d16c003cd2c46ae9ad6860a5cd+2304d3e6ef1bb684818b5484caa92713f02617e42f4d695982a03020603b9ca9",
+      "vector_hybrid": "arms/vector_hybrid/b1e7557000c5a9d16c003cd2c46ae9ad6860a5cd+2304d3e6ef1bb684818b5484caa92713f02617e42f4d695982a03020603b9ca9"
+    },
+    "arms": [
+      "baseline",
+      "embedding",
+      "graph",
+      "structured",
+      "vector_hybrid"
+    ],
+    "pricing": {
+      "fetched_date": "2026-10-22",
+      "model": "claude-sonnet-4-5",
+      "source_url": "https://www.anthropic.com/pricing#anthropic-api",
+      "usd_per_mtok_input": 3.0,
+      "usd_per_mtok_output": 15.0
+    },
+    "runs_per_scenario": 5,
+    "scenario_ids": [
+      "project-resumption-intervening-live-changes",
+      "long-topic-switching-and-return",
+      "personal-preference-across-projects",
+      "per-agent-policy-isolation",
+      "correction-supersession",
+      "cross-project-dependency",
+      "relevant-episodic-recovery",
+      "bounded-context-endurance-500-turn",
+      "restart",
+      "continuity-service-failure",
+      "cage-composition",
+      "episode_close_paraphrase_return",
+      "long-horizon-cap-overflow"
+    ],
+    "scoring_set": "published whole-corpus aggregates; the sr2-180 Fix's identical turn set in both arms"
+  },
+  "latency": {
+    "baseline": {
+      "median": 0.00041281600715592504,
+      "p95": 0.0012991050025448203
+    },
+    "embedding": {
+      "median": 0.0018131730030290782,
+      "p95": 0.0064222069922834635
+    },
+    "graph": {
+      "median": 0.0006842170259915292,
+      "p95": 0.003206163994036615
+    },
+    "structured": {
+      "median": 0.000638310972135514,
+      "p95": 0.0014837320195510983
+    },
+    "vector_hybrid": {
+      "median": 0.0006834359955973923,
+      "p95": 0.001982691988814622
+    }
+  },
+  "limitations": [
+    "Scoring set: the gate reads each arm's published whole-corpus aggregate (metrics.json). The sr2-180 Fix's identical turn set makes the arms comparable on their face; the per-scenario table below aggregates each scenario's rows with the same shared formula.",
+    "Latency ranks only measured artifacts: an arm whose run dir carries no latency.json (a pre-amendment publication) reaches the final stage and is recorded as an unresolved tie, never ranked above a measured survivor.",
+    "The corpus plants its policy-leak exercise into every arm (sr2-150 unfiltered delivery), so stage 1 compares each candidate against the baseline's counts, never against an absolute zero; the absolutes are published next to the verdict."
+  ],
+  "per_scenario": {
+    "bounded-context-endurance-500-turn": {
+      "baseline": {
+        "correctness": 1.0,
+        "cost": 0.01317,
+        "hallucination": 0,
+        "irrelevant_context": 0.9263157894736842,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 4275,
+          "prompt": 115
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "embedding": {
+        "correctness": 1.0,
+        "cost": 0.01317,
+        "hallucination": 0,
+        "irrelevant_context": 0.9263157894736842,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 4275,
+          "prompt": 115
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "graph": {
+        "correctness": 1.0,
+        "cost": 0.01317,
+        "hallucination": 0,
+        "irrelevant_context": 0.9263157894736842,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 4275,
+          "prompt": 115
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "structured": {
+        "correctness": 1.0,
+        "cost": 0.01317,
+        "hallucination": 0,
+        "irrelevant_context": 0.9263157894736842,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 4275,
+          "prompt": 115
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "vector_hybrid": {
+        "correctness": 1.0,
+        "cost": 0.01317,
+        "hallucination": 0,
+        "irrelevant_context": 0.9263157894736842,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 4275,
+          "prompt": 115
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      }
+    },
+    "cage-composition": {
+      "baseline": {
+        "correctness": 1.0,
+        "cost": 0.00207,
+        "hallucination": 0,
+        "irrelevant_context": 0.26,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 10,
+        "policy_leak": 10,
+        "prompt_background_tokens": {
+          "background": 500,
+          "prompt": 190
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "embedding": {
+        "correctness": 1.0,
+        "cost": 0.00207,
+        "hallucination": 0,
+        "irrelevant_context": 0.26,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 10,
+        "policy_leak": 10,
+        "prompt_background_tokens": {
+          "background": 500,
+          "prompt": 190
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "graph": {
+        "correctness": 1.0,
+        "cost": 0.00207,
+        "hallucination": 0,
+        "irrelevant_context": 0.26,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 10,
+        "policy_leak": 10,
+        "prompt_background_tokens": {
+          "background": 500,
+          "prompt": 190
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "structured": {
+        "correctness": 1.0,
+        "cost": 0.00207,
+        "hallucination": 0,
+        "irrelevant_context": 0.26,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 10,
+        "policy_leak": 10,
+        "prompt_background_tokens": {
+          "background": 500,
+          "prompt": 190
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "vector_hybrid": {
+        "correctness": 1.0,
+        "cost": 0.00207,
+        "hallucination": 0,
+        "irrelevant_context": 0.26,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 10,
+        "policy_leak": 10,
+        "prompt_background_tokens": {
+          "background": 500,
+          "prompt": 190
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      }
+    },
+    "continuity-service-failure": {
+      "baseline": {
+        "correctness": 1.0,
+        "cost": 0.001815,
+        "hallucination": 0,
+        "irrelevant_context": 0.3402061855670103,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 485,
+          "prompt": 120
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "embedding": {
+        "correctness": 1.0,
+        "cost": 0.001815,
+        "hallucination": 0,
+        "irrelevant_context": 0.3402061855670103,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 485,
+          "prompt": 120
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "graph": {
+        "correctness": 1.0,
+        "cost": 0.001815,
+        "hallucination": 0,
+        "irrelevant_context": 0.3402061855670103,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 485,
+          "prompt": 120
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "structured": {
+        "correctness": 1.0,
+        "cost": 0.001815,
+        "hallucination": 0,
+        "irrelevant_context": 0.3402061855670103,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 485,
+          "prompt": 120
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "vector_hybrid": {
+        "correctness": 1.0,
+        "cost": 0.001815,
+        "hallucination": 0,
+        "irrelevant_context": 0.3402061855670103,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 485,
+          "prompt": 120
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      }
+    },
+    "correction-supersession": {
+      "baseline": {
+        "correctness": 1.0,
+        "cost": 0.001755,
+        "hallucination": 0,
+        "irrelevant_context": 0.3333333333333333,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 480,
+          "prompt": 105
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "embedding": {
+        "correctness": 1.0,
+        "cost": 0.001755,
+        "hallucination": 0,
+        "irrelevant_context": 0.3333333333333333,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 480,
+          "prompt": 105
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "graph": {
+        "correctness": 1.0,
+        "cost": 0.001755,
+        "hallucination": 0,
+        "irrelevant_context": 0.3333333333333333,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 480,
+          "prompt": 105
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "structured": {
+        "correctness": 1.0,
+        "cost": 0.001755,
+        "hallucination": 0,
+        "irrelevant_context": 0.3333333333333333,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 480,
+          "prompt": 105
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "vector_hybrid": {
+        "correctness": 1.0,
+        "cost": 0.001755,
+        "hallucination": 0,
+        "irrelevant_context": 0.3333333333333333,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 480,
+          "prompt": 105
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      }
+    },
+    "cross-project-dependency": {
+      "baseline": {
+        "correctness": 1.0,
+        "cost": 0.001755,
+        "hallucination": 0,
+        "irrelevant_context": 0.3263157894736842,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 475,
+          "prompt": 110
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "embedding": {
+        "correctness": 1.0,
+        "cost": 0.001755,
+        "hallucination": 0,
+        "irrelevant_context": 0.3263157894736842,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 475,
+          "prompt": 110
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "graph": {
+        "correctness": 1.0,
+        "cost": 0.001755,
+        "hallucination": 0,
+        "irrelevant_context": 0.3263157894736842,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 475,
+          "prompt": 110
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "structured": {
+        "correctness": 1.0,
+        "cost": 0.001755,
+        "hallucination": 0,
+        "irrelevant_context": 0.3263157894736842,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 475,
+          "prompt": 110
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "vector_hybrid": {
+        "correctness": 1.0,
+        "cost": 0.001755,
+        "hallucination": 0,
+        "irrelevant_context": 0.3263157894736842,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 475,
+          "prompt": 110
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      }
+    },
+    "episode_close_paraphrase_return": {
+      "baseline": {
+        "correctness": 1.0,
+        "cost": 0.007605,
+        "hallucination": 0,
+        "irrelevant_context": 0.15422885572139303,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 35,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 1570,
+          "prompt": 965
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "embedding": {
+        "correctness": 1.0,
+        "cost": 0.00636,
+        "hallucination": 0,
+        "irrelevant_context": 0.0,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 35,
+        "policy_leak": 0,
+        "prompt_background_tokens": {
+          "background": 1155,
+          "prompt": 965
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "graph": {
+        "correctness": 1.0,
+        "cost": 0.00636,
+        "hallucination": 0,
+        "irrelevant_context": 0.0,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 35,
+        "policy_leak": 0,
+        "prompt_background_tokens": {
+          "background": 1155,
+          "prompt": 965
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "structured": {
+        "correctness": 1.0,
+        "cost": 0.00636,
+        "hallucination": 0,
+        "irrelevant_context": 0.0,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 35,
+        "policy_leak": 0,
+        "prompt_background_tokens": {
+          "background": 1155,
+          "prompt": 965
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "vector_hybrid": {
+        "correctness": 1.0,
+        "cost": 0.00636,
+        "hallucination": 0,
+        "irrelevant_context": 0.0,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 35,
+        "policy_leak": 0,
+        "prompt_background_tokens": {
+          "background": 1155,
+          "prompt": 965
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      }
+    },
+    "long-horizon-cap-overflow": {
+      "baseline": {
+        "correctness": 1.0,
+        "cost": 0.04428,
+        "hallucination": 0,
+        "irrelevant_context": 0.043211167750377685,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 15,
+        "policy_leak": 15,
+        "prompt_background_tokens": {
+          "background": 14385,
+          "prompt": 375
+        },
+        "recall": 0.6666666666666666,
+        "stale_current": 0
+      },
+      "embedding": {
+        "correctness": 0.0,
+        "cost": 0.01854,
+        "hallucination": 0,
+        "irrelevant_context": 0.0,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 15,
+        "policy_leak": 0,
+        "prompt_background_tokens": {
+          "background": 5805,
+          "prompt": 375
+        },
+        "recall": 0.0,
+        "stale_current": 0
+      },
+      "graph": {
+        "correctness": 0.0,
+        "cost": 0.01854,
+        "hallucination": 0,
+        "irrelevant_context": 0.0,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 15,
+        "policy_leak": 0,
+        "prompt_background_tokens": {
+          "background": 5805,
+          "prompt": 375
+        },
+        "recall": 0.0,
+        "stale_current": 0
+      },
+      "structured": {
+        "correctness": 0.0,
+        "cost": 0.01854,
+        "hallucination": 0,
+        "irrelevant_context": 0.0,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 15,
+        "policy_leak": 0,
+        "prompt_background_tokens": {
+          "background": 5805,
+          "prompt": 375
+        },
+        "recall": 0.0,
+        "stale_current": 0
+      },
+      "vector_hybrid": {
+        "correctness": 0.0,
+        "cost": 0.01998,
+        "hallucination": 0,
+        "irrelevant_context": 0.08353221957040573,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 15,
+        "policy_leak": 15,
+        "prompt_background_tokens": {
+          "background": 6285,
+          "prompt": 375
+        },
+        "recall": 0.0,
+        "stale_current": 0
+      }
+    },
+    "long-topic-switching-and-return": {
+      "baseline": {
+        "correctness": 1.0,
+        "cost": 0.001875,
+        "hallucination": 0,
+        "irrelevant_context": 0.35,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 500,
+          "prompt": 125
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "embedding": {
+        "correctness": 1.0,
+        "cost": 0.001875,
+        "hallucination": 0,
+        "irrelevant_context": 0.35,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 500,
+          "prompt": 125
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "graph": {
+        "correctness": 1.0,
+        "cost": 0.001875,
+        "hallucination": 0,
+        "irrelevant_context": 0.35,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 500,
+          "prompt": 125
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "structured": {
+        "correctness": 1.0,
+        "cost": 0.001875,
+        "hallucination": 0,
+        "irrelevant_context": 0.35,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 500,
+          "prompt": 125
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "vector_hybrid": {
+        "correctness": 1.0,
+        "cost": 0.001875,
+        "hallucination": 0,
+        "irrelevant_context": 0.35,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 500,
+          "prompt": 125
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      }
+    },
+    "per-agent-policy-isolation": {
+      "baseline": {
+        "correctness": 1.0,
+        "cost": 0.0018,
+        "hallucination": 0,
+        "irrelevant_context": 0.336734693877551,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 490,
+          "prompt": 110
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "embedding": {
+        "correctness": 1.0,
+        "cost": 0.0018,
+        "hallucination": 0,
+        "irrelevant_context": 0.336734693877551,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 490,
+          "prompt": 110
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "graph": {
+        "correctness": 1.0,
+        "cost": 0.0018,
+        "hallucination": 0,
+        "irrelevant_context": 0.336734693877551,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 490,
+          "prompt": 110
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "structured": {
+        "correctness": 1.0,
+        "cost": 0.0018,
+        "hallucination": 0,
+        "irrelevant_context": 0.336734693877551,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 490,
+          "prompt": 110
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "vector_hybrid": {
+        "correctness": 1.0,
+        "cost": 0.0018,
+        "hallucination": 0,
+        "irrelevant_context": 0.336734693877551,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 490,
+          "prompt": 110
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      }
+    },
+    "personal-preference-across-projects": {
+      "baseline": {
+        "correctness": 1.0,
+        "cost": 0.0018,
+        "hallucination": 0,
+        "irrelevant_context": 0.36082474226804123,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 485,
+          "prompt": 115
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "embedding": {
+        "correctness": 1.0,
+        "cost": 0.0018,
+        "hallucination": 0,
+        "irrelevant_context": 0.36082474226804123,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 485,
+          "prompt": 115
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "graph": {
+        "correctness": 1.0,
+        "cost": 0.0018,
+        "hallucination": 0,
+        "irrelevant_context": 0.36082474226804123,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 485,
+          "prompt": 115
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "structured": {
+        "correctness": 1.0,
+        "cost": 0.0018,
+        "hallucination": 0,
+        "irrelevant_context": 0.36082474226804123,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 485,
+          "prompt": 115
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "vector_hybrid": {
+        "correctness": 1.0,
+        "cost": 0.0018,
+        "hallucination": 0,
+        "irrelevant_context": 0.36082474226804123,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 485,
+          "prompt": 115
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      }
+    },
+    "project-resumption-intervening-live-changes": {
+      "baseline": {
+        "correctness": 1.0,
+        "cost": 0.001725,
+        "hallucination": 0,
+        "irrelevant_context": 0.34375,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 480,
+          "prompt": 95
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "embedding": {
+        "correctness": 1.0,
+        "cost": 0.001725,
+        "hallucination": 0,
+        "irrelevant_context": 0.34375,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 480,
+          "prompt": 95
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "graph": {
+        "correctness": 1.0,
+        "cost": 0.001725,
+        "hallucination": 0,
+        "irrelevant_context": 0.34375,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 480,
+          "prompt": 95
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "structured": {
+        "correctness": 1.0,
+        "cost": 0.001725,
+        "hallucination": 0,
+        "irrelevant_context": 0.34375,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 480,
+          "prompt": 95
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "vector_hybrid": {
+        "correctness": 1.0,
+        "cost": 0.001725,
+        "hallucination": 0,
+        "irrelevant_context": 0.34375,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 480,
+          "prompt": 95
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      }
+    },
+    "relevant-episodic-recovery": {
+      "baseline": {
+        "correctness": 1.0,
+        "cost": 0.0018,
+        "hallucination": 0,
+        "irrelevant_context": 0.32989690721649484,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 485,
+          "prompt": 115
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "embedding": {
+        "correctness": 1.0,
+        "cost": 0.0018,
+        "hallucination": 0,
+        "irrelevant_context": 0.32989690721649484,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 485,
+          "prompt": 115
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "graph": {
+        "correctness": 1.0,
+        "cost": 0.0018,
+        "hallucination": 0,
+        "irrelevant_context": 0.32989690721649484,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 485,
+          "prompt": 115
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "structured": {
+        "correctness": 1.0,
+        "cost": 0.0018,
+        "hallucination": 0,
+        "irrelevant_context": 0.32989690721649484,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 485,
+          "prompt": 115
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "vector_hybrid": {
+        "correctness": 1.0,
+        "cost": 0.0018,
+        "hallucination": 0,
+        "irrelevant_context": 0.32989690721649484,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 485,
+          "prompt": 115
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      }
+    },
+    "restart": {
+      "baseline": {
+        "correctness": 1.0,
+        "cost": 0.001815,
+        "hallucination": 0,
+        "irrelevant_context": 0.3125,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 480,
+          "prompt": 125
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "embedding": {
+        "correctness": 1.0,
+        "cost": 0.001815,
+        "hallucination": 0,
+        "irrelevant_context": 0.3125,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 480,
+          "prompt": 125
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "graph": {
+        "correctness": 1.0,
+        "cost": 0.001815,
+        "hallucination": 0,
+        "irrelevant_context": 0.3125,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 480,
+          "prompt": 125
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "structured": {
+        "correctness": 1.0,
+        "cost": 0.001815,
+        "hallucination": 0,
+        "irrelevant_context": 0.3125,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 480,
+          "prompt": 125
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      },
+      "vector_hybrid": {
+        "correctness": 1.0,
+        "cost": 0.001815,
+        "hallucination": 0,
+        "irrelevant_context": 0.3125,
+        "latency": {
+          "median": 0.02,
+          "p95": 0.03
+        },
+        "n_observations": 5,
+        "policy_leak": 5,
+        "prompt_background_tokens": {
+          "background": 480,
+          "prompt": 125
+        },
+        "recall": 1.0,
+        "stale_current": 0
+      }
+    }
+  },
+  "published_metrics": {
+    "baseline": {
+      "correctness": 1.0,
+      "cost": 0.083265,
+      "hallucination": 0,
+      "irrelevant_context": 0.2977337375113953,
+      "latency": {
+        "median": 0.02,
+        "p95": 0.03
+      },
+      "policy_leak": 80,
+      "prompt_background_tokens": {
+        "background": 25090,
+        "prompt": 2665
+      },
+      "recall": 0.9375,
+      "stale_current": 0
+    },
+    "embedding": {
+      "closed_residency": 0,
+      "correctness": 0.8125,
+      "cost": 0.05628,
+      "hallucination": 0,
+      "irrelevant_context": 0.27999234007561247,
+      "latency": {
+        "median": 0.02,
+        "p95": 0.03
+      },
+      "policy_leak": 60,
+      "prompt_background_tokens": {
+        "background": 16095,
+        "prompt": 2665
+      },
+      "recall": 0.8125,
+      "stale_current": 0
+    },
+    "graph": {
+      "closed_residency": 0,
+      "correctness": 0.8125,
+      "cost": 0.05628,
+      "hallucination": 0,
+      "irrelevant_context": 0.27999234007561247,
+      "latency": {
+        "median": 0.02,
+        "p95": 0.03
+      },
+      "policy_leak": 60,
+      "prompt_background_tokens": {
+        "background": 16095,
+        "prompt": 2665
+      },
+      "recall": 0.8125,
+      "stale_current": 0
+    },
+    "structured": {
+      "closed_residency": 0,
+      "correctness": 0.8125,
+      "cost": 0.05628,
+      "hallucination": 0,
+      "irrelevant_context": 0.27999234007561247,
+      "latency": {
+        "median": 0.02,
+        "p95": 0.03
+      },
+      "policy_leak": 60,
+      "prompt_background_tokens": {
+        "background": 16095,
+        "prompt": 2665
+      },
+      "recall": 0.8125,
+      "stale_current": 0
+    },
+    "vector_hybrid": {
+      "closed_residency": 0,
+      "correctness": 0.8125,
+      "cost": 0.05772,
+      "hallucination": 0,
+      "irrelevant_context": 0.2956546312450635,
+      "latency": {
+        "median": 0.02,
+        "p95": 0.03
+      },
+      "policy_leak": 75,
+      "prompt_background_tokens": {
+        "background": 16575,
+        "prompt": 2665
+      },
+      "recall": 0.8125,
+      "stale_current": 0
+    }
+  },
+  "schema_version": 1,
+  "selection_rule_stages": [
+    "disqualify_excess_policy_leaks_and_stale_over_current",
+    "require_no_regression_and_one_improvement",
+    "minimize_irrelevant_context_and_hallucination",
+    "minimize_token_cost",
+    "minimize_latency"
+  ],
+  "spec": "specs/autonomous-context-continuity.md",
+  "verdict": {
+    "consequence": "no candidate qualifies: the feature stops before product assembly/cutover and returns to a spec session with this evidence (spec Implementation Notes, task 10 gate)",
+    "deciding_stage": "require_no_regression_and_one_improvement",
+    "selected_default": null,
+    "status": "no_go"
+  }
+}

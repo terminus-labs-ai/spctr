@@ -39,9 +39,15 @@ from spctr.config import (
 from spctr.reminders import (
     ChannelMatch,
     ReminderOrigin,
-    ReminderStore,
     ReminderTool,
 )
+
+# spc-1154: every store path in this file is an explicit ``*.sqlite``
+# one, so the rows the tool writes are read back through the sqlite
+# implementation — built directly now that the dual-mode facade is
+# gone.  Semantics unchanged.
+from spctr.reminders.base_sqlite import SqliteReminderStore as ReminderStore
+
 from spctr.reminders.tool import (
     NO_INTERFACE_ERROR,
     _match_has_channels,
@@ -184,7 +190,7 @@ def _make_interface(
                 ]
             }
 
-        async def get_topic_messages(self, channel_id, topic):
+        async def get_topic_messages(self, channel_id, topic, **_query):
             # Cold topic: only the trigger itself (excluded by id).
             return {"messages": []}
 

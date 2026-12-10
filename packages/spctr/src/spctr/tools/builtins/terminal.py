@@ -3,25 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import os
-import signal
 from pathlib import Path
 
 from spctr.session_identity import current_session_id
-
-
-def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
-    """Kill the command's whole process group (spawns run in their own
-    session, so its PGID is the shell's PID). Killing only the shell would
-    orphan children (e.g. the ``sleep`` in ``sh -c 'sleep 30'``), which can
-    outlive a timed-out or cancelled turn. Falls back to killing just the
-    shell if the group is already gone."""
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except OSError:
-        try:
-            proc.kill()
-        except (ProcessLookupError, OSError):
-            pass
+from spctr.subprocess_utils import kill_process_group
 
 
 class TerminalTool:
@@ -113,11 +98,11 @@ class TerminalTool:
             # arrives here, not via the timeout path above: the shell and
             # its children must not survive the turn. Kill the group, then
             # let the cancellation propagate unchanged.
-            _kill_process_group(proc)
+            kill_process_group(proc)
             pumps.cancel()
             raise
         except (asyncio.TimeoutError, TimeoutError):
-            _kill_process_group(proc)
+            kill_process_group(proc)
             # Cancel the pumps and reap them; whatever was read before the
             # timeout is already in the buffers.
             pumps.cancel()

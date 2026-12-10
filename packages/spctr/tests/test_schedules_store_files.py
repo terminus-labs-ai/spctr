@@ -447,6 +447,78 @@ class TestAC38LineEndings:
         # Re-reading the rewritten file still yields the same instruction.
         assert json.loads(store.get("mixed-note").payload)["instruction"] == body
 
+    def test_created_agent_file_with_crlf_instruction_is_all_crlf(self, tmp_path):
+        """spc-1100: a created file carries one line style, not case-row r4's.
+
+        A tool-created schedule whose agent instruction contains CRLF used
+        to land as LF frontmatter over a CRLF body — the mixed shape. The
+        create path now takes the fence/frontmatter style from the body,
+        and a runtime rewrite keeps the all-CRLF file byte-stable.
+        """
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        body = "Do the thing\r\nsecond line\r\n"
+        row = _make_schedule(
+            payload_type="agent",
+            payload=json.dumps({"instruction": body}),
+        )
+        sid = store.create(row)
+        path = tmp_path / "schedules" / f"{sid}.md"
+        data = path.read_bytes()
+        assert _body_of(data) == body.encode("utf-8")
+        assert b"\n" not in data.replace(b"\r\n", b"")
+        # Round trip: the instruction reads back verbatim.
+        assert json.loads(store.get(sid).payload)["instruction"] == body
+        # A runtime rewrite stays all-CRLF and keeps the body exact.
+        assert store.claim(sid) is True
+        store.advance_after_run(sid, NOW + timedelta(days=1), NOW, "ok", None)
+        after = path.read_bytes()
+        assert _body_of(after) == body.encode("utf-8")
+        assert b"\n" not in after.replace(b"\r\n", b"")
+        assert json.loads(store.get(sid).payload)["instruction"] == body
+
+    def test_created_agent_file_with_lf_instruction_stays_lf(self, tmp_path):
+        """spc-1100: an LF instruction still creates an LF-only file."""
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        body = "Do the thing\nsecond line\n"
+        row = _make_schedule(
+            payload_type="agent",
+            payload=json.dumps({"instruction": body}),
+        )
+        sid = store.create(row)
+        data = (tmp_path / "schedules" / f"{sid}.md").read_bytes()
+        assert b"\r" not in data
+        assert _body_of(data) == body.encode("utf-8")
+        assert json.loads(store.get(sid).payload)["instruction"] == body
+
+    @pytest.mark.parametrize("head_eol", ["\n", "\r\n"])
+    def test_lone_fence_line_in_body_is_not_a_fence(self, tmp_path, head_eol):
+        """spc-1100: a body line equal to ``---`` stays body, forever.
+
+        The closing fence is the first line-start ``---`` after the head,
+        so later ``---`` lines cannot end the frontmatter: G acceptance of
+        spc-1082 claimed such a body line truncates at the first runtime
+        rewrite; on both the accepted range (788f51b) and main it does
+        not, and these pins hold the byte-for-byte promise of AC38 for
+        every head line ending crossed with a lone-fence body.
+        """
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        body = f"note{head_eol}---{head_eol}tail{head_eol}"
+        path = _hand_authored_crlf_file(
+            tmp_path / "schedules" / "fence-note.md", body, head_eol=head_eol
+        )
+        rows, invalid = store.scan()
+        assert invalid == []
+        assert json.loads(rows[0].payload)["instruction"] == body
+        assert store.claim("fence-note") is True
+        store.advance_after_run("fence-note", NOW + timedelta(days=1), NOW, "ok", None)
+        after = path.read_bytes()
+        # Not _body_of(): that helper asserts exactly two fence lines, and
+        # a lone --- body line is a third fence-looking line by design.
+        # The fixture layout is exact (helper-written prefix + body), so
+        # tail equality is the byte-for-byte check here.
+        assert after.endswith(body.encode("utf-8"))
+        assert json.loads(store.get("fence-note").payload)["instruction"] == body
+
 
 # ---------------------------------------------------------------------------
 # FR37 key semantics (spc-1077): agent is the payload target, channel is
@@ -1055,3 +1127,121 @@ class TestScanPrimitive:
         assert store.claim("broken") is False
         assert [s.id for s in store.due(NOW + timedelta(days=30))] == []
         assert store.cancel("broken") is True
+
+
+# ---------------------------------------------------------------------------
+# FR43/FR32/AC37 (spc-1079): every id-taking public method validates the
+# id against the FR43 stem regex before it is interpolated into a path, so
+# a traversal id like "../victim" is a miss, never an escape from the
+# store directory.
+# ---------------------------------------------------------------------------
+
+def _valid_stem_rows(store_dir: Path) -> list[Schedule]:
+    """Three valid-stem schedules written directly into *store_dir*.
+
+    ``s1``, one stem containing ``_`` and ``-``, and a 64-character stem
+    (the FR43 maximum: one leading char plus 63 from ``[a-z0-9_-]``) —
+    r8's behavioural half: the guard must leave all three fully usable.
+    """
+    rows = [
+        _make_schedule(
+            id="s1", next_run_at=NOW - timedelta(seconds=1), created_at=NOW
+        ),
+        _make_schedule(
+            id="a_b-c",
+            next_run_at=NOW - timedelta(seconds=1),
+            created_at=NOW,
+        ),
+        _make_schedule(
+            id="s" + "d" * 63,
+            next_run_at=NOW - timedelta(seconds=1),
+            created_at=NOW,
+        ),
+    ]
+    for row in rows:
+        _write_schedule_file(
+            store_dir,
+            f"{row.id}.md",
+            USER_BASE + f"next_run_at: '{(NOW - timedelta(seconds=1)).isoformat()}'\n",
+            "notes",
+        )
+    return rows
+
+
+class TestIdValidation:
+    """FR43: ids are file stems; an id that is not a stem is a miss."""
+
+    def test_fr43_traversal_id_is_a_miss_in_all_five_methods(self, tmp_path):
+        """FR43-r1..r6 + r8: one traversal id "../victim" through claim,
+        advance_after_run, cancel, get and reschedule rejects every call
+        as a miss — no read, no write, no unlink outside the store dir,
+        and the lock is never taken (no ``.lock`` file is ever created) —
+        while valid stems (plain, with ``_``/``-``, 64 characters) still
+        claim, get, reschedule, advance and cancel.
+
+        Rival files live in the store's parent directory: the string id
+        ``"../victim"`` resolves there (store_dir / "../victim.md").
+        The store directory itself is one level deeper so the traversal
+        stays inside the test's tmp_path.
+        """
+        base = tmp_path / "agent"
+        store_dir = base / "schedules"
+        store = ScheduleStore(store_dir, agent="miranda")
+        victim = base / "victim.md"
+        victim.write_text("victim bytes — must survive every call\n", encoding="utf-8")
+        escape = "../victim"  # FR43-invalid string id
+
+        # r1-r5, r7: reject, with nothing outside store_dir touched and
+        # the lock never entered.
+        assert store.cancel(escape) is False
+        assert not (store_dir / ".lock").exists()
+        assert store.claim(escape) is False
+        assert not (store_dir / ".lock").exists()
+        assert store.get(escape) is None
+        assert not (store_dir / ".lock").exists()
+        assert store.advance_after_run(escape, NOW + timedelta(days=1), NOW, "ok") is None
+        assert not (store_dir / ".lock").exists()
+        assert store.reschedule(escape, NOW - timedelta(seconds=1), NOW) is False
+        assert not (store_dir / ".lock").exists()
+        # The sibling outside the store directory survives untouched, and
+        # no temp file appeared inside the store directory either.
+        assert victim.is_file()
+        assert victim.read_text(encoding="utf-8") == "victim bytes — must survive every call\n"
+        assert [p.name for p in store_dir.iterdir()] == [], "guard must leave no lock or temp file"
+
+        # r8: valid stems remain fully usable through the same instance.
+        for row in _valid_stem_rows(store_dir):
+            assert store.get(row.id) is not None
+        long_stem = "s" + "d" * 63
+        assert store.claim("s1") is True
+        assert store.claim("s1") is False  # exactly-once still holds
+        nxt = NOW + timedelta(days=1)
+        store.advance_after_run("s1", nxt, NOW, "ok", None)
+        assert store.get("s1").next_run_at == nxt
+        assert store.reschedule("a_b-c", NOW - timedelta(seconds=1), NOW) is True
+        assert store.get("a_b-c").next_run_at == NOW
+        assert store.cancel(long_stem) is True
+        assert store.get(long_stem) is None
+        assert store.claim("a_b-c", platform="discord") is True
+        assert victim.is_file()
+
+    def test_fr43_uppercase_stem_id_is_rejected(self, tmp_path):
+        """FR43: an uppercase id is not a stem (FR40: invalid file, never
+        silently folded), so it is a miss with the lock never taken."""
+        store_dir = tmp_path / "schedules"
+        store = ScheduleStore(store_dir, agent="miranda")
+        (store_dir / "S1.md").write_text("---\ncron: x\n---\n", encoding="utf-8")
+        assert store.get("S1") is None
+        assert store.claim("S1") is False
+        assert store.cancel("S1") is False
+        assert not (store_dir / ".lock").exists()
+        # The invalid uppercase file itself is untouched, not unlinked.
+        assert (store_dir / "S1.md").is_file()
+
+    def test_fr43_guarded_cancel_of_absent_id_matches_unknown_id(self, tmp_path):
+        """FR32-r7: cancel of a traversal id returns the same False an
+        unknown in-directory id returns, so the tool's FR32 error path
+        (schedule_tool.py, untouched) is unchanged either way."""
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        assert store.cancel("nope") is False  # unknown in-directory id
+        assert store.cancel("../nope") is False  # rejected id: same value

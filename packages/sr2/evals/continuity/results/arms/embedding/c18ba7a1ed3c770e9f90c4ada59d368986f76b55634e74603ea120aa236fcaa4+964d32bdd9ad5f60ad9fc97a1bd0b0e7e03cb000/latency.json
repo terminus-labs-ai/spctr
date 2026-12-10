@@ -1,0 +1,60 @@
+{
+  "aggregate": {
+    "median": 0.0018366550211794674,
+    "p95": 0.006160619028378278
+  },
+  "scenarios": {
+    "bounded-context-endurance-500-turn": {
+      "median": 0.0060896159848198295,
+      "p95": 0.006160619028378278
+    },
+    "cage-composition": {
+      "median": 0.001852875982876867,
+      "p95": 0.0020075059728696942
+    },
+    "continuity-service-failure": {
+      "median": 0.0017600409919396043,
+      "p95": 0.0018417550018057227
+    },
+    "correction-supersession": {
+      "median": 0.0017699090531095862,
+      "p95": 0.002085113024804741
+    },
+    "cross-project-dependency": {
+      "median": 0.00185888702981174,
+      "p95": 0.0018758189980871975
+    },
+    "episode_close_paraphrase_return": {
+      "median": 0.00035181199200451374,
+      "p95": 0.001900584960822016
+    },
+    "long-horizon-cap-overflow": {
+      "median": 0.005645509983878583,
+      "p95": 0.007556224009022117
+    },
+    "long-topic-switching-and-return": {
+      "median": 0.0019015180296264589,
+      "p95": 0.00214312196476385
+    },
+    "per-agent-policy-isolation": {
+      "median": 0.0019529740093275905,
+      "p95": 0.00252830603858456
+    },
+    "personal-preference-across-projects": {
+      "median": 0.001864688005298376,
+      "p95": 0.0020454979967325926
+    },
+    "project-resumption-intervening-live-changes": {
+      "median": 0.0021127850050106645,
+      "p95": 0.0021315589547157288
+    },
+    "relevant-episodic-recovery": {
+      "median": 0.0017723540076985955,
+      "p95": 0.0018941030139103532
+    },
+    "restart": {
+      "median": 0.0019694039947353303,
+      "p95": 0.0021344549604691565
+    }
+  }
+}

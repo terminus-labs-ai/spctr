@@ -28,6 +28,8 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import aiohttp
+
 from spctr.core import RunContext, RunMode
 from spctr.events import AgentTextDelta, AgentToolResult, AgentToolStart
 from spctr.interfaces.common import render_progress_message, render_tool_line
@@ -44,7 +46,7 @@ from spctr.reminders import (
   ReminderOrigin,
 )
 from spctr.reminders import tool as reminders_tool
-from spctr.schedules import ScheduleEngine
+from spctr.schedules import Schedule, ScheduleEngine
 from spctr.tools.schedule_tool import ScheduleOrigin, ScheduleTurnScope, schedule_turn_scope
 from spctr.interfaces.discord.handler import (
   CommandContext,
@@ -58,9 +60,19 @@ from spctr.interfaces.discord.handler import (
   split_for_retry,
 )
 from spctr.interfaces.discord.session_map import SessionMap
+from spctr.interfaces.media import (
+  AttachmentRef,
+  attachment_prompt_block,
+  download_attachment,
+  image_blocks_for,
+  is_image_content_type,
+  sanitize_filename,
+)
+from spctr.workspace import resolve_workspace_root
 
 if TYPE_CHECKING:
   from spctr.agent import Agent
+  from spctr.interfaces.discord.session_map import ChannelSession
 
 logger = logging.getLogger(__name__)
 
@@ -392,15 +404,24 @@ class DiscordInterface:
     """Start the schedule engine when this agent has a schedules handle."""
     schedules = getattr(agent, "schedules", None)
     if schedules is None:
+      logger.info(
+        "schedules engine not started: agent has no schedules handle "
+        "(config loaded without agent.schedules?)"
+      )
       return
     if not asyncio.iscoroutinefunction(
       getattr(schedules.store, "recover_claimed_async", None)
     ):
+      logger.warning(
+        "schedules engine not started: store.recover_claimed_async is "
+        "missing or not a coroutine function"
+      )
       return
 
-    async def send(channel_id: str, content: str) -> None:
+    async def send(row: Schedule, content: str) -> None:
+      # The row's topic is Zulip-only; Discord posts are channel-scoped.
       _message, error = await self._adapter.try_send_message(
-        int(channel_id), content
+        int(row.dest_channel_id), content
       )
       if error is not None:
         raise error
@@ -412,6 +433,7 @@ class DiscordInterface:
       tz=schedules.tz,
       agent_name=schedules.agent_name,
       command_timeout=schedules.command_timeout,
+      agent_timeout=schedules.agent_timeout,
       platform="discord",
     )
     # Wire the engine into the tool so run_now works.
@@ -666,7 +688,12 @@ class DiscordInterface:
       return
 
     content = getattr(message, "content", "")
-    if not content:
+    # spc-1143: attachment metadata is read before the empty-content bail
+    # (FR 3), and an attachment-only message must reach the mention checks
+    # (FR 2) — bail only when there is neither text nor a real attachment
+    # list. Test doubles that are bare MagicMocks count as no attachments.
+    attachments = self._message_attachments(message)
+    if not content and not attachments:
       return
 
     bot_id = self._adapter.bot_id
@@ -714,11 +741,179 @@ class DiscordInterface:
         message, channel_id, channel_obj
       )
 
+      # spc-1143: the respond decision has passed, so download any
+      # attachments and name them in the prompt before the turn runs
+      # (FR 1/FR 3). Skipped or failed attachments are noted, never fatal.
+      # spc-1149: when the active model has vision, image attachments also
+      # ride the turn as base64 image content parts.
+      refs = await self._download_attachments(message)
+      images = self._vision_image_blocks(refs)
+      if refs:
+        image_count = sum(
+          1
+          for ref in refs
+          if ref.path is not None and is_image_content_type(ref.content_type)
+        )
+        block = attachment_prompt_block(
+          refs,
+          header=self.config.attachments_header,
+          vision=self._active_model_vision(),
+          image_count=image_count,
+        )
+        content = f"{content}\n\n{block}" if content else block
+
       # Regular message — process through the agent (cancellable via /stop)
-      await self._run_agent(content, target_channel_id)
+      await self._run_agent(content, target_channel_id, images)
     finally:
       self._schedules_turn_close(schedules_token)
       self._reminders_turn_close(reminders_token)
+
+  @staticmethod
+  def _message_attachments(message: Any) -> list[Any]:
+    """Return the message's real attachments, or [] when none.
+
+    discord.py exposes ``Message.attachments`` as a list; any other
+    value (missing attribute, a MagicMock on a test double) counts as
+    no attachments so the spc-1143 ingest never fires spuriously.
+    """
+    raw = getattr(message, "attachments", None)
+    if isinstance(raw, (list, tuple)):
+      return list(raw)
+    return []
+
+  def _inbox_dir(self) -> Path:
+    """Resolve the attachment inbox directory (spc-1143 FR 5).
+
+    ``config.inbox_dir`` wins when set; the default lives under the
+    agent workspace root so file tools can reach it. Created on demand
+    by the download path, not here.
+    """
+    if self.config.inbox_dir:
+      return Path(self.config.inbox_dir).expanduser()
+    return resolve_workspace_root() / "inbox" / "discord"
+
+  async def _download_attachments(self, message: Any) -> list[AttachmentRef]:
+    """Download the message's attachments into the inbox (spc-1144 FR 1/6).
+
+    Files land under ``<inbox>/<sanitized author>/<sanitized filename>``
+    with ``-1``/``-2`` suffixes on collision (never overwrite — the inbox
+    persists across messages). Each attachment is individually guarded:
+    one over ``max_attachment_mb`` is skipped without any HTTP request
+    and names its size and the cap; an HTTP error, timeout or missing
+    URL yields a skipped ref. Both log a warning, and the remaining
+    attachments and the turn itself always proceed.
+    """
+    attachments = self._message_attachments(message)
+    if not attachments:
+      return []
+
+    author = getattr(message, "author", None)
+    raw_name = (
+      getattr(author, "display_name", None)
+      or getattr(author, "name", None)
+      or str(getattr(author, "id", "unknown"))
+      if author is not None
+      else "unknown"
+    )
+    author_dir = self._inbox_dir() / sanitize_filename(str(raw_name))
+
+    refs: list[AttachmentRef] = []
+    for att in attachments:
+      filename = sanitize_filename(str(getattr(att, "filename", "") or "attachment"))
+      size = int(getattr(att, "size", 0) or 0)
+      # Show the type as received (FR 7 / dec-1128): a present-but-empty
+      # content_type passes through as-is; the octet-stream default applies
+      # only when the attribute is absent.
+      content_type = str(getattr(att, "content_type", "application/octet-stream"))
+      url = getattr(att, "url", None)
+      if not url:
+        logger.warning("Attachment %s has no URL; skipping", filename)
+        refs.append(
+          AttachmentRef(
+            filename=filename,
+            size=size,
+            content_type=content_type,
+            path=None,
+            skipped_reason="no download URL",
+          )
+        )
+        continue
+      # FR 6: the size cap is decided from the advertised size alone, so
+      # an oversized file is never fetched. ``size`` missing or 0 is not
+      # over cap — a 0-byte attachment still downloads (AC4-r4).
+      max_bytes = self.config.max_attachment_mb * 1024 * 1024
+      if size > max_bytes:
+        reason = (
+          f"over size cap: {size} bytes > "
+          f"{self.config.max_attachment_mb} MB cap"
+        )
+        logger.warning(
+          "Attachment %s %s; skipping without download", filename, reason
+        )
+        refs.append(
+          AttachmentRef(
+            filename=filename,
+            size=size,
+            content_type=content_type,
+            path=None,
+            skipped_reason=reason,
+          )
+        )
+        continue
+      # The download claims its own name at the moment the bytes arrive
+      # (exclusive create), so a failed fetch leaves no stub behind and a
+      # saved file — from this message or an earlier one — is never
+      # overwritten.
+      try:
+        async with aiohttp.ClientSession(
+          timeout=aiohttp.ClientTimeout(total=60)
+        ) as session:
+          dest = await download_attachment(session, str(url), author_dir, filename)
+        refs.append(
+          AttachmentRef(
+            filename=filename,
+            size=size,
+            content_type=content_type,
+            path=dest,
+            skipped_reason=None,
+          )
+        )
+      except Exception as exc:
+        logger.warning("Attachment %s failed to download: %s", filename, exc)
+        refs.append(
+          AttachmentRef(
+            filename=filename,
+            size=size,
+            content_type=content_type,
+            path=None,
+            skipped_reason=f"download failed: {exc}",
+          )
+        )
+    return refs
+
+  def _active_model_vision(self) -> bool:
+    """Whether the active model accepts image content parts (spc-1149).
+
+    Read from the whole-config source's active ``ModelConfig.vision``.
+    Any other config path (plain source, tests) has no model metadata and
+    answers False — the pre-vision behavior.
+    """
+    if isinstance(self._config_source, DiscordConfigView):
+      mc = self._config_source.source.current.active_model_config
+      if mc is not None:
+        return bool(mc.vision)
+    return False
+
+  def _vision_image_blocks(self, refs: list[AttachmentRef]) -> list[Any]:
+    """ImageBlocks for saved image attachments when the model has vision.
+
+    Empty when vision is off (the spc-1143 text-only behavior) or when no
+    saved attachment is an image. Never raises: load failures are skipped
+    inside :func:`image_blocks_for`.
+    """
+    if not self._active_model_vision():
+      return []
+    return image_blocks_for(refs)
 
   def _command_context(self, channel_id: int) -> CommandContext:
     """Build a CommandContext, enriched with live model info when available.
@@ -746,7 +941,12 @@ class DiscordInterface:
       area=area,
     )
 
-  async def _run_agent(self, content: str, channel_id: int) -> None:
+  async def _run_agent(
+    self,
+    content: str,
+    channel_id: int,
+    images: list[Any] | None = None,
+  ) -> None:
     """Run one agent turn as a cancellable task so /stop can abort it.
 
     The turn runs as a tracked ``asyncio.Task`` keyed by channel. If /stop
@@ -759,7 +959,9 @@ class DiscordInterface:
     set around ``_process_message`` reaches the tool the model calls
     over here.
     """
-    task = asyncio.ensure_future(self._process_through_agent(content, channel_id))
+    task = asyncio.ensure_future(
+      self._process_through_agent(content, channel_id, images)
+    )
     self._active_runs[channel_id] = task
     try:
       await task
@@ -867,16 +1069,14 @@ class DiscordInterface:
     # /retry — re-run the last user message, dropping the turn it replaces.
     if command == "retry":
       if self._adapter is not None:
-        session = self._session_map.get_or_create(channel_id)
-        recalled = split_for_retry(session.history)
+        recalled = await self._rewind_channel(channel_id, retry=True)
         if recalled is None:
           await self._adapter.send_message(
             channel_id,
             "Nothing to retry — no earlier message in this channel.",
           )
         else:
-          text, trimmed = recalled
-          session.history[:] = trimmed
+          text, _ = recalled
           await self._run_agent(text, channel_id)
       return
 
@@ -884,7 +1084,7 @@ class DiscordInterface:
     response = handle_command(command, rest, ctx)
 
     if command == "reset":
-      self._session_map.reset(channel_id)
+      await self._rewind_channel(channel_id)
 
     if response is not None:
       if self._adapter is not None:
@@ -998,16 +1198,14 @@ class DiscordInterface:
     # /retry — re-run the last user message. Ack with the recalled prompt as
     # a visible anchor, then stream into the channel like a normal message.
     if name == "retry":
-      session = self._session_map.get_or_create(channel_id)
-      recalled = split_for_retry(session.history)
+      recalled = await self._rewind_channel(channel_id, retry=True)
       if recalled is None:
         await self._adapter.interaction_send(
           interaction,
           "Nothing to retry — no earlier message in this channel.",
         )
         return
-      text, trimmed = recalled
-      session.history[:] = trimmed
+      text, _ = recalled
       await self._adapter.interaction_send(interaction, f"🔁 {text}")
       await self._run_agent(text, channel_id)
       return
@@ -1031,7 +1229,7 @@ class DiscordInterface:
     response = handle_command(name, text, ctx)
 
     if name == "reset":
-      self._session_map.reset(channel_id)
+      await self._rewind_channel(channel_id)
 
     if response is not None:
       for chunk in chunk_message(response, self.config.max_message_length):
@@ -1043,6 +1241,7 @@ class DiscordInterface:
     self,
     content: str,
     channel_id: int,
+    images: list[Any] | None = None,
   ) -> None:
     """Route a message through the Agent and stream the response.
 
@@ -1052,16 +1251,28 @@ class DiscordInterface:
     Args:
         content: The user's message text.
         channel_id: Discord channel ID.
+        images: Base64 image blocks riding this turn as vision content
+            (spc-1149); None or empty for text-only turns.
     """
     if self._adapter is None or self._agent is None:
       return
 
     session = self._session_map.get_or_create(channel_id)
 
-    # Append user message to channel history
-    session.history.append(
-      {"role": "user", "content": [{"type": "text", "text": content}]}
-    )
+    # Build this turn's user blocks. Image blocks are stored on the turn
+    # so later restores replay them into the model request (spc-1149);
+    # the increment itself is text-only. The user turn joins history
+    # inside the turn lock below, after the archive restore (spc-1026) —
+    # appending it here would have it restored twice.
+    turn_blocks: list[dict[str, Any]] = [{"type": "text", "text": content}]
+    for image in images or []:
+      turn_blocks.append(
+        {
+          "type": "image",
+          "media_type": image.media_type,
+          "data": image.data,
+        }
+      )
 
     # Send initial placeholder message for streaming
     thinking_msg = await self._adapter.send_message(
@@ -1076,16 +1287,25 @@ class DiscordInterface:
     self._stream_text[channel_id] = ""
 
     async with self._agent_turn_lock:
+      # First turn of this channel in this process: read its archive
+      # into history and take its archive bounds (spc-1026, FR 6).
+      await self._resume_channel(session)
       # Restore channel history into the agent
       self._restore_history(session)
+      session.history.append({"role": "user", "content": turn_blocks})
 
       # Show typing indicator while calling the agent (per-message, visible to Discord users).
       # The typing context manager auto-clears when the first message edit/send happens.
       async with self._adapter.channel_typing(channel_id):
         # Drive the agent and render stream events to Discord
-        response_parts, stream_error = await self._drive_agent_stream(
-          content, channel_id, thinking_id
-        )
+        try:
+          response_parts, stream_error = await self._drive_agent_stream(
+            content, channel_id, thinking_id
+          )
+        finally:
+          # The facade switches to another channel as soon as the lock
+          # exits; carry this turn's archive number back to the channel.
+          session.turn_seq = self._agent.turn_seq
 
     if stream_error is not None:
       session.pending_message_id = None
@@ -1100,6 +1320,10 @@ class DiscordInterface:
     session.history.append(
       {"role": "assistant", "content": [{"type": "text", "text": final_text}]}
     )
+    if session.restore_failed_notice is not None:
+      # FR 7: the notice leads the first reply once, outside history.
+      final_text = session.restore_failed_notice + "\n\n" + final_text
+      session.restore_failed_notice = None
 
     # Cancel any pending streaming edit — it would overwrite our
     # finalized message with the "..." version (race condition).
@@ -1405,7 +1629,74 @@ class DiscordInterface:
       # single tracked future.
       self._render_progress(channel_id, message_id)
 
-  def _restore_history(self, session: "ChannelSession") -> None:
+  async def _resume_channel(self, session: ChannelSession) -> None:
+    """Read one channel's archive into its history once, under the turn lock.
+
+    FR 6 (spec session-resume): the first turn of a channel in a process
+    starts with the resumable history for ``discord-<channel_id>``. The
+    read runs on a throwaway Session created through the shared Runtime
+    (the Zulip topic/DM pattern) so the facade's conversation is not
+    touched; ``continue_archive`` then makes this channel's next turn
+    number one above the highest archived turn (FR 1). A failed read
+    parks the restore-failed notice on the session (FR 7).
+    """
+    if session.restored:
+      return
+    agent = self._agent
+    if agent is None:
+      return
+    restored = agent.create_session(session.session_id)
+    try:
+      result = await restored.restore_history()
+      session.history[:] = [message.model_dump() for message in result.history]
+      if result.restore_failed:
+        session.restore_failed_notice = (
+          agent.config.agent.resume.restore_failed_notice
+        )
+      await restored.sr2.continue_archive()
+      session.turn_seq = restored.turn_seq
+      session.restored = True
+    finally:
+      restored.close()
+
+  async def _rewind_channel(
+    self, channel_id: int, *, retry: bool = False
+  ) -> tuple[str, list[dict[str, Any]]] | None:
+    """Persist a reset/retry range before changing the channel's live history.
+
+    FR 4 (spec session-resume): the rewind record goes to the provenance
+    store first, so a restart does not bring back the dropped turns. The
+    bound is this channel's own ``turn_seq``, not the shared facade's.
+    A retry keeps everything below the recalled turn
+    (``keep_through_turn_seq = turn_seq - 1``); a reset keeps nothing
+    (``-1``). Returns the recalled text and trimmed history for a retry,
+    or None when there is no user turn to retry (nothing is written).
+    """
+    from spctr.resume import write_rewind
+
+    agent = self._agent
+    if agent is None:
+      return None
+    store = agent.provenance_store
+    async with self._agent_turn_lock:
+      session = self._session_map.get_or_create(channel_id)
+      await self._resume_channel(session)
+      recalled = split_for_retry(session.history) if retry else None
+      if retry and recalled is None:
+        return None
+      await write_rewind(
+        store,
+        session.session_id,
+        session.turn_seq - 1 if retry else -1,
+        session.turn_seq,
+      )
+      if retry:
+        session.history[:] = recalled[1]
+      else:
+        self._session_map.reset(channel_id)
+      return recalled
+
+  def _restore_history(self, session: ChannelSession) -> None:
     """Restore channel history into the agent's history list.
 
     Replaces the agent's current history with the channel's
@@ -1415,7 +1706,7 @@ class DiscordInterface:
     Args:
         session: The ChannelSession containing serialized history.
     """
-    from sr2.models import Message, TextBlock
+    from sr2.models import ImageBlock, Message, TextBlock
 
     # Agent.history is a getter-only property (delegates to Session) — never
     # assign to it. Setting session_id rebuilds a fresh Session (empty
@@ -1430,5 +1721,13 @@ class DiscordInterface:
       for block in entry.get("content", []):
         if block.get("type") == "text":
           blocks.append(TextBlock(text=block.get("text", "")))
+        elif block.get("type") == "image":
+          # spc-1149: stored image attachments replay as vision content.
+          blocks.append(
+            ImageBlock(
+              media_type=block.get("media_type", "image/png"),
+              data=block.get("data", ""),
+            )
+          )
       if blocks:
         self._agent.history.append(Message(role=role, content=blocks))

@@ -1,8 +1,10 @@
 """SessionResolver: accumulates conversation history across turns.
 
-Returns PRIOR history on each resolve() call, then captures new events
-(user_input, assistant_response, tool_use_emitted, tool_result_received)
-for subsequent calls.
+The turn-start fire (the batch carrying ``user_input``) returns the PRIOR
+history; every later fire in the turn returns only the messages it adds. Each
+fire also captures its events (user_input, assistant_response,
+assistant_iteration_response, tool_result_received) into the history for the
+next turn's snapshot.
 """
 
 from __future__ import annotations
@@ -20,9 +22,21 @@ from sr2.protocols.llm import CompletionResponse
 _DEFAULT_SUBSCRIPTIONS = [
     EventSubscription(event_name="user_input", phase=EventPhase.STARTING),
     EventSubscription(event_name="assistant_response", phase=EventPhase.COMPLETED),
-    EventSubscription(event_name="tool_use_emitted", phase=EventPhase.COMPLETED),
+    EventSubscription(event_name="assistant_iteration_response", phase=EventPhase.COMPLETED),
     EventSubscription(event_name="tool_result_received", phase=EventPhase.COMPLETED),
 ]
+
+# Tool-loop event names, ranked in the order their messages are appended.
+_TOOL_LOOP_ORDER = {
+    "assistant_iteration_response": 0,
+    "tool_use_emitted": 0,
+    "tool_result_received": 1,
+}
+
+# Event names this resolver consumes. Anything else can ride in the same
+# pending batch (``Layer.check_budget`` queues ``token_threshold`` on every
+# pass over the threshold) and must not change how the batch is read.
+_HANDLED_EVENTS = frozenset({"user_input", "assistant_response", *_TOOL_LOOP_ORDER})
 
 
 class SessionResolver:
@@ -33,14 +47,20 @@ class SessionResolver:
     iterations).
 
     Each resolve() call:
-      1. Snapshots the current history as output (copy).
+      1. Emits the prior history (copy) when the batch starts a turn, else the
+         delta of the messages captured by this call. Emitting the snapshot on
+         any other fire appends a second copy of the conversation to a layer
+         that already holds it (spc-1125).
       2. Captures matching events into internal history for next turn.
       3. Increments execution_count.
 
     Supported events:
       - user_input: appends a user Message from event.data (list[ContentBlock])
       - assistant_response: appends an assistant Message from CompletionResponse.content
+      - assistant_iteration_response: appends the tool iteration's full assistant
+        Message (thinking, text and tool_use blocks) from CompletionResponse.content
       - tool_use_emitted: appends an assistant Message containing tool_use blocks
+        (only when a config subscribes to it explicitly)
       - tool_result_received: appends a user Message containing tool_result blocks
     """
 
@@ -70,21 +90,26 @@ class SessionResolver:
     async def resolve(self, events: list[Event]) -> ResolvedContent:
         self.execution_count += 1
 
-        # Determine if this firing is purely for tool-loop event capture.
-        # Tool-loop fires (tool_use_emitted, tool_result_received) only append
-        # to history — they must NOT re-emit the history snapshot, which would
-        # duplicate content already placed in the layer on the initial fire.
-        _tool_loop_names = {"tool_use_emitted", "tool_result_received"}
-        event_names = {e.name for e in events}
-        is_tool_loop_only = bool(events) and event_names.issubset(_tool_loop_names)
+        # Only the turn-start fire (the batch carrying ``user_input``) emits the
+        # history snapshot. Every later fire in the turn (tool loop, end of
+        # turn) returns only the messages it adds: the layer already holds the
+        # snapshot, and re-emitting it appends a second copy of the whole
+        # conversation. Foreign events in the batch are ignored here — spc-1125
+        # was ``token_threshold`` riding in with the tool events and flipping
+        # this fire back to a full replay on every iteration past the threshold.
+        handled = [e for e in events if e.name in _HANDLED_EVENTS]
+        emits_delta_only = not any(e.name == "user_input" for e in handled)
 
         # Snapshot prior history for output (copy so mutations don't corrupt state).
-        # Tool-loop firings return empty — history was already placed in the layer
-        # on the initial (user_input / turn_start) fire.
-        output: list[Message] = [] if is_tool_loop_only else list(self._history)
+        output: list[Message] = [] if emits_delta_only else list(self._history)
+        history_len_before = len(self._history)
+        if all(e.name in _TOOL_LOOP_ORDER for e in handled):
+            # The assistant message precedes its tool results on the wire,
+            # whatever order the orchestrator queued the events in.
+            handled = sorted(handled, key=lambda e: _TOOL_LOOP_ORDER[e.name])
 
         # Capture new events into history for subsequent calls
-        for event in events:
+        for event in handled:
             if event.name == "user_input":
                 data: list[ContentBlock] | None = event.data
                 if data:
@@ -95,6 +120,13 @@ class SessionResolver:
                 if response is not None:
                     self._history.append(
                         Message(role="assistant", content=list(response.content))
+                    )
+
+            elif event.name == "assistant_iteration_response":
+                iteration: CompletionResponse | None = event.data
+                if iteration is not None:
+                    self._history.append(
+                        Message(role="assistant", content=list(iteration.content))
                     )
 
             elif event.name == "tool_use_emitted":
@@ -110,6 +142,9 @@ class SessionResolver:
                     self._history.append(
                         Message(role="user", content=list(result_blocks))
                     )
+
+        if emits_delta_only:
+            output = list(self._history[history_len_before:])
 
         return ResolvedContent(
             resolver_name=self.name,

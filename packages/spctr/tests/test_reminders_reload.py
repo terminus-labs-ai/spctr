@@ -37,7 +37,13 @@ from spctr.config import (
     ModelConfig,
     SpctrConfig,
 )
-from spctr.reminders import Reminder, ReminderStore
+from spctr.reminders import Reminder
+
+# spc-1154: these reload tests seed and read an explicit ``*.sqlite``
+# store path (and one helper reads it through the sqlite ``_connect``
+# seam), so their store is the sqlite implementation — built directly
+# now that the dual-mode facade is gone.  Semantics unchanged.
+from spctr.reminders.base_sqlite import SqliteReminderStore as ReminderStore
 
 UTC = ZoneInfo("UTC")
 
@@ -158,7 +164,7 @@ def _make_interface(
         async def aclose(self):
             pass
 
-        async def get_topic_messages(self, channel_id, topic):
+        async def get_topic_messages(self, channel_id, topic, **_query):
             # Cold topic: only the trigger itself (excluded by id), so the
             # probe admits the Session.
             return {"messages": []}

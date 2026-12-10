@@ -3,18 +3,27 @@
 Two fake agents (EDI user_id 101, Miranda user_id 102) drive the real
 ``ZulipInterface`` one message at a time — no concurrency harness: events
 are awaited sequentially, alternating instances. Both fakes share ONE
-test-owned per-topic message list, so the opener fetch sees the same
-first message for every bot; ``get_topic_opener`` calls are counted and
-the opener path can be made to fail. Fakes record Session probes
+test-owned per-topic message list, so the seed fetch sees the same topic
+history for every bot; seed fetches are counted into ``seed_calls`` and
+the seed path can be made to fail. Fakes record Session probes
 (``create_session``), model turns (``stream_message``) and replies so a
 drop can be asserted as zero Session and zero runtime work.
+
+spc-1137 (FR 38): an unrecorded topic is seeded from its newest
+``owner_window`` messages — the most recent BOT mention in that window —
+not from the opener alone; no bot mention in the window records
+``unowned``, and a failed fetch records nothing. The fake answers the seed
+as the bounded history read (rows r1, r3, r5 and r10 pin the window over
+the opener-only, the opener-plus-human-window and opener-only histories),
+and ``test_owner_seed_window_through_real_client`` pins the new fetch's
+wire shape against a loopback server. The live rule — a later bot mention
+moves the owner, a human mention never does — is unchanged.
 
 Identities: human Diego user_id 5; bots 101 (EDI) and 102 (Miranda).
 """
 from __future__ import annotations
 
 import asyncio
-import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -97,14 +106,24 @@ class _FakeAgent:
 
 class _FakeClient:
     """Per-interface transport; every instance reads ONE shared topics map
-    (keyed ``(channel_id, topic)``), so the opener fetch returns the same
-    first message whichever bot asks."""
+    (keyed ``(channel_id, topic)``), so the seed fetch answers the same
+    topic for every bot.
 
-    def __init__(self, topics: dict, *, opener_fails: bool = False) -> None:
+    spc-1137 (FR 38): the seed of an unrecorded topic is the BOUNDED
+    window read ``get_topic_window(num_before=...)`` — spelled to mirror
+    the real client's ``get_topic_messages`` keyword, so one client
+    signature serves both the fake side and the real-client row below.
+    This fake counts it into ``seed_calls``, fails it on ``seed_fails``
+    and answers with the topic's newest ``num_before`` messages; the
+    unbounded history read stays the Session's cold-topic probe, answered
+    (empty) exactly as before.
+    """
+
+    def __init__(self, topics: dict, *, seed_fails: bool = False) -> None:
         self._topics = topics
-        self._opener_fails = opener_fails
+        self._seed_fails = seed_fails
         self.sends: list[dict] = []
-        self.opener_calls: list[tuple[int, str]] = []
+        self.seed_calls: list[tuple[int, str]] = []
         self.history_calls: list[tuple[int, str]] = []
 
     async def register(self) -> dict:
@@ -113,14 +132,26 @@ class _FakeClient:
     async def get_events(self, queue_id: str, last_event_id: int) -> dict:
         return {"events": []}
 
-    async def get_topic_opener(self, channel_id: int, topic: str) -> dict:
-        self.opener_calls.append((channel_id, topic))
-        if self._opener_fails:
-            raise ZulipTransportError("synthetic opener failure")
-        messages = self._topics.get((channel_id, topic)) or []
-        return {"messages": messages[:1]}
+    async def get_topic_window(
+            self, channel_id: int, topic: str, *, num_before: int) -> dict:
+        # The seed's window read (FR 38): counted, failed and answered here
+        # — newest-``num_before`` entries of the topic. Spelled
+        # ``num_before`` to mirror the real ``ZulipClient``'s
+        # ``get_topic_messages`` keyword, so ONE client signature satisfies
+        # this fake side and the real-client row
+        # (test_owner_seed_window_through_real_client) together.
+        key = (channel_id, topic)
+        self.seed_calls.append(key)
+        if self._seed_fails:
+            raise ZulipTransportError("synthetic seed failure")
+        messages = list(self._topics.get(key) or [])
+        if isinstance(num_before, int):
+            messages = messages[-num_before:] if num_before > 0 else []
+        return {"messages": messages}
 
-    async def get_topic_messages(self, channel_id: int, topic: str) -> dict:
+    async def get_topic_messages(self, channel_id: int, topic: str,
+                                 **query: Any) -> dict:
+        # The Session's cold-topic history probe — unchanged.
         self.history_calls.append((channel_id, topic))
         return {"messages": []}
 
@@ -150,12 +181,13 @@ def _msg(content: str, sender: int = DIEGO_ID,
 
 
 def _iface(name: str, user_id: int, client: _FakeClient,
-           *, mention_only: bool = False, routing: bool = True):
+           *, mention_only: bool = False, routing: bool = True,
+           **config_over: Any):
     """One real ``ZulipInterface`` bound to a fake agent and transport."""
     config = ZulipConfig(
         zuliprc="/unused.zuliprc", api_url="http://zulip.test",
         users=[DIEGO_ID], mention_only=mention_only,
-        topic_owner_routing=routing, edit_stream_interval=0,
+        topic_owner_routing=routing, edit_stream_interval=0, **config_over,
     )
     iface = ZulipInterface(config)
     agent = _FakeAgent(name)
@@ -211,13 +243,13 @@ async def test_r1_edi_opener_self_for_edi_other_for_miranda():
     await edi._handle_message(opener, reload=False)
     assert edi._topic_owners[_key()] is TopicOwner.SELF
     assert ea.turns == ["@**EDI** status?"]
-    assert edi._client.opener_calls == [_key()]
+    assert edi._client.seed_calls == [_key()]
 
     await mir._handle_message(opener, reload=False)
     assert mir._topic_owners[_key()] is TopicOwner.OTHER
     assert ma.turns == [] and ma.sessions == {} and ma.creations == 0
     assert mir._client.sends == []
-    assert mir._client.opener_calls == [_key()]
+    assert mir._client.seed_calls == [_key()]
 
 
 # ---------------------------------------------------------------------------
@@ -250,9 +282,18 @@ async def test_r2_self_recorded_topic_exempts_mention_only_other_drops():
 
 
 async def test_r3_untagged_opener_unowned_for_both_no_followup_claim():
+    """FR 38 seed: the window's most recent mention is a HUMAN one, which
+    decides nothing — only a bot mention is owner material. A follow-up
+    never re-records, and the cached value (``unowned`` included) costs one
+    fetch each."""
     opener = _msg("anyone here?")
     follow_up = _msg("still nobody")
-    topics = {_key(): [opener]}
+    # AFTER the opener, in the same window: a HUMAN mention. Under spc-1131
+    # only the opener was read, so this message decided nothing; under
+    # spc-1137 the newest mention in the window decides, and a human's
+    # mentions nothing — the seed stays ``unowned`` for both bots.
+    late_human = _msg("@**Diego** heads up")
+    topics = {_key(): [opener, late_human]}
     edi, ea, mir, ma = _pair(topics)
 
     await edi._handle_message(opener, reload=False)
@@ -269,8 +310,8 @@ async def test_r3_untagged_opener_unowned_for_both_no_followup_claim():
     assert edi._topic_owners[_key()] is TopicOwner.UNOWNED
     assert mir._topic_owners[_key()] is TopicOwner.UNOWNED
     # And the recorded (even unowned) value is cached: still one fetch each.
-    assert edi._client.opener_calls == [_key()]
-    assert mir._client.opener_calls == [_key()]
+    assert edi._client.seed_calls == [_key()]
+    assert mir._client.seed_calls == [_key()]
 
 
 # ---------------------------------------------------------------------------
@@ -327,21 +368,23 @@ async def test_r4_handover_and_reclaim_sequence():
 
 
 # ---------------------------------------------------------------------------
-# r5 — opener mentioning a human (not a bot): both record other, both drop
+# r5 — opener mentioning a human (not a bot): no bot mention in the window,
+# so both seed unowned (FR 38) and each admits per its own config
 # ---------------------------------------------------------------------------
 
 
-async def test_r5_human_mentioned_opener_records_other_for_both():
+async def test_r5_human_mentioned_opener_seeds_unowned_for_both():
     opener = _msg("@**Diego** heads up")
     topics = {_key(): [opener]}
     edi, ea, mir, ma = _pair(topics)
 
     await edi._handle_message(opener, reload=False)
     await mir._handle_message(opener, reload=False)
-    assert edi._topic_owners[_key()] is TopicOwner.OTHER
-    assert mir._topic_owners[_key()] is TopicOwner.OTHER
-    assert ea.turns == [] and ma.turns == []
-    assert edi._client.sends == [] and mir._client.sends == []
+    assert edi._topic_owners[_key()] is TopicOwner.UNOWNED
+    assert mir._topic_owners[_key()] is TopicOwner.UNOWNED
+    assert ea.turns == []                      # EDI is mention-only
+    assert ma.turns == ["@**Diego** heads up"]  # Miranda admits untagged
+    assert edi._client.sends == []
 
 
 # ---------------------------------------------------------------------------
@@ -383,7 +426,7 @@ async def test_r7_drop_paths_do_no_session_or_model_work():
     assert mir._client.sends == []           # zero replies (incl. indicator)
     assert mir._client.history_calls == []   # no topic-history probe either
     # Exactly one opener fetch — then cached as OTHER.
-    assert mir._client.opener_calls == [_key()]
+    assert mir._client.seed_calls == [_key()]
 
 
 # ---------------------------------------------------------------------------
@@ -403,7 +446,7 @@ async def test_r8_flag_off_reproduces_pre_bead_behavior():
     assert ea.turns == ["@**EDI** status?"]
     assert ma.turns == ["@**EDI** status?"]
     # No opener fetch ever happens and nothing is recorded.
-    assert edi._client.opener_calls == [] and mir._client.opener_calls == []
+    assert edi._client.seed_calls == [] and mir._client.seed_calls == []
     assert edi._topic_owners == {} and mir._topic_owners == {}
 
 
@@ -466,7 +509,7 @@ async def test_r9_direct_mode_ignores_flag_no_fetches(monkeypatch):
         await interface.stop()
 
     assert [dm.sender_id for dm in admitted] == [DIEGO_ID]
-    assert client.opener_calls == []         # DM path never consults the flag
+    assert client.seed_calls == []         # DM path never consults the flag
 
 
 # ---------------------------------------------------------------------------
@@ -477,7 +520,7 @@ async def test_r9_direct_mode_ignores_flag_no_fetches(monkeypatch):
 async def test_r10_opener_fetch_failure_records_nothing_and_retries():
     opener = _msg("@**Miranda** hi")
     topics = {_key(): [opener]}
-    failing = _FakeClient(topics, opener_fails=True)
+    failing = _FakeClient(topics, seed_fails=True)
     mir, ma = _iface(MIRANDA_NAME, MIRANDA_ID, failing)
 
     await mir._handle_message(opener, reload=False)
@@ -488,7 +531,7 @@ async def test_r10_opener_fetch_failure_records_nothing_and_retries():
     await mir._handle_message(second, reload=False)
     # The unrecorded topic retries the fetch on the next event — and
     # still records nothing while it keeps failing.
-    assert failing.opener_calls == [_key(), _key()]
+    assert failing.seed_calls == [_key(), _key()]
     assert mir._topic_owners == {}
 
 
@@ -540,8 +583,8 @@ async def test_caching_unowned_and_owned_both_single_fetch():
 
     # One fetch per topic per process — including when the recorded
     # value is UNOWNED.
-    assert edi._client.opener_calls == [_key(), (CHANNEL, "free")]
-    assert mir._client.opener_calls == [_key(), (CHANNEL, "free")]
+    assert edi._client.seed_calls == [_key(), (CHANNEL, "free")]
+    assert mir._client.seed_calls == [_key(), (CHANNEL, "free")]
     assert edi._topic_owners[_key()] is TopicOwner.SELF
     assert edi._topic_owners[(CHANNEL, "free")] is TopicOwner.UNOWNED
 
@@ -643,7 +686,7 @@ async def test_stop_via_dispatch_flag_off_unchanged():
     assert [s["content"] for s in mir._client.sends] == [
         mir._config.stop_idle_message
     ]
-    assert mir._client.opener_calls == []
+    assert mir._client.seed_calls == []
     assert mir._topic_owners == {}
 
 
@@ -664,6 +707,87 @@ async def test_untagged_followup_via_dispatch_dropped_for_non_owner():
     assert mir._topic_owners[_key()] is TopicOwner.OTHER
     assert ma.turns == [] and mir._client.sends == []
     assert ea.turns == ["@**EDI** first", "untagged tail"]
+
+
+async def test_unowned_topic_later_self_mention_claims_via_dispatch():
+    """Unowned topic through ``_dispatch``: a message mentioning this bot
+    records SELF, so the mention_only bot's later UNTAGGED follow-ups pass
+    (the self-claim exemption). If the claim stopped recording in an
+    unowned topic, the follow-up turn would be silently dropped and nothing
+    else here would fail early."""
+    opener = _msg("anyone here?")
+    claim = _msg("@**EDI** take it")
+    followup = _msg("and then?")
+    topics = {_key(): [opener]}
+    edi, ea, mir, ma = _pair(topics, mir_mention_only=True)
+
+    edi._dispatch(opener, set(), edi._config)
+    mir._dispatch(opener, set(), mir._config)
+    await _settle(edi, mir)
+    # The untagged opener is unowned for both; mention_only gates both.
+    assert edi._topic_owners[_key()] is TopicOwner.UNOWNED
+    assert mir._topic_owners[_key()] is TopicOwner.UNOWNED
+    assert ea.turns == [] and ma.turns == []
+
+    edi._dispatch(claim, set(), edi._config)
+    mir._dispatch(claim, set(), mir._config)
+    await _settle(edi, mir)
+    # The later bot mention moves the owner: EDI claims self, Miranda
+    # hands it away.
+    assert edi._topic_owners[_key()] is TopicOwner.SELF
+    assert mir._topic_owners[_key()] is TopicOwner.OTHER
+    assert ea.turns == ["@**EDI** take it"]
+    assert ma.turns == [] and mir._client.sends == []
+
+    # The pin: an untagged follow-up still reaches EDI's model — the
+    # recorded SELF exempts it from mention_only even though no Session
+    # had existed when the claim landed.
+    edi._dispatch(followup, set(), edi._config)
+    mir._dispatch(followup, set(), mir._config)
+    await _settle(edi, mir)
+    assert ea.turns == ["@**EDI** take it", "and then?"]
+    assert ma.turns == [] and mir._client.sends == []
+
+
+async def test_human_opener_topic_reclaim_via_dispatch():
+    """Topic whose opener mentioned a human (seeded UNOWNED, FR 38) through
+    ``_dispatch``: a later message mentioning this bot claims the
+    topic — SELF, its own turns admitted, the other bot dropping."""
+    opener = _msg("@**Diego** heads up")
+    reclaim = _msg("@**EDI** actually you")
+    followup = _msg("follow-up")
+    topics = {_key(): [opener]}
+    edi, ea, mir, ma = _pair(topics, mir_mention_only=True)
+
+    edi._dispatch(opener, set(), edi._config)
+    mir._dispatch(opener, set(), mir._config)
+    await _settle(edi, mir)
+    # A human mention is no bot mention: both seed UNOWNED (FR 38).
+    assert edi._topic_owners[_key()] is TopicOwner.UNOWNED
+    assert mir._topic_owners[_key()] is TopicOwner.UNOWNED
+    assert ea.turns == [] and ma.turns == []
+    assert edi._client.sends == [] and mir._client.sends == []
+
+    edi._dispatch(reclaim, set(), edi._config)
+    mir._dispatch(reclaim, set(), mir._config)
+    await _settle(edi, mir)
+    # The bot mention re-claims for EDI and re-records OTHER for Miranda.
+    assert edi._topic_owners[_key()] is TopicOwner.SELF
+    assert mir._topic_owners[_key()] is TopicOwner.OTHER
+    assert ea.turns == ["@**EDI** actually you"]
+    assert ma.turns == [] and mir._client.sends == []
+
+    # Re-claimed ownership persists: the untagged follow-up runs for EDI
+    # and stays dropped for Miranda.
+    edi._dispatch(followup, set(), edi._config)
+    mir._dispatch(followup, set(), mir._config)
+    await _settle(edi, mir)
+    assert ea.turns == ["@**EDI** actually you", "follow-up"]
+    assert ma.turns == [] and mir._client.sends == []
+    # One opener fetch per bot, cached as OTHER then re-recorded by the
+    # later mention.
+    assert edi._client.seed_calls == [_key()]
+    assert mir._client.seed_calls == [_key()]
 
 
 @pytest.mark.parametrize("content,expected", [
@@ -730,7 +854,7 @@ def test_bot_names_from_registration():
 
 
 # ---------------------------------------------------------------------------
-# Client seam — get_topic_opener wire shape against a real aiohttp server
+# Client seam — the seed window's wire shape against a real aiohttp server
 # ---------------------------------------------------------------------------
 
 
@@ -747,7 +871,9 @@ async def zulip_endpoint():
         })
         return web.json_response({
             "messages": [
-                {"id": 1, "sender_id": DIEGO_ID, "content": "the opener"}
+                {"id": 1, "sender_id": DIEGO_ID, "content": "the opener"},
+                {"id": 2, "sender_id": DIEGO_ID,
+                 "content": "@**EDI** can you take this"},
             ],
             "result": "success", "msg": "",
         })
@@ -765,49 +891,43 @@ async def zulip_endpoint():
         await runner.cleanup()
 
 
-async def test_client_get_topic_opener_wire_shape(zulip_endpoint):
+async def test_owner_seed_window_through_real_client(zulip_endpoint):
+    """spc-1137 (FR 38), real producer: the seed rule consumes a REAL
+    ``ZulipClient`` window answer — unwrapping its ``messages`` array and
+    its failure boundary — rather than a hand-shaped fake, and the fetch it
+    issues is a bounded newest-first window, not the opener read.
+
+    The fixture's endpoint answers every ``GET /messages`` with the opener
+    (no mention) plus a newer message mentioning EDI. The opener alone —
+    the oldest message of the same answer — seeds ``unowned``; recording
+    OTHER therefore proves the newest-mention window was read, unwrapped
+    and decided."""
     url, requests = zulip_endpoint
     client = ZulipClient(
         credentials=ZulipCredentials(
             email="b@test.local", api_key="k", site="https://x.invalid"),
-        config=ZulipConfig(zuliprc="/x", api_url=url, users=[]),
-    )
-    try:
-        opener_resp = await client.get_topic_opener(CHANNEL, TOPIC)
-        await client.get_topic_messages(CHANNEL, TOPIC)
-    finally:
-        await client.aclose()
-
-    assert opener_resp["messages"][0]["id"] == 1
-    opener_req, history_req = requests[0], requests[1]
-    assert opener_req["method"] == "GET"
-    assert opener_req["path"] == "/api/v1/messages"
-    assert opener_req["query"]["anchor"] == "oldest"
-    assert opener_req["query"]["num_before"] == "0"
-    assert opener_req["query"]["num_after"] == "1"
-    # Same narrow construction as the history read.
-    assert opener_req["query"]["narrow"] == history_req["query"]["narrow"]
-    assert json.loads(opener_req["query"]["narrow"]) == [
-        {"operator": "channel", "operand": CHANNEL},
-        {"operator": "topic", "operand": TOPIC},
-    ]
-
-
-async def test_topic_opener_lookup_through_real_client(zulip_endpoint):
-    """Consumer-through-real-producer: ``_topic_opener`` unwraps the real
-    client's ``messages[0]`` protocol answer."""
-    url, _requests = zulip_endpoint
-    client = ZulipClient(
-        credentials=ZulipCredentials(
-            email="b@test.local", api_key="k", site="https://x.invalid"),
-        config=ZulipConfig(zuliprc="/x", api_url=url, users=[]),
+        config=ZulipConfig(zuliprc="/x", api_url=url, users=[],
+                           topic_owner_routing=True),
     )
     iface, _agent = _iface(MIRANDA_NAME, MIRANDA_ID, client)
     try:
-        opener = await iface._topic_opener(CHANNEL, TOPIC)
+        dropped = await iface._dropped_by_owner(CHANNEL, TOPIC, "untagged")
     finally:
         await client.aclose()
-    assert opener == {"id": 1, "sender_id": DIEGO_ID, "content": "the opener"}
+    assert iface._topic_owners[(CHANNEL, TOPIC)] is TopicOwner.OTHER
+    assert dropped is True
+    assert len(requests) == 1, f"one bounded seed fetch: {requests!r}"
+    query = requests[0]["query"]
+    # Same wire shape as the real client's newest-first window read: the
+    # seed fetches the topic's newest window — ``num_before`` messages back
+    # from the newest — never the opener read's ``anchor: oldest``.
+    assert query["anchor"] == "newest", (
+        f"the seed fetches the topic's newest window, not its opener: "
+        f"{query!r}")
+    assert query["num_before"] == str(
+        ZulipConfig(zuliprc="/x").owner_window), (
+        f"the seed window is bounded by the configured owner_window: "
+        f"{query!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -820,23 +940,20 @@ async def test_topic_opener_lookup_through_real_client(zulip_endpoint):
 
 
 class _DelayedClient(_FakeClient):
-    """_FakeClient whose opener fetch holds for ``delay`` seconds, so a
-    concurrent caller is guaranteed to arrive while the fetch is in
-    flight (equal-latency race: both callers see the topic unrecorded)."""
+    """_FakeClient whose SEED fetch holds for ``delay`` seconds, so a
+    concurrent caller is guaranteed to arrive while the fetch is in flight
+    (equal-latency race: both callers see the topic unrecorded)."""
 
     def __init__(self, topics: dict, *, delay: float = 0.03,
                  **kwargs: Any) -> None:
         super().__init__(topics, **kwargs)
         self._delay = delay
 
-    async def get_topic_opener(self, channel_id: int, topic: str) -> dict:
-        self.opener_calls.append((channel_id, topic))
+    async def get_topic_window(self, channel_id: int, topic: str, *,
+                               num_before: int) -> dict:
         if self._delay:
             await asyncio.sleep(self._delay)
-        if self._opener_fails:
-            raise ZulipTransportError("synthetic opener failure")
-        messages = self._topics.get((channel_id, topic)) or []
-        return {"messages": messages[:1]}
+        return await super().get_topic_window(channel_id, topic, num_before=num_before)
 
 
 async def test_ac1_concurrent_stop_shares_single_opener_fetch():
@@ -856,7 +973,7 @@ async def test_ac1_concurrent_stop_shares_single_opener_fetch():
     edi._dispatch(_msg("!stop"), set(), edi._config)
     await _settle(edi)
 
-    assert client.opener_calls == [_key()]              # exactly one fetch
+    assert client.seed_calls == [_key()]              # exactly one fetch
     assert edi._topic_opener_inflight == {}             # no leaked entry
     assert edi._topic_owners[_key()] is TopicOwner.SELF  # opener class stands
     assert [s["content"] for s in client.sends if
@@ -886,7 +1003,7 @@ async def test_ac2_probe_opener_class_still_replies_and_single_fetch():
     edi._dispatch(_msg("!stop"), set(), edi._config)
     await _settle(edi)
 
-    assert client.opener_calls == [_key()]              # exactly one fetch
+    assert client.seed_calls == [_key()]              # exactly one fetch
     assert edi._topic_opener_inflight == {}             # no leaked entry
     # The opener's OTHER class was recorded; the follow-up self-mention
     # then claimed the topic back (spc-1071 rule, unchanged).
@@ -902,7 +1019,7 @@ async def test_ac2_probe_opener_class_still_replies_and_single_fetch():
         edi._config.stop_idle_message
     ]
     # No second opener fetch.
-    assert client.opener_calls == [_key()]
+    assert client.seed_calls == [_key()]
 
 
 async def test_ac2_opener_class_recorded_once_and_claim_overrides():
@@ -910,7 +1027,7 @@ async def test_ac2_opener_class_recorded_once_and_claim_overrides():
     recorded exactly once (not overwritten by either caller), the !stop is
     dropped silently (no reply), and a later self-mention still claims the
     topic without a second opener fetch."""
-    opener = _msg("@**Diego** help")
+    opener = _msg("@**Miranda** help")  # FR 38: the window's bot mention seeds OTHER
     topics = {_key(): [opener]}
     client = _DelayedClient(topics)
     edi, ea = _iface(EDI_NAME, EDI_ID, client)
@@ -918,7 +1035,7 @@ async def test_ac2_opener_class_recorded_once_and_claim_overrides():
     edi._dispatch(_msg("!stop"), set(), edi._config)
     await _settle(edi)
 
-    assert client.opener_calls == [_key()]
+    assert client.seed_calls == [_key()]
     assert edi._topic_owners[_key()] is TopicOwner.OTHER
     assert client.sends == []                            # dropped, no reply
 
@@ -926,7 +1043,7 @@ async def test_ac2_opener_class_recorded_once_and_claim_overrides():
     # and fetches nothing further.
     edi._dispatch(_msg("@**EDI** help"), set(), edi._config)
     await _settle(edi)
-    assert client.opener_calls == [_key()]
+    assert client.seed_calls == [_key()]
     assert edi._topic_owners[_key()] is TopicOwner.SELF
     assert ea.turns == ["@**EDI** help"]
 
@@ -936,20 +1053,20 @@ async def test_ac1_concurrent_failure_still_single_fetch_and_retries():
     (one attempt for the race), nothing is recorded, and the next event
     retries the fetch — never a lockout, never a second in-flight fetch."""
     topics = {_key(): [_msg("anyone?")]}
-    client = _DelayedClient(topics, opener_fails=True)
+    client = _DelayedClient(topics, seed_fails=True)
     edi, ea = _iface(EDI_NAME, EDI_ID, client)
 
     edi._dispatch(_msg("first"), set(), edi._config)
     edi._dispatch(_msg("!stop"), set(), edi._config)
     await _settle(edi)
 
-    assert client.opener_calls == [_key()]          # one attempt for the race
+    assert client.seed_calls == [_key()]          # one attempt for the race
     assert edi._topic_owners == {}                  # failed: recorded nothing
     assert edi._topic_opener_inflight == {}
 
     # Next event retries (the fail-open contract, spc-1071).
-    client._opener_fails = False
+    client._seed_fails = False
     edi._dispatch(_msg("second"), set(), edi._config)
     await _settle(edi)
-    assert client.opener_calls == [_key(), _key()]
+    assert client.seed_calls == [_key(), _key()]
     assert edi._topic_owners[_key()] is TopicOwner.UNOWNED

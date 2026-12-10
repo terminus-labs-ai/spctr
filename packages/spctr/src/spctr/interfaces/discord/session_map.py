@@ -28,11 +28,31 @@ class ChannelSession:
                  conversation history for this channel.
         pending_message: Discord message ID being edited for streaming
                          (None when not in an active turn).
+        restored: True once the channel's archive has been read into
+                  ``history`` this process (spc-1026, FR 6) — the
+                  once-per-process latch for the resume restore.
+        turn_seq: Highest archived turn number held by this channel's
+                  live history, -1 before the first turn. The rewind
+                  record's bounds come from it, not from whichever
+                  channel the shared facade last ran (spc-1026).
+        restore_failed_notice: The configured restore-failed notice
+                  (FR 7), parked here when the archive read failed and
+                  prepended to the next reply, once, outside history.
     """
     channel_id: int
     session_id: str
     history: list[dict[str, Any]] = field(default_factory=list)
     pending_message_id: int | None = None
+    restored: bool = False
+    turn_seq: int = -1
+    restore_failed_notice: str | None = None
+
+    def __post_init__(self) -> None:
+        # A freshly built snapshot already holds its in-process
+        # conversation (spc-88, pre-archive resume), so the archive read
+        # must not prepend it a second time.
+        if self.history:
+          self.restored = True
 
     @staticmethod
     def session_id_for(channel_id: int) -> str:

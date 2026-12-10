@@ -1,0 +1,18 @@
+{
+  "closed_residency": 0,
+  "correctness": 0.8125,
+  "cost": 0.05628,
+  "hallucination": 0,
+  "irrelevant_context": 0.27999234007561247,
+  "latency": {
+    "median": 0.02,
+    "p95": 0.03
+  },
+  "policy_leak": 60,
+  "prompt_background_tokens": {
+    "background": 16095,
+    "prompt": 2665
+  },
+  "recall": 0.8125,
+  "stale_current": 0
+}

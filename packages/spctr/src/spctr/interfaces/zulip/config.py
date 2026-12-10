@@ -111,6 +111,41 @@ class ZulipConfig(BaseModel):
         stop_handoff_message: Stream mode: reply after stopping a handoff.
         stop_turn_message: Stream mode: reply after stopping a topic turn.
         stop_idle_message: Stream mode: reply when ``!stop`` finds no turn.
+        model_none_message: ``!model`` reply when no model profiles exist.
+        model_list_message: Bare ``!model`` reply; ``{names}`` lists profiles.
+        model_unknown_message: ``!model`` reply for an unknown profile;
+            ``{name}`` and ``{names}``.
+        model_switched_message: ``!model`` reply after a switch; ``{name}``.
+        idle_ttl: Stream mode (spc-1136, FR35): seconds after which the
+            interface stops the process with exit 0 when no admitted
+            inbound message arrived and no turn ran the whole time (a
+            schedule engine executing counts as a running turn). The clock
+            resets on every admitted message and at the end of every turn.
+            ``0`` — the default — is absent: poll until ``stop()``. Set by
+            the CLI ``--idle-ttl`` flag.
+        wake_anchor: Stream mode (spc-1136, FR36): the wake anchor,
+            ``<message-id>`` or ``schedule-<stamp>``. With a numeric anchor
+            the interface fetches that message and the newer messages of
+            its admitted streams after the queue is registered and feeds
+            them through the normal admission path in id order; a
+            ``schedule-`` anchor fetches nothing (the schedule engine's own
+            start-of-process catch-up already runs). ``None`` — the
+            default — fetches nothing. Set by the CLI ``--wake-anchor``
+            flag.
+        wake_catch_up_limit: Stream mode: how many messages newer than the
+            wake anchor the one bounded catch-up fetch takes (the
+            ``num_after`` of that request).
+        history_restore_limit: Stream mode (spc-1137, FR 37): the number of
+            a topic's newest messages restored into a no-archive Session's
+            history when a cold topic is admitted — a human's message as a
+            user turn prefixed with the sender's name, another bot's as a
+            user turn prefixed with that bot's name, this agent's own as
+            assistant turns, chronological. Strict positive integer.
+        owner_window: Stream mode (spc-1137, FR 38): under
+            ``topic_owner_routing``, the number of a topic's newest messages
+            scanned to seed an unrecorded topic's owner — the most recent
+            bot mention in that window, else ``unowned``. Strict positive
+            integer.
     """
     model_config = ConfigDict(strict=True)
 
@@ -140,6 +175,33 @@ class ZulipConfig(BaseModel):
     stop_handoff_message: str = "⏹ stopped {agent}"
     stop_turn_message: str = "⏹ stopped"
     stop_idle_message: str = "nothing running"
+    model_none_message: str = "No models are configured."
+    model_list_message: str = "Available models: {names}"
+    model_unknown_message: str = "Unknown model '{name}'. Available: {names}"
+    model_switched_message: str = "Switched to model '{name}'."
+    # Ephemeral chat instance (spc-1136, FR35/FR36): settable `zulip` block
+    # fields, read once at startup (the startup block is pinned for the life
+    # of the process) and therefore needing a restart to change. The CLI
+    # flags `--idle-ttl` and `--wake-anchor` set the same fields for that
+    # run only, overriding the YAML value.
+    idle_ttl: float = 0
+    wake_anchor: str | None = None
+    wake_catch_up_limit: int = 50
+    # Cold-topic restoration (spc-1137, FR 37): how many of the topic's
+    # newest messages build a no-archive Session's history.
+    history_restore_limit: int = 100
+    # Owner seed (spc-1137, FR 38): the newest messages of an unrecorded
+    # topic scanned for the owner's most recent bot mention.
+    owner_window: int = 50
+
+    @field_validator("history_restore_limit", "owner_window")
+    @classmethod
+    def _counts_are_positive(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError(
+                f"{cls.__name__} must be a positive integer, got {value}."
+            )
+        return value
 
     @model_validator(mode="before")
     @classmethod

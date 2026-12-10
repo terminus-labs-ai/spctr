@@ -4,7 +4,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 from pydantic import BaseModel, Field
 
 from sr2 import ContentBlock, Message, TextBlock, TokenUsage, ToolDefinition
-from sr2.models import ToolResultBlock, ToolUseBlock
+from sr2.models import ToolInputError, ToolResultBlock, ToolUseBlock
 
 
 class CompletionRequest(BaseModel):
@@ -36,12 +36,17 @@ class StreamEvent(BaseModel):
   iteration: int | None = None
   errors: list[str] | None = None
   meta: dict[str, Any] | None = None
-  """obsidian-1fmv: per-event side-channel metadata.
-
-  The LLM integration uses this to flag tool calls whose arguments failed to
-  parse (``{"invalid_arguments": True, ...}``) so the orchestrator can answer
-  them with an explanatory tool result instead of executing a bogus call.
-  """
+  """Generic per-event side-channel metadata (e.g. the ``end`` event's
+  ``finish_reason`` / ``served_model``). Not for the malformed-tool-call
+  signal — that is the typed ``tool_input_error`` field below."""
+  tool_input_error: ToolInputError | None = None
+  """obsidian-2sr3: on a ``tool_use`` event, set by the LLM integration when
+  the call's arguments failed to parse (or were cut off mid-JSON by the output
+  length limit); ``tool_input`` is then ``{}`` and the orchestrator answers the
+  call with an explanatory tool result instead of executing it. None for
+  well-formed calls — and never set as a mere notice: a call whose arguments
+  parsed cleanly still executes even when the stream ended at a length
+  boundary (see ``ToolInputError.arguments_complete``)."""
 
 
 @runtime_checkable

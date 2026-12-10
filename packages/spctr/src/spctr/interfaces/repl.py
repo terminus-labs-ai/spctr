@@ -31,6 +31,7 @@ import logging
 import os
 import re
 import signal
+import textwrap
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable
@@ -44,6 +45,7 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.segment import Segment
 from rich.text import Text
 
 from sr2.models import TextBlock
@@ -130,9 +132,118 @@ def render_markdown(text: str, console: Console | None = None) -> Text | Markdow
     native terminal, which also keeps copy/paste clean of ANSI artifacts.
     """
     try:
-        return Markdown(text)
+        return _UnwrappedMarkdown(text)
     except Exception:
         return Text(text)
+
+
+_INLINE_STYLES = {
+    "strong_open": "bold",
+    "em_open": "italic",
+    "s_open": "strike",
+    "link_open": "underline",
+}
+
+
+class _UnwrappedMarkdown(Markdown):
+    """Markdown whose prose blocks print as one physical line each.
+
+    Paragraphs, list items, blockquotes and headings are emitted unwrapped,
+    unpadded and uncropped, so the terminal does the wrapping and a copied
+    line is the source line.  Every link prints as its bare URL (any label
+    is dropped) with no OSC 8 escape.  Code
+    fences, tables and other blocks keep Rich's own rendering.
+    """
+
+    def __rich_console__(self, console, options):  # type: ignore[override]
+        tokens = self.parsed
+        source = self.markup.split("\n")
+        lists: list[list] = []  # [ordered, next_number, item_start_pending]
+        quote_depth = 0
+        first = True
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            kind = tok.type
+            if kind in ("bullet_list_open", "ordered_list_open"):
+                start = int(tok.attrs.get("start", 1) or 1)
+                lists.append([kind == "ordered_list_open", start, False])
+            elif kind in ("bullet_list_close", "ordered_list_close"):
+                lists.pop()
+            elif kind == "list_item_open":
+                lists[-1][2] = True
+            elif kind == "blockquote_open":
+                quote_depth += 1
+            elif kind == "blockquote_close":
+                quote_depth -= 1
+            elif kind in ("paragraph_open", "heading_open"):
+                prefix = "▌ " * quote_depth
+                if lists:
+                    prefix += "  " * (len(lists) - 1)
+                    current = lists[-1]
+                    if current[2]:
+                        prefix += f"{current[1]}. " if current[0] else "• "
+                        current[1] += 1
+                        current[2] = False
+                    else:
+                        prefix += "  "
+                line = Text(prefix, end="")
+                base = "bold" if kind == "heading_open" else ""
+                line.append_text(self._inline(tokens[i + 1], base))
+                if not first and not lists:
+                    yield Segment.line()
+                first = False
+                yield from line.render(console)
+                yield Segment.line()
+                i += 3
+                continue
+            elif tok.map is not None and kind in (
+                "fence",
+                "code_block",
+                "table_open",
+                "hr",
+                "html_block",
+            ):
+                start, end = tok.map
+                block = textwrap.dedent("\n".join(source[start:end]))
+                if not first:
+                    yield Segment.line()
+                first = False
+                yield Markdown(block, code_theme=self.code_theme, hyperlinks=False)
+                if kind == "table_open":
+                    while tokens[i].type != "table_close":
+                        i += 1
+            i += 1
+
+    @staticmethod
+    def _inline(token, base: str) -> Text:
+        """Flatten one inline token to a single-line Text with plain links."""
+        text = Text(style=base)
+        styles: list[str] = []
+        links: list[tuple[str, int]] = []
+        for child in token.children or []:
+            kind = child.type
+            style = " ".join(styles)
+            if kind in ("text", "html_inline"):
+                text.append(child.content, style=style)
+            elif kind in ("softbreak", "hardbreak"):
+                text.append(" ", style=style)
+            elif kind == "code_inline":
+                text.append(child.content, style=f"{style} bold".strip())
+            elif kind == "image":
+                text.append(str(child.attrs.get("src", "")), style=style)
+            elif kind in _INLINE_STYLES:
+                styles.append(_INLINE_STYLES[kind])
+                if kind == "link_open":
+                    links.append((str(child.attrs.get("href", "")), len(text.plain)))
+            elif kind.endswith("_close") and styles:
+                styles.pop()
+                if kind == "link_close" and links:
+                    href, start = links.pop()
+                    if href and text.plain[start:] != href:
+                        text.right_crop(len(text.plain) - start)
+                        text.append(href, style=" ".join(styles))
+        return text
 
 
 def _rows(text: str, width: int) -> int:
@@ -267,6 +378,16 @@ def _make_key_bindings() -> KeyBindings:
         event.current_buffer.insert_text("\n")
 
     return kb
+
+
+def _agent_name(agent: object) -> str:
+    """Best-effort display name for the agent at the prompt.
+
+    Real agents carry ``config.agent.name``; test fakes and mocks may not
+    have a config at all, in which case we fall back to ``spctr``.
+    """
+    name = getattr(getattr(getattr(agent, "config", None), "agent", None), "name", None)
+    return name if isinstance(name, str) and name else "spctr"
 
 
 def _make_prompt_session(completer):
@@ -594,7 +715,7 @@ class REPLInterface:
 
     def __init__(self, console: Console | None = None) -> None:
         self._running = False
-        self.console: Console = console or Console()
+        self.console: Console = console or Console(soft_wrap=True)
         self._session: PromptSession | None = None
         self._stop_event: asyncio.Event | None = None
         # Snapshot fetched by the last /resume listing, so /resume <idx>
@@ -640,7 +761,10 @@ class REPLInterface:
     async def run(self, agent: "Agent") -> None:
         """Run the interactive REPL loop until quit/EOF."""
         self._running = True
-        self.console.print("[bold cyan]spctr REPL[/bold cyan] — type [dim]/help[/dim] for commands, /quit to exit.")
+        self.console.print(
+            f"[bold cyan]spctr REPL[/bold cyan] — [bold]{_agent_name(agent)}[/bold]"
+            " — type [dim]/help[/dim] for commands, /quit to exit."
+        )
 
         completer = _SlashCompleter(_COMMANDS)
         session = _make_prompt_session(completer)
@@ -696,6 +820,21 @@ class REPLInterface:
         escaping the await still cancels the turn; if it escapes the loop
         entirely, Ctrl-C behaves as it always did there: hard exit.
         """
+        # Skill-file freshness (spc-1151): the seam Runtime.apply_config
+        # already provides for per-message rescans (spc-110) only fires where
+        # an interface calls apply_config, and the repl historically called
+        # it just for /model — so a long-lived session served skill content
+        # as of bootstrap. Handing the agent its UNCHANGED config before the
+        # turn runs the rescan and nothing else: every other branch of
+        # apply_config is gated on an observed change, and a failed rescan
+        # keeps the last-good catalog and returns normally, so a turn can
+        # neither crash nor block on it. An unchanged filesystem costs one
+        # stat pass and no log output.
+        try:
+            agent.apply_config(agent.config)
+        except Exception:  # noqa: BLE001 — freshness is best-effort; never eat a turn
+            pass
+
         turn = asyncio.create_task(self._stream_turn(agent, text))
         loop = asyncio.get_running_loop()
         previous_handler = signal.getsignal(signal.SIGINT)
@@ -825,7 +964,9 @@ class REPLInterface:
             live.update(_frame())
             if body.strip():
                 no_color = bool(int(os.environ.get("NO_COLOR", "0")))
-                self.console.print(render_markdown(body), highlight=not no_color)
+                self.console.print(
+                    render_markdown(body), highlight=not no_color, soft_wrap=True
+                )
                 committed_any = True
 
         # transient=True: the scratch frame erases itself on exit.  Combined
@@ -896,7 +1037,8 @@ class REPLInterface:
             msg_count = len(getattr(agent, "history", []))
             est_tokens = estimate_history_stats(getattr(agent, "history", [])).tokens
             self.console.print(
-                f"[dim]— session {session_id[:8]} · {msg_count} msgs · {total_tool_calls} tools"
+                f"[dim]— {_agent_name(agent)}"
+                f" · session {session_id[:8]} · {msg_count} msgs · {total_tool_calls} tools"
                 f" · ~{est_tokens} tok est. —[/dim]"
             )
 
@@ -990,7 +1132,8 @@ class REPLInterface:
         session_id = getattr(agent, "session_id", "unknown")
         stats = estimate_history_stats(agent.history)
         self.console.print(
-            f"Session {session_id[:8]} · {stats.messages} msgs · ~{stats.tokens} tokens est."
+            f"{_agent_name(agent)}"
+            f" · Session {session_id[:8]} · {stats.messages} msgs · ~{stats.tokens} tokens est."
         )
         if stats.messages > 0:
             by_role = " · ".join(
@@ -1196,7 +1339,7 @@ class REPLInterface:
         # seeded); re-seat the adopted key's turn number at the archived max
         # (turns 0..N, so the next turn is N+1) — exactly what this key's
         # first-turn ``continue_archive`` would have seeded.
-        agent.sr2._engine.seed_turn_seq(_max_archived_turn(result.history))
+        agent.seed_turn_seq(_max_archived_turn(result.history))
         self._listing = []
         markup, style = render_takeover_line(
             session_id,

@@ -9,6 +9,8 @@ Covers:
 """
 from __future__ import annotations
 
+import sys
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
 
@@ -17,6 +19,10 @@ import pytest
 from spctr.events import AgentDone, AgentTextDelta
 from spctr.interfaces.discord.config import DiscordConfig
 from spctr.interfaces.discord.interface import DiscordInterface
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from discord_resume_support import _seed_resume_doubles  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -84,6 +90,7 @@ def _make_mock_agent(events: list | None = None) -> MagicMock:
     agent = MagicMock()
     agent.history = []
     agent.session_id = "discord-test"
+    _seed_resume_doubles(agent)
     if events is None:
         events = [AgentTextDelta(text="OK"), AgentDone()]
 

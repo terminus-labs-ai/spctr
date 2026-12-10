@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -171,23 +172,21 @@ def _local(ts: datetime) -> str:
 def _engine_stub() -> MagicMock:
     """A minimal SR2 stand-in for takeover tests.
 
-    Mirrors the shape the takeover re-seat walks on the real object
-    (``SR2._engine.seed_turn_seq``) and records the seeded turn numbers, so
-    the adopted Session's next-turn numbering is observable without a real
-    pipeline.
+    Mirrors the shape the takeover re-seat walks since obsidian-qaf0
+    (``Agent.seed_turn_seq``, the public accessor delegating toward the
+    engine) and records the seeded turn numbers, so the adopted Session's
+    next-turn numbering is observable without a real pipeline. ``turn_seq``
+    reflects the seeded value, as the real accessor pair does.
     """
-    engine = MagicMock()
     sr2 = MagicMock()
     sr2.seeded_seq: list[int] = []
-    sr2._seq = -1
     sr2.turn_seq = -1
 
     def _seed(turn_seq: int) -> None:
         sr2.seeded_seq.append(turn_seq)
-        sr2._seq = turn_seq
+        sr2.turn_seq = turn_seq
 
-    engine.seed_turn_seq = _seed
-    sr2._engine = engine
+    sr2.seed_turn_seq = _seed
     return sr2
 
 
@@ -198,7 +197,9 @@ class _TakeoverAgent:
     replaces the internal Session, which starts with fresh history and its own
     SR2. Here the replacement SR2 is a stub engine recording the continuation
     re-seat, so the takeover's per-identity state is observable without a
-    pipeline.
+    pipeline. The re-seat arrives through the public accessors added by
+    obsidian-qaf0: ``seed_turn_seq`` forwards to the stub SR2, and
+    ``turn_seq`` reads back what the stub last seeded.
     """
 
     def __init__(self, session_id: str, store) -> None:
@@ -220,6 +221,13 @@ class _TakeoverAgent:
         self.history = []
         self.sr2 = _engine_stub()
 
+    @property
+    def turn_seq(self) -> int:
+        return self.sr2.turn_seq
+
+    def seed_turn_seq(self, turn_seq: int) -> None:
+        self.sr2.seed_turn_seq(turn_seq)
+
 
 async def _fake_turn(agent, store) -> None:
     """Advance the stub engine one turn and archive it under the current key.
@@ -229,14 +237,13 @@ async def _fake_turn(agent, store) -> None:
     adopted key at that turn_seq.
     """
     engine = agent.sr2
-    turn = engine._seq + 1
+    turn = engine.turn_seq + 1
     key = agent.session_id
     ts = BASE + timedelta(minutes=300)
     await store.write_batch([
         _entry(key, turn, 0, _msg("user", "next"), ts),
         _entry(key, turn, 1, _msg("assistant", "done"), ts),
     ])
-    engine._seq = turn
     engine.turn_seq = turn
 
 
@@ -330,14 +337,27 @@ def test_listing_rows_shape_and_marker():
     assert f"1–{_RESUME_LIST_LIMIT} of {_RESUME_SNAPSHOT_LIMIT}+" in cap_lines[0][0]
 
 
-def test_listing_converts_utc_last_activity_to_local():
+def test_listing_converts_utc_last_activity_to_local(monkeypatch):
     # A UTC-aware last_activity renders in local time (the InMemory path).
-    _lines, rows = render_session_listing(
-        [SessionSummary("u", 1, datetime(2026, 10, 30, 13, 0, tzinfo=timezone.utc))],
-        "other",
-        15,
-    )
-    assert rows == [f"1  {_local(datetime(2026, 10, 30, 13, 0))}  1  u"]
+    # Pin the zone with a POSIX TZ string ("EST5EDT"): glibc parses it
+    # without any zoneinfo file, so the test stays hermetic on minimal
+    # environments where America/New_York does not exist and
+    # astimezone(tz=None) silently falls back to UTC (the sr2-180
+    # baseline red). The earlier expectation fed _local() a *naive*
+    # 13:00, which astimezone() echoes unchanged, so the row only
+    # matched on UTC hosts.
+    monkeypatch.setenv("TZ", "EST5EDT")
+    time.tzset()
+    try:
+        _lines, rows = render_session_listing(
+            [SessionSummary("u", 1, datetime(2026, 10, 30, 13, 0, tzinfo=timezone.utc))],
+            "other",
+            15,
+        )
+    finally:
+        time.tzset()
+    # 2026-10-30 is still EDT (UTC-4; DST ends Nov 1), so 13:00Z renders 09:00.
+    assert rows == ["1  2026-10-30 09:00  1  u"]
 
 
 def test_resolve_resume_target_index_and_exact():

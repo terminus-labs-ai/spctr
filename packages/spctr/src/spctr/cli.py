@@ -212,6 +212,25 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Print pipeline firing timeline after reply",
     )
+    parser.add_argument(
+        "--idle-ttl",
+        type=float,
+        default=None,
+        help="Zulip interface only: exit 0 after this many seconds with no "
+             "admitted inbound message and no running turn (a due schedule "
+             "counts as activity). Absent or 0 keeps today's behaviour "
+             "(poll until stopped).",
+    )
+    parser.add_argument(
+        "--wake-anchor",
+        type=str,
+        default=None,
+        help="Zulip interface only: after registering the queue, fetch this "
+             "message id and every newer message in the admitted streams and "
+             "run them through admission in id order (dropping live "
+             "duplicates of processed ids). 'schedule-<stamp>' fetches "
+             "nothing; the schedule engine's own catch-up runs as today.",
+    )
     return parser.parse_args(argv)
 
 
@@ -437,6 +456,19 @@ async def run_async(argv: list[str] | None = None) -> None:
                 "present."
             )
         interface_kwargs["config"] = config.zulip
+        # spc-1136 (FR35/FR36): the ephemeral chat instance's two flags
+        # ride the startup block — Harbinger renders them on the unit's
+        # Exec line, no YAML key is required (and a YAML value is never
+        # silently overridden: an unset flag leaves the block untouched).
+        if args.idle_ttl is not None or args.wake_anchor is not None:
+            overrides: dict[str, Any] = {}
+            if args.idle_ttl is not None:
+                overrides["idle_ttl"] = args.idle_ttl
+            if args.wake_anchor is not None:
+                overrides["wake_anchor"] = args.wake_anchor
+            interface_kwargs["config"] = config.zulip.model_copy(
+                update=overrides
+            )
         interface_kwargs["config_source"] = build_spctr_config_source(
             config_path, Path.cwd(), config
         )
@@ -493,7 +525,18 @@ def main(argv: list[str] | None = None) -> None:
     # lazy import avoids a cli <-> dispatch import cycle).
     if len(args) >= 1 and args[0] == "dispatch":
         from spctr.dispatch import run_dispatch
-        sys.exit(run_dispatch(args[1:]))
+        code = run_dispatch(args[1:])
+        # run_dispatch has written and closed the envelope by the time it
+        # returns — the caller's contract is satisfied. A leftover non-daemon
+        # thread (e.g. from a timed-out tool call or half-closed MCP transport)
+        # must not block interpreter shutdown afterwards: sys.exit() would join
+        # it and hang the process forever with a valid envelope already on disk
+        # (spc-1112). Same pattern as the fatal-error path below: flush the
+        # streams, flush logging, exit without the thread joins.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        logging.shutdown()
+        os._exit(code)
 
     try:
         asyncio.run(run_async(argv))

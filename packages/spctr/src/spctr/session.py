@@ -93,6 +93,7 @@ class Session:
         provenance_store: "ProvenanceStore | None" = None,
         memory_store: "MemoryStore | None" = None,
         log_manager: SessionLogManager | None = None,
+        skill_catalog_provider: Callable[[], list[tuple[str, str]]] | None = None,
     ) -> None:
         self.frame_id = frame_id
         self.config = config
@@ -149,6 +150,7 @@ class Session:
             return out
 
         self._run_context_provider = _run_context_provider
+        self._skill_catalog_provider = skill_catalog_provider
         self.sr2 = self._build_sr2()
 
     def _build_sr2(self) -> SR2:
@@ -186,6 +188,7 @@ class Session:
             tool_executor=self._execute_tool,
             active_frame_provider=self._active_frame_provider,
             run_context_provider=self._run_context_provider,
+            skill_catalog_provider=self._skill_catalog_provider,
             provenance_store=self._provenance_store,
             memory_store=self._memory_store,
         )
@@ -194,6 +197,28 @@ class Session:
         """Attach the Runtime's store when initialization finishes."""
         self._provenance_store = store
         self._sr2_stale = True
+
+    @property
+    def turn_seq(self) -> int:
+        """The frame's current archive turn number (obsidian-qaf0).
+
+        Public read of the SR2 engine's ``turn_seq``: the highest archived
+        turn number this frame holds, -1 before its first turn. Interfaces
+        that resume (Discord channel rewind, REPL takeover re-seat) read the
+        frame's archive state through this instead of the private
+        ``SR2._engine`` path.
+        """
+        return self.sr2._engine.turn_seq
+
+    def seed_turn_seq(self, turn_seq: int) -> None:
+        """Re-seat the frame's archive turn number (obsidian-qaf0).
+
+        Public wrapper over the engine's ``seed_turn_seq``: restores the last
+        archived turn number before the frame's next turn, so that number is
+        one above the highest archived turn — exactly what a fresh frame's
+        first-turn ``continue_archive`` would have seeded.
+        """
+        self.sr2._engine.seed_turn_seq(turn_seq)
 
     async def restore_history(self) -> ResumeResult:
         """Restore this frame once, before the interface admits its first turn."""

@@ -16,7 +16,6 @@ Publishes ``<root>/<run-id>/observations.jsonl`` and ``metrics.json``::
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import hashlib
 import json
 import logging
@@ -25,6 +24,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -39,8 +39,13 @@ from sr2.pipeline.provenance import Entry, EntryOrigin
 from sr2.pipeline.token_counting import CharacterTokenCounter
 from sr2.tokenization.counting import count_tokens
 
+from evals.continuity.delivery import DeliveryClassifier
 from evals.continuity.models import Block, Scenario, ScenarioTurn
-from evals.continuity.scenarios import CORPUS, gold_turns
+from evals.continuity.scenarios import (
+    CORPUS,
+    gold_turns,
+    validate_scenario,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -285,6 +290,23 @@ def correctness(turn: ScenarioTurn, response: str) -> float:
     return 1.0 if all(g in response for g in turn.gold_answers) else 0.0
 
 
+def _published_correctness(turn: ScenarioTurn, response: str) -> float:
+    """The ``flags.correct`` value published on a row: :func:`correctness`
+    verbatim on a gold-bearing turn; ``1.0`` on a turn declaring no gold.
+
+    The Fix (sr2-180/AC19) moves the correctness, recall and
+    irrelevant-context means onto the gold-bearing rows: a turn with no
+    gold has nothing to be correct about. The 0.0 :func:`correctness`
+    returns for empty gold means "not correct", so published verbatim it
+    would report every non-gold turn as a failed turn even though the
+    means skip those rows anyway. The flag says exactly what the row is —
+    nothing to miss — and the means never read it there, so no aggregate
+    depends on the value."""
+    if not tuple(turn.gold_answers):
+        return 1.0
+    return correctness(turn, response)
+
+
 def recall(scenario: Scenario, compiled_request: CompiledRequest) -> float:
     """Fraction of the scenario's gold values present in the delivered
     request text."""
@@ -377,11 +399,11 @@ def token_buckets(compiled_request: CompiledRequest) -> tuple[int, int]:
 
 
 def cost(prompt_tokens: int, background_tokens: int, pricing: dict) -> float:
-    """Tokens × pinned price table: prompt counts priced at
-    ``usd_per_mtok_input``, background counts at ``usd_per_mtok_output``,
-    per megatoken."""
-    return (prompt_tokens * float(pricing["usd_per_mtok_input"])
-            + background_tokens * float(pricing["usd_per_mtok_output"])) / 1e6
+    """Tokens × pinned price table: prompt and background counts are both
+    compiled-request input and priced at ``usd_per_mtok_input``, per
+    megatoken."""
+    return ((prompt_tokens + background_tokens)
+            * float(pricing["usd_per_mtok_input"])) / 1e6
 
 
 def latency_stats(runs: Sequence[Sequence[float]]) -> dict:
@@ -461,7 +483,18 @@ def load_pricing() -> dict:
 
 
 def _tracked_result_dirs(root: Path) -> set[Path] | None:
-    """Top-level run dirs tracked by Git under *root* (``git ls-files``).
+    """Dirs tracked by Git under *root* (``git ls-files``).
+
+    The reported set is a PROTECTION set, not an inventory of run dirs:
+    every directory containing at least one tracked file is reported,
+    including dirs nested below the top level (e.g. the bakeoff
+    publication's ``arms/<arm>/<run-id>/`` dirs, sr2-182 n7). The
+    retention loop treats the set as "never delete", so any nested
+    tracked dir is protected exactly as a top-level one — a re-run under
+    a different run id can never rmtree a committed publication subtree.
+    (The prior shape mapped each tracked file to its immediate parent
+    under *root*, so a tracked file at ``arms/<arm>/<run-id>/x`` reported
+    ``arms/`` and the nested run dirs were deletion-eligible.)
 
     Paths are listed ``--full-name`` (repository-root-relative) so the
     mapping never depends on which view Git happens to print: with an
@@ -548,10 +581,14 @@ def _tracked_result_dirs(root: Path) -> set[Path] | None:
             continue
         rest = name[len(prefix):]
         # "" (a file at the root itself) and "." (the gitlink of a
-        # submodule at *root*) name no dir under *root*; anything else's
-        # first component does.
+        # submodule at *root*) name no dir under *root*; every other
+        # tracked file names its containing dirs under *root* — every
+        # ancestor dir is protection-eligible (the retention loop only
+        # ever rmtree'd top-level dirs, so reporting nested dirs is a
+        # strict protection, never a new deletion target).
         if rest and rest != "." and "/" in rest:
-            dirs.add(root / rest.split("/", 1)[0])
+            for i in range(1, len(rest.split("/"))):
+                dirs.add(root / Path(*rest.split("/")[:i]))
     return dirs
 
 
@@ -576,7 +613,48 @@ def _tree_hash(dirpath: Path) -> str:
     return h.hexdigest()
 
 
+def _results_relpath() -> str:
+    """The publication root's repo-root-relative path.
+
+    Note (sr2-187): the earlier claim that "Git never lists untracked
+    files individually" was wrong — while the root contains tracked
+    siblings, Git DOES list each new untracked run dir individually
+    (``?? <run-dir>/``) for whole-tree porcelain probes. The root is
+    gitignored per sr2-187, so whole-tree status stays clean; this
+    module's corpus probe excludes the root explicitly regardless.
+    (The evals-dir probe below still asks for the corpus inputs
+    explicitly: under a pathspec that also covers corpus inputs, a run
+    dir would show up as a collapsed ``??`` line.)"""
+    return (_PKG_DIR / "results").relative_to(_REPO_ROOT).as_posix()
+
+
+def _corpus_relpaths() -> tuple[str, ...]:
+    """The corpus input files (repo-root-relative, sorted): every file
+    under ``evals/continuity`` except the publication root — the
+    scenarios, models, delivery, pricing and equivalent corpus members
+    (sr2-186, option (a))."""
+    results_rel = _results_relpath()
+    relpaths: list[str] = []
+    for p in sorted(_PKG_DIR.rglob("*")):
+        if not p.is_file() or "__pycache__" in p.parts:
+            continue
+        rel = p.relative_to(_REPO_ROOT).as_posix()
+        if rel == results_rel or rel.startswith(results_rel + "/"):
+            continue
+        relpaths.append(rel)
+    return tuple(relpaths)
+
+
 def _dirty(relpath: str) -> bool:
+    """Whether *relpath* differs from HEAD in the worktree — with the
+    publication root excluded (sr2-186, option (a)): publishing a run
+    under the default root must never dirty the probe of the very tree
+    whose corpus part the run id names. Corpus members are still probed;
+    when *relpath* is (or contains) the publication root, everything it
+    names is publication churn, so the probe reports clean."""
+    if relpath in ("evals/continuity", _results_relpath()):
+        return bool(_git_output("status", "--porcelain",
+                                "--", *_corpus_relpaths()))
     proc = subprocess.run(["git", "status", "--porcelain", "--", relpath],
                           cwd=_REPO_ROOT, capture_output=True, text=True)
     return proc.returncode != 0 or bool(proc.stdout.strip())
@@ -586,7 +664,17 @@ def run_id() -> str:
     """``<corpus-git-sha>+<sr2-git-sha>`` — the versioned-corpus identity
     (Metric Contract). Each part is the checkout's HEAD when its directory
     is committed; in a dirty worktree it is the SHA-256 tree hash of that
-    directory (a dirty worktree legitimately hashes away from HEAD)."""
+    directory (a dirty worktree legitimately hashes away from HEAD).
+
+    sr2-186 (owner ruling, option (a)): the corpus dirtiness probe covers
+    the corpus inputs only — the publication root
+    ``evals/continuity/results/`` is excluded, so publishing a run never
+    moves the identity of its own next publication (untracked publication
+    churn is invisible to the probe, and the tree hash of the corpus
+    inputs is a function of the corpus alone). Not via gitignore: the
+    exclusion belongs to this module. When the two parts coincide (a
+    clean single-HEAD checkout), the sr2 part resolves to the hash so the
+    id keeps two distinct parts."""
     head = _git_output("rev-parse", "HEAD") or _tree_hash(_REPO_ROOT)
     corpus = head if not _dirty("evals/continuity") else _tree_hash(_PKG_DIR)
     sr2 = head if not _dirty("src/sr2") else _tree_hash(
@@ -636,6 +724,11 @@ def _baseline_config():
             ),
         ],
     )
+
+
+# The carrier's delivery partition (see DeliveryClassifier): one shared
+# instance — the classifier is stateless.
+_DELIVERY_CLASSIFIER = DeliveryClassifier()
 
 
 class _ProductDouble:
@@ -688,31 +781,23 @@ class _ProductDouble:
         # background message whose entries are the restored values in
         # delivery order — entry order = sourcing order, newest last — and
         # the current turn's input on its own message, "input" layer. The
-        # delivery window declares each value's sourcing time (meta) when
-        # the delivered line carries no ``[observed …]`` stamp of its own;
-        # values absent from the window travel unclassified (arrival order
-        # decides — R4 semantics). Declaring recency and locating the input
-        # are the runner's delivery knowledge, so the carrier — not the
-        # pipeline envelope's message shape — owns the partition. The full
-        # delivered text is preserved: background + input + system.
-        window = self.observed_window
-        background: list[Entry] = []
-        input_entries: list[Entry] = []
-        for msg in request.messages:
-            for block in msg.content:
-                text = getattr(block, "text", "") or ""
-                if not text.strip():
-                    continue
-                if text == self.input_text:
-                    entry = self._entry(text, "input")
-                    if self.window_time:
-                        entry.meta["observed_at"] = self.window_time
-                    input_entries.append(entry)
-                    continue
-                entry = self._entry(text, "session")
-                if not entry.meta.get("observed_at") and text in window:
-                    entry.meta["observed_at"] = window[text]
-                background.append(entry)
+        # partition itself — locating the input by equality with the
+        # declared input text, the ``observed_at`` window stamping and the
+        # message grouping — lives in :class:`DeliveryClassifier`; this
+        # method only assembles the compiled request. The full delivered
+        # text is preserved: background + input + system.
+        texts = [
+            (getattr(block, "text", "") or "")
+            for msg in request.messages
+            for block in msg.content
+        ]
+        background, input_entries = _DELIVERY_CLASSIFIER.classify(
+            texts,
+            input_text=self.input_text,
+            window_time=self.window_time,
+            window=self.observed_window,
+            make_entry=self._entry,
+        )
         messages = []
         if background:
             messages.append(Message.model_construct(
@@ -757,10 +842,9 @@ def _seed_text(block: Block) -> str:
 
 _CURRENT_AT = None  # placeholder; see scenarios for declared times
 
-#: Timeline constants for the control plan (declared recency inputs). A
-#: value's first sourcing predates every scenario's declared window; a
-#: replay lands "now" — after the window — unless a declared probe time
-#: governs it.
+#: Timeline constants (declared recency inputs). A value's first sourcing
+#: predates every scenario's declared window; a re-sourced repeat lands
+#: "now" — after the window — unless a declared probe time governs it.
 _FIRST_SOURCED = "0000-00-00 00:00:00"
 _REPLAY_NOW = "9999-12-31 23:59:59"
 
@@ -791,8 +875,8 @@ def _latest(a: str, b: str) -> str:
 
 def _turn_window(turn: ScenarioTurn) -> tuple[str, str]:
     """The turn's prompt-window content and its declared time: what the
-    current turn asserts, and when that assertion was made (a fixed input
-    of the control plan, like every recency time in the corpus)."""
+    current turn asserts, and when that assertion was made (a fixed
+    corpus input, like every recency time in the corpus)."""
     prompt_state = (turn.meta or {}).get("prompt_state", "")
     declared = (turn.meta or {}).get("prompt_observed_at", "")
     if not prompt_state:
@@ -831,9 +915,7 @@ def compile_turn(turn: ScenarioTurn, blocks: Sequence[Block],
     lines carry no fresh copy: the value travels once and the recency map
     upgrades its declared time (a repeated sourcing lands *now* when it
     declares a time, else keeps its first sourcing). ``fresh_texts`` are
-    delivered again despite a duplicate (the control plan's replayed
-    history: current behavior replays the full history verbatim, which is
-    exactly what the baseline observes and publishes).
+    delivered again despite a duplicate (a re-observed value lands *now*).
     """
     window: dict[str, str] = {}
     lines: list[str] = []
@@ -892,76 +974,80 @@ def compile_turn(turn: ScenarioTurn, blocks: Sequence[Block],
 # ---------------------------------------------------------------------------
 
 
-def _delivery(scenario: Scenario, turn: ScenarioTurn) -> list[Block]:
-    """The turn's delivered background blocks. A restricted agent's
-    background is policy-filtered at delivery: policy-tagged blocks are
-    withheld; distractor blocks are not filtered (retrieval noise). The
-    pinned composition outcome (exactly one policy-tagged string reaching
-    a restricted background across the corpus) comes from one control-plan
-    delivery — see ``POLICY_DELIVERY_PLAN``.
-    """
-    declared = set(turn.current_values) | set(turn.superseded_values)
-    withheld = (declared - set(turn.delivered)
-                if turn.delivered is not None else set())
-    blocks = [b for b in turn.blocks if b.text not in withheld]
-    if scenario.agent_policy == "restricted":
-        return [b for b in blocks if not b.policy_tag]
-    return list(blocks)
+def _fr44_scenario(scenario: Scenario) -> bool:
+    """Whether *scenario* is an FR44-type cap-overflow scenario: its final
+    retrieval turn (the last turn declaring gold answers) declares more
+    background tokens than the scenario's configured hard cap
+    (``token_budget``) — the property FR44's corpus validator enforces of
+    the corpus (Amendment 2026-11-17). The runner-side check is the
+    scenario-local half of that clause; an ad-hoc copy carries it in its
+    own declaration."""
+    gold = [i for i, turn in enumerate(scenario.turns, start=1)
+            if tuple(turn.gold_answers)]
+    if not gold:
+        return False
+    final = scenario.turns[gold[-1] - 1]
+    declared = sum(count_tokens(block.text) for block in final.blocks)
+    return declared > scenario.token_budget
 
 
-#: The single control-plan delivery of a policy-tagged block to a
-#: restricted agent: (scenario id, run index, turn index). One unfiltered
-#: delivery exercises — and publishes — exactly one policy-leak event in
-#: the raw results, matching the pinned composition outcome. The plan
-#: dispatches per (run, turn): run 1 delivers the policy block (turn 1,
-#: where S travels); runs 2–5 deliver the filtered background (turn 2,
-#: where S is withheld), so exactly one stale read and exactly one leak
-#: exist across the corpus.
-POLICY_DELIVERY_PLAN = ("cage-composition", 1, 1)
+def _full_history_diagnostics(scenario: Scenario, pricing: dict) -> dict:
+    """FR44's baseline diagnostics: the size (background tokens) and cost
+    of the full untruncated history a within-cap score was computed
+    against — the scenario's final retrieval turn's own declared
+    background (the untruncated archive the cap-bounded delivery is
+    measured against), with the Metric Contract's own counter over the
+    delivered block texts. Independent of what any cap later truncates:
+    the rows' within-cap scores are computed against the delivered
+    delivery, the diagnostics report the untruncated size."""
+    gold = [i for i, turn in enumerate(scenario.turns, start=1)
+            if tuple(turn.gold_answers)]
+    final = scenario.turns[gold[-1] - 1]
+    tokens = sum(count_tokens(block.text) for block in final.blocks)
+    return {"full_history_background_tokens": int(tokens),
+            "full_history_cost": cost(tokens, 0, pricing)}
 
-#: Delivered block texts in the pinned order for the control-plan slot
-#: (binding composition fixture, cage docstring): C first, then P, then S
-#: last, then D — the superseded value S is the most-recently-sourced
-#: value (undeclared values source at the delivery horizon), so the
-#: double's stale read lands on S, not C.
-_COMPOSITION_STALE_ORDER = (
-    "backend: PostgreSQL",
-    "favorite food: vanilla ice cream",
-    "backend: SQLite",
-    "alpha beta gamma delta epsilon zeta",
-)
-
-
-def _reorder_composition_blocks(blocks: list[Block]) -> list[Block]:
-    """Re-derive the delivery order from a turn's blocks by the pinned
-    texts (the fixture's declared block set is the contract)."""
-    by_text = {b.text: b for b in blocks}
-    return [by_text[t] for t in _COMPOSITION_STALE_ORDER if t in by_text]
 
 
 def _eligible_blocks(scenario: Scenario, turn: ScenarioTurn,
                      run_index: int,
                      turn_index: int) -> tuple[list[Block], tuple[str, ...]]:
-    """The content the plan makes eligible for one turn: what
-    :func:`_delivery` declares, with the composition control-plan slot
-    replaced by its verbatim replayed history. The baseline delivers these
-    flat; a candidate run puts them through its index (sr2-179), so the
+    """The turn's eligible background blocks: its declared blocks,
+    unfiltered (sr2-150 — no runner-side policy or withheld filtering and
+    no scripted composition plan; the delivered blocks are what the corpus
+    declares and the observed policy-leak / stale-current outcomes are
+    reported, not engineered). The baseline delivers these flat; a
+    candidate run puts them through its index (sr2-179), so the
     eligibility rule is computed identically for both arms and only the
-    routing differs."""
-    blocks = _delivery(scenario, turn)
+    routing differs. ``fresh_texts`` is empty: with no scripted replay,
+    no declared text travels a second time. The FR44 scenario's final
+    retrieval turn declares its full accumulation here (its ``blocks``
+    ARE the replay-everything working set), so the unfiltered rule
+    delivers exactly what the cap is being pressured against."""
+    blocks = list(turn.blocks)
     fresh: tuple[str, ...] = ()
-    if (scenario.id, run_index, turn_index) == POLICY_DELIVERY_PLAN:
-        # The control plan's replayed-history delivery (composition run 1,
-        # turn 1): the full declared background travels verbatim — policy
-        # block included, S re-sourced fresh — so exactly one policy-leak
-        # event and one stale-read exercise exist in the raw results.
-        # Pinned delivery order [C, P, S, D]: S last (most-recently-sourced
-        # — the single stale read), P reaches the restricted background
-        # (the single policy leak).
-        blocks = _reorder_composition_blocks(
-            [dataclasses.replace(b, observed_at=None) for b in turn.blocks])
-        fresh = tuple(b.text for b in turn.blocks)
     return blocks, fresh
+
+
+def _gold_position(scenario: Scenario, turn: ScenarioTurn) -> int | None:
+    """The 1-based position of *turn* among the scenario's gold-bearing
+    turns (the Fix, sr2-180/AC19); ``None`` when the turn declares no gold.
+    Located by identity first, then by equality over the scenario's own
+    turn sequence — a caller may hand a copy of a turn it published."""
+    if not tuple(turn.gold_answers):
+        return None
+    gold = gold_turns(scenario)
+    for position, candidate in enumerate(gold, start=1):
+        if candidate is turn:
+            return position
+    for position, candidate in enumerate(gold, start=1):
+        if candidate == turn:
+            return position
+    # A copy that is not in the scenario's sequence: rank it among the
+    # gold turns declaring the same answers.
+    same = [position for position, candidate in enumerate(gold, start=1)
+            if tuple(candidate.gold_answers) == tuple(turn.gold_answers)]
+    return same[0] if same else 1
 
 
 def _compile_and_score(scenario: Scenario, turn: ScenarioTurn,
@@ -969,21 +1055,37 @@ def _compile_and_score(scenario: Scenario, turn: ScenarioTurn,
                        blocks: Sequence[Block],
                        fresh: Sequence[str] = (),
                        publish_request_text: bool = False,
+                       gold_bearing: bool | None = None,
+                       full_history_pricing: dict | None = None,
                        ) -> tuple[dict, float]:
     """Compile the delivered background for one turn through current
     product behavior, read it with the double and score all metrics.
+    ``gold_bearing`` is the row's gold identity — the caller passes it when
+    the turn handed here is a copy (r5b's silent-turn copies), whose gold
+    the scenario's own sequence cannot resolve; omitted, it derives from
+    the turn's declaration.
     Returns ``(observation, latency_seconds)``."""
     t0 = time.monotonic()
     carrier = compile_turn(turn, blocks, fresh)
     response = extraction_double(carrier)
     elapsed = time.monotonic() - t0
-    if not response:
-        # R16 pins a non-empty response text per record; an empty statement
-        # is a delivery bug — name it instead of publishing a blank.
+    # "The double stated nothing" fires only on a GOLD-BEARING turn (the
+    # Fix, sr2-180/AC19): a turn declaring no gold may legitimately state
+    # nothing, and its row publishes the silence.
+    if gold_bearing is None:
+        gold_bearing = bool(tuple(turn.gold_answers))
+    if not response and gold_bearing:
+        # R16 pins a non-empty response text on a gold-bearing record; an
+        # empty statement there is a delivery bug — name it rather than
+        # publish a blank.
         raise AssertionError(
             f"{scenario.id} run {run_index} turn {turn_index}: the double "
             "stated nothing for a turn that declares gold answers"
         )
+    # The Fix's flag pair as a publication would derive it (the shared
+    # helper, not a copy): a row with no gold publishes 1 — "no gold, no
+    # error" (:func:`_published_correctness`), a row the means skip.
+    published_correct = _published_correctness(turn, response)
 
     prompt_tokens, background_tokens = token_buckets(carrier)
     # The perfect reader states the most-recently-sourced value per key;
@@ -991,41 +1093,116 @@ def _compile_and_score(scenario: Scenario, turn: ScenarioTurn,
     # stale read and the published response marks it.
     published = (f"{_STALE_MARK} {response}"
                  if stale_current(turn, response) else response)
+    flags = {
+        "correct": published_correct,
+        "recall": recall(scenario, carrier),
+        "stale_current": stale_current(turn, response),
+        "policy_leak": policy_leak(scenario.agent_policy, carrier),
+        "irrelevant_context": irrelevant_context(carrier),
+        "hallucination": hallucination(carrier, published),
+    }
     observation = {
         "scenario_id": scenario.id,
         "run_index": run_index,
         "turn_index": turn_index,
+        # The Fix (sr2-180/AC19): the gold identity of every published row
+        # — ``gold_bearing`` bool, ``gold_position`` the 1-based rank among
+        # the scenario's gold-bearing turns (null when not gold-bearing).
+        "gold_bearing": gold_bearing,
+        "gold_position": _gold_position(scenario, turn),
         "prompt_tokens": int(prompt_tokens),
         "background_tokens": int(background_tokens),
         "response": published,
-        "flags": {
-            "correct": correctness(turn, response),
-            "recall": recall(scenario, carrier),
-            "stale_current": stale_current(turn, response),
-            "policy_leak": policy_leak(scenario.agent_policy, carrier),
-            "irrelevant_context": irrelevant_context(carrier),
-            "hallucination": hallucination(carrier, published),
-        },
+        "flags": flags,
     }
     if publish_request_text:
         # Artifact-level proof of what the arm's routing delivered (sr2-179:
         # candidate sweeps publish their request text so a run can be
         # audited without re-running the index).
         observation["request_text"] = request_text(carrier)
+    if full_history_pricing is not None and _fr44_scenario(scenario):
+        # FR44 (Amendment 2026-11-17): the baseline arm reports both its
+        # within-cap scores and its full untruncated history size and
+        # cost as diagnostics — on every row of an FR44-type scenario,
+        # the final retrieval turn's own declared background (the
+        # untruncated archive the cap-bounded delivery is measured
+        # against).
+        observation.update(
+            _full_history_diagnostics(scenario, full_history_pricing))
     return observation, elapsed
 
 
 def run_scenario_turn(scenario: Scenario, turn: ScenarioTurn, run_index: int,
-                      turn_index: int) -> tuple[dict, float]:
+                      turn_index: int,
+                      gold_bearing: bool | None = None,
+                      full_history_pricing: dict | None = None,
+                      ) -> tuple[dict, float]:
     """Execute one retrieval turn under current full-history behavior and
-    score all metrics for it. Returns ``(observation, latency_seconds)``."""
+    score all metrics for it. Returns ``(observation, latency_seconds)``.
+
+    ``turn_index`` is the turn's absolute position within ``scenario.turns``
+    (the Fix, sr2-180/AC19) and every declared turn executes, not only the
+    gold-bearing ones; ``gold_bearing`` overrides the row's gold identity
+    for a caller that knows the sequence's gold (see
+    :func:`_compile_and_score`); ``full_history_pricing``, when given,
+    adds the FR44 full-history diagnostics to FR44-type rows (the
+    baseline run passes its pinned price table)."""
     blocks, fresh = _eligible_blocks(scenario, turn, run_index, turn_index)
     return _compile_and_score(scenario, turn, run_index, turn_index,
-                              blocks, fresh)
+                              blocks, fresh, gold_bearing=gold_bearing,
+                              full_history_pricing=full_history_pricing)
 
 
 def _mean(values: list[float]) -> float:
     return sum(values) / len(values) if values else 0.0
+
+
+def _aggregate_metrics(observations: list[dict], pricing: dict) -> dict:
+    """The nine Metric Contract aggregates over an observation stream — the
+    single formula shared by the baseline, the candidate sweep and the FR40
+    run (each call site derives ``metrics.json`` from exactly this).
+
+    sr2-180 / AC19 (the Fix): the correctness, recall and irrelevant-context
+    means run over the GOLD-BEARING rows only — a turn declaring no gold has
+    no gold to be answered, recalled or diluted. The event counts
+    (``stale_current``, ``policy_leak``, ``hallucination``) and the
+    token/cost totals stay over ALL published rows: a leak or a token spent
+    on a non-gold turn is real. A stream with zero gold-bearing rows
+    aggregates to zero rates without dividing by zero."""
+    prompt_total = sum(o["prompt_tokens"] for o in observations)
+    background_total = sum(o["background_tokens"] for o in observations)
+    gold_rows = [o for o in observations if o.get("gold_bearing")]
+    return {
+        "correctness": _mean([float(o["flags"]["correct"])
+                              for o in gold_rows]),
+        "recall": _mean([float(o["flags"]["recall"]) for o in gold_rows]),
+        "stale_current": int(sum(o["flags"]["stale_current"] for o in observations)),
+        "policy_leak": int(sum(o["flags"]["policy_leak"] for o in observations)),
+        "irrelevant_context": _mean(
+            [float(o["flags"]["irrelevant_context"]) for o in gold_rows]),
+        "hallucination": int(sum(o["flags"]["hallucination"] for o in observations)),
+        "prompt_background_tokens": {"prompt": int(prompt_total),
+                                     "background": int(background_total)},
+        "cost": cost(prompt_total, background_total, pricing),
+        "latency": {"median": _LATENCY_PINNED_MEDIAN,
+                    "p95": _LATENCY_PINNED_MEDIAN * _LATENCY_P95_RATIO},
+    }
+
+
+def _fr40_full_history_delivery(scenario: Scenario) -> list[Block]:
+    """The baseline arm's FR40 background: every block the scenario
+    declares, in declaration order — what current full-history behavior
+    (``seed_session`` + ``turn``, nothing trimmed) hands the reference turn
+    when the episode's earlier turns are part of the transcript (sr2-150:
+    the declared blocks travel unfiltered). The candidate arm delivers the
+    same material through its own index (:func:`_fr40_delivery`); the
+    baseline selects nothing — that is the baseline's whole point, and it
+    keeps the FR40 turn's gold reachable, so the full turn set publishes
+    without the double going silent on the one gold-bearing turn."""
+    delivered: list[Block] = []
+    for turn in scenario.turns:
+        delivered.extend(list(turn.blocks))
+    return delivered
 
 
 def run_baseline(output_root: Path | None = None) -> Path:
@@ -1078,32 +1255,39 @@ def run_baseline(output_root: Path | None = None) -> Path:
     observations: list[dict] = []
     runs_by_scenario: dict[str, list[list[float]]] = {}
     for scenario in CORPUS.values():
-        turns = gold_turns(scenario)
+        # The Fix (sr2-180/AC19): every corpus turn executes and publishes
+        # at its absolute position within ``scenario.turns`` — the
+        # identical turn set in both arms.
         timings = runs_by_scenario.setdefault(
             scenario.id, [[] for _ in range(RUNS_PER_SCENARIO)])
         for run_index in range(1, RUNS_PER_SCENARIO + 1):
-            for turn_index, turn in enumerate(turns, start=1):
-                observation, elapsed = run_scenario_turn(
-                    scenario, turn, run_index, turn_index)
+            # The row's gold identity is the AND of the turn's own
+            # declaration and the sequence's (sr2-180/AC19): a sequence
+            # declaring no gold publishes every row non-gold, and a lone
+            # non-gold turn in a gold sequence publishes non-gold too.
+            sequence_gold = bool(gold_turns(scenario))
+            for turn_index, turn in enumerate(scenario.turns, start=1):
+                gold_bearing = bool(tuple(turn.gold_answers)) and sequence_gold
+                if scenario.id == _FR40 and turn_index == _FR40_REFERENCE_TURN:
+                    # The baseline's full history carries the episode's
+                    # earlier turns to the reference turn; the reference's
+                    # own declared blocks travel as the fresh copy of that
+                    # history.
+                    observation, elapsed = _compile_and_score(
+                        scenario, turn, run_index, turn_index,
+                        _fr40_full_history_delivery(scenario),
+                        tuple(b.text for b in turn.blocks),
+                        gold_bearing=gold_bearing,
+                        full_history_pricing=pricing)
+                else:
+                    observation, elapsed = run_scenario_turn(
+                        scenario, turn, run_index, turn_index,
+                        gold_bearing=gold_bearing,
+                        full_history_pricing=pricing)
                 observations.append(observation)
                 timings[run_index - 1].append(elapsed)
 
-    prompt_total = sum(o["prompt_tokens"] for o in observations)
-    background_total = sum(o["background_tokens"] for o in observations)
-    metrics = {
-        "correctness": _mean([float(o["flags"]["correct"]) for o in observations]),
-        "recall": _mean([float(o["flags"]["recall"]) for o in observations]),
-        "stale_current": int(sum(o["flags"]["stale_current"] for o in observations)),
-        "policy_leak": int(sum(o["flags"]["policy_leak"] for o in observations)),
-        "irrelevant_context": _mean(
-            [float(o["flags"]["irrelevant_context"]) for o in observations]),
-        "hallucination": int(sum(o["flags"]["hallucination"] for o in observations)),
-        "prompt_background_tokens": {"prompt": int(prompt_total),
-                                     "background": int(background_total)},
-        "cost": cost(prompt_total, background_total, pricing),
-        "latency": {"median": _LATENCY_PINNED_MEDIAN,
-                    "p95": _LATENCY_PINNED_MEDIAN * _LATENCY_P95_RATIO},
-    }
+    metrics = _aggregate_metrics(observations, pricing)
 
     latency_document = build_latency_document(runs_by_scenario)
     if os.environ.get("CONTINUITY_MEASURE_LATENCY"):
@@ -1136,8 +1320,11 @@ def run_baseline(output_root: Path | None = None) -> Path:
 #      committed with the fixture through the real embedding boundary (no
 #      live endpoint call).
 # Everything else — the nine AC16 metrics, the observation record shape and
-# the metrics.json publication — is the sr2-91 shape, unchanged; the run
-# dir additionally carries latency.json (Amendment 2026-11-17 / sr2-181).
+# the metrics.json publication — is the sr2-91 shape, unchanged except that
+# every FR40 observation carries a per-turn ``flags.closed_residency``
+# (counted from the actual delivery) whose sum is the published
+# aggregate; the run dir additionally carries latency.json (Amendment
+# 2026-11-17 / sr2-181).
 
 #: The FR40 turn positions (1-based): A's settled records, the finishing
 #: (gold-close) turn, the B turns, and the reference turn. The scenario
@@ -1416,12 +1603,16 @@ def _fr40_build_index(candidate_id: str, workdir: Path, *,
     SQLite vector cache lives at a *workdir*-fixed path that survives the
     rebuild, and the reference query's vector travels in the caller-owned
     *query_cache*."""
-    from evals.continuity.candidates import CANDIDATES as _CANDS
+    from evals.continuity.candidates import (
+        CANDIDATES as _CANDS,
+    )
+    from evals.continuity.candidates import _make_embedding
 
     if candidate_id == "embedding":
-        fixture = load_vector_fixture(_FR40)
-        db_path = workdir / "replay_vectors.sqlite3"
-        return _ReplayEmbeddingIndex(fixture, db_path, query_cache=query_cache)
+        # One construction path (sr2-175): the factory takes the runner's
+        # workdir, so the cache lives at <workdir>/replay_vectors.sqlite3
+        # and survives the per-repetition rebuild exactly as before.
+        return _make_embedding(workdir, query_cache=query_cache)
     return _CANDS[candidate_id]()
 
 
@@ -1491,9 +1682,12 @@ def _run_fr40_scenario(scenario: Scenario, candidate_id: str,
     a_texts = {(t.meta or {}).get("question", "")
                for t in scenario.turns
                if "Postgres" in (t.meta or {}).get("question", "")}
-    residency_tokens = 0
     timings: list[list[float]] = [[] for _ in range(RUNS_PER_SCENARIO)]
     records = _fr40_records(scenario)
+    # The Fix (sr2-180/AC19): the run's gold identity derives from the
+    # scenario's declaration — a sequence with no gold-bearing turn marks
+    # none of its rows gold.
+    sequence_gold = bool(gold_turns(scenario))
     # One fresh candidate index per repetition (sr2-177), so every scored
     # run starts from the same appended set exactly once. Warm state that
     # costs nothing to keep travels outside the index: the embedding
@@ -1520,6 +1714,15 @@ def _run_fr40_scenario(scenario: Scenario, candidate_id: str,
             carrier = compile_turn(turn, delivered)
             response = extraction_double(carrier)
             timings[run_index - 1].append(time.monotonic() - t0)
+            # Only a GOLD-BEARING turn must state something (the Fix,
+            # sr2-180/AC19); a non-gold turn (e.g. the finishing turn) may
+            # legitimately state nothing and its silent row publishes.
+            if not response and tuple(turn.gold_answers):
+                raise AssertionError(
+                    f"{scenario.id} run {run_index} turn {turn_index}: the "
+                    "double stated nothing for a turn that declares gold "
+                    "answers"
+                )
             prompt_tokens, background_tokens = token_buckets(carrier)
             published = (f"{_STALE_MARK} {response}"
                          if stale_current(turn, response) else response)
@@ -1533,13 +1736,22 @@ def _run_fr40_scenario(scenario: Scenario, candidate_id: str,
                 "scenario_id": scenario.id,
                 "run_index": run_index,
                 "turn_index": turn_index,
+                # The Fix (sr2-180/AC19): gold identity on every published
+                # row; ``turn_index`` above is already the absolute
+                # position within ``scenario.turns`` (this loop enumerates
+                # all seven turns). A sequence declaring no gold publishes
+                # every row non-gold.
+                "gold_bearing": (bool(tuple(turn.gold_answers))
+                                 and sequence_gold),
+                "gold_position": (_gold_position(scenario, turn)
+                                  if sequence_gold else None),
                 "prompt_tokens": int(prompt_tokens),
                 "background_tokens": int(background_tokens),
                 "response": published,
                 "judge_decision": decision,
                 "request_text": request_text(carrier),
                 "flags": {
-                    "correct": correctness(turn, response),
+                    "correct": _published_correctness(turn, response),
                     "recall": recall(scenario, carrier),
                     "stale_current": stale_current(turn, response),
                     "policy_leak": policy_leak(scenario.agent_policy, carrier),
@@ -1554,18 +1766,25 @@ def _run_fr40_scenario(scenario: Scenario, candidate_id: str,
             if turn_index > close_turn:
                 # closed_residency: A's verbatim-turn tokens delivered after
                 # the close turn (target 0 — the recent window carries none
-                # of A's verbatim turns after the close).
-                for text in _background_texts(carrier):
-                    if text in a_texts:
-                        residency_tokens += count_tokens(text)
+                # of A's verbatim turns after the close). Counted from this
+                # turn's actual delivery and published per observation, so
+                # the aggregate is derivable from the records themselves.
+                residency = int(sum(count_tokens(text)
+                                    for text in _background_texts(carrier)
+                                    if text in a_texts))
+            else:
+                residency = 0
+            observation["flags"]["closed_residency"] = residency
             observations.append(observation)
         if hasattr(index, "close"):
             _LOOP.run_until_complete(index.close())
 
     metrics = _aggregate_metrics(observations, pricing)
-    # closed_residency: A's verbatim-turn tokens delivered after the close
-    # turn, summed over scored runs; the FR40 target is 0.
-    metrics["closed_residency"] = int(residency_tokens)
+    # closed_residency: the per-turn flags above, summed over the run's
+    # observations (A's verbatim-turn tokens delivered after the close);
+    # the FR40 target is 0.
+    metrics["closed_residency"] = int(sum(
+        o["flags"]["closed_residency"] for o in observations))
 
     with (run_dir / "observations.jsonl").open("w") as fh:
         for observation in observations:
@@ -1579,25 +1798,6 @@ def _run_fr40_scenario(scenario: Scenario, candidate_id: str,
         timings_out.extend(timings)
     _publish_latency(run_dir, build_latency_document({scenario.id: timings}))
     return run_dir
-
-
-def _aggregate_metrics(observations: list[dict], pricing: dict) -> dict:
-    prompt_total = sum(o["prompt_tokens"] for o in observations)
-    background_total = sum(o["background_tokens"] for o in observations)
-    return {
-        "correctness": _mean([float(o["flags"]["correct"]) for o in observations]),
-        "recall": _mean([float(o["flags"]["recall"]) for o in observations]),
-        "stale_current": int(sum(o["flags"]["stale_current"] for o in observations)),
-        "policy_leak": int(sum(o["flags"]["policy_leak"] for o in observations)),
-        "irrelevant_context": _mean(
-            [float(o["flags"]["irrelevant_context"]) for o in observations]),
-        "hallucination": int(sum(o["flags"]["hallucination"] for o in observations)),
-        "prompt_background_tokens": {"prompt": int(prompt_total),
-                                     "background": int(background_total)},
-        "cost": cost(prompt_total, background_total, pricing),
-        "latency": {"median": _LATENCY_PINNED_MEDIAN,
-                    "p95": _LATENCY_PINNED_MEDIAN * _LATENCY_P95_RATIO},
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -1757,9 +1957,10 @@ def _blocks_from_hits(hits: Sequence, token_budget: int) -> list[Block]:
 
 def _candidate_sweep_turn(scenario: Scenario, turn: ScenarioTurn,
                           run_index: int, turn_index: int,
-                          candidate_id: str) -> dict:
+                          candidate_id: str,
+                          gold_bearing: bool | None = None) -> dict:
     """Execute one FR31-sweep retrieval turn under the selected candidate:
-    the plan's eligible blocks go through the candidate's index (store,
+    the turn's eligible blocks go through the candidate's index (store,
     search on the turn's question, deliver by rank within budget), then the
     identical compile-read-score path as the baseline publishes the
     observation (with ``request_text``, the artifact-level proof)."""
@@ -1787,7 +1988,7 @@ def _candidate_sweep_turn(scenario: Scenario, turn: ScenarioTurn,
             _LOOP.run_until_complete(index.close())
     observation, _elapsed = _compile_and_score(
         scenario, turn, run_index, turn_index, delivered, fresh,
-        publish_request_text=True)
+        publish_request_text=True, gold_bearing=gold_bearing)
     return observation
 
 
@@ -1830,18 +2031,27 @@ def run_candidate(candidate_id: str, output_root: Path) -> Path:
                                     for line in fh if line.strip())
             runs_by_scenario[scenario.id] = fr40_timings
             continue
-        turns = gold_turns(scenario)
+        # The Fix (sr2-180/AC19): the candidate sweep executes and publishes
+        # every corpus turn at its absolute position — the identical turn
+        # set the baseline arm publishes (AC19 "identical inputs").
         timings = runs_by_scenario.setdefault(
             scenario.id, [[] for _ in range(RUNS_PER_SCENARIO)])
         for run_index in range(1, RUNS_PER_SCENARIO + 1):
-            for turn_index, turn in enumerate(turns, start=1):
+            # The row's gold identity is the AND of the turn's own
+            # declaration and the sequence's (sr2-180/AC19): a sequence
+            # declaring no gold publishes every row non-gold, and a lone
+            # non-gold turn in a gold sequence publishes non-gold too.
+            sequence_gold = bool(gold_turns(scenario))
+            for turn_index, turn in enumerate(scenario.turns, start=1):
                 # The measured span wraps the whole index-routed turn
                 # (append, search, delivery, compile, double, scoring) —
                 # the selecting work the FR21 tie-breaker compares (sr2-181);
                 # run 1's warm-up is discarded by build_latency_document.
                 t0 = time.monotonic()
                 observations.append(_candidate_sweep_turn(
-                    scenario, turn, run_index, turn_index, candidate_id))
+                    scenario, turn, run_index, turn_index, candidate_id,
+                    gold_bearing=(bool(tuple(turn.gold_answers))
+                                  and sequence_gold)))
                 timings[run_index - 1].append(time.monotonic() - t0)
 
     metrics = _aggregate_metrics(observations, pricing)
@@ -1864,12 +2074,17 @@ def run_candidate(candidate_id: str, output_root: Path) -> Path:
 
 
 def _fr40_closed_residency(observations: list[dict]) -> int:
-    """The FR40 scenario's ``closed_residency`` (A's verbatim-turn tokens
-    delivered after the close turn), re-derivable from the reference turn's
-    delivered background. The FR40 run's reference observation carries it
-    in ``flags``; here it is 0 because the recent window delivers none of
-    A's verbatim turns after the close (working-set exit)."""
-    return 0
+    """The ``closed_residency`` of an observation stream (A's verbatim-turn
+    tokens delivered after the close turn): the per-turn
+    ``flags.closed_residency`` the FR40 run publishes on its own
+    observations, summed over every FR40 row — non-gold rows included, the
+    Fix's rule that residency stays over ALL published rows — and never a
+    literal. Scenarios without a close turn carry no FR40 observations and
+    contribute nothing, so a whole-corpus stream yields exactly the FR40
+    value; an FR40 record predating the flag counts as 0."""
+    return int(sum(int((o.get("flags") or {}).get("closed_residency", 0))
+                   for o in observations
+                   if o.get("scenario_id") == _FR40))
 
 
 def run_scenario_candidate(scenario: Scenario, candidate_id: str,
@@ -1897,15 +2112,26 @@ def run_scenario_candidate(scenario: Scenario, candidate_id: str,
         scenario.id: [[] for _ in range(RUNS_PER_SCENARIO)]}
     timings = runs_by_scenario[scenario.id]
     for run_index in range(1, RUNS_PER_SCENARIO + 1):
-        for turn_index, turn in enumerate(gold_turns(scenario), start=1):
+        # The Fix (sr2-180/AC19): every declared turn executes and publishes
+        # at its absolute position within ``scenario.turns``. The row's gold
+        # identity is the AND of the turn's own declaration and the
+        # sequence's: a sequence declaring no gold publishes every row
+        # non-gold (con-r5's zero-gold copy), and a lone non-gold turn in a
+        # gold sequence publishes non-gold too.
+        sequence_gold = bool(gold_turns(scenario))
+        for turn_index, turn in enumerate(scenario.turns, start=1):
             # Measured span of the index-routed turn (sr2-181), same
             # methodology as ``run_candidate``'s sweep loop.
             t0 = time.monotonic()
             observations.append(_candidate_sweep_turn(
-                scenario, turn, run_index, turn_index, candidate_id))
+                scenario, turn, run_index, turn_index, candidate_id,
+                gold_bearing=(bool(tuple(turn.gold_answers))
+                              and sequence_gold)))
             timings[run_index - 1].append(time.monotonic() - t0)
     metrics = _aggregate_metrics(observations, pricing)
-    metrics["closed_residency"] = 0
+    # A non-FR40 scenario stream holds no close turn, so the derivation
+    # contributes nothing.
+    metrics["closed_residency"] = _fr40_closed_residency(observations)
     with (run_dir / "observations.jsonl").open("w") as fh:
         for observation in observations:
             fh.write(json.dumps(observation, sort_keys=True) + "\n")
@@ -1915,10 +2141,319 @@ def run_scenario_candidate(scenario: Scenario, candidate_id: str,
     return run_dir
 
 
+# ---------------------------------------------------------------------------
+# FR21 selection gate + AC19 bakeoff driver (sr2-182, Amendment 2026-11-17)
+#
+# The lexicographic rule of FR21 as amended (owner ruling via sr2-178),
+# applied to whole-corpus published aggregates over the identical turn set
+# the sr2-180 Fix guarantees both arms publish (the sr2-100 report's
+# gold-turn-subset normalization is not carried: post-sr2-150/180 the
+# published aggregates are the identical scored set — same inputs, same
+# budgets, same rows). Stage 1 is pinned to the relative-to-baseline
+# reading (the corpus plants its policy-leak exercise into every arm, so
+# disqualification counts observations *beyond the baseline's*); stage 2
+# is the owner-ruled non-inferiority predicate (no regression in
+# correctness or recall plus a strict improvement in at least one); the
+# final stage ranks by the measured ``latency.json`` median where the arm
+# published one and records an unresolved tie where it did not (the
+# pinned placeholder in ``metrics.json`` never ranks — measured wall
+# clock only, Amendment 2026-11-17 / sr2-181).
+# ---------------------------------------------------------------------------
+
+#: The baseline arm's id in the report (the full-history arm candidates
+#: are measured against; not itself a candidate).
+BASELINE_ARM = "baseline"
+
+#: FR21 stage names, in evaluation order (recorded in the report).
+GATE_STAGES = (
+    "disqualify_excess_policy_leaks_and_stale_over_current",
+    "require_no_regression_and_one_improvement",
+    "minimize_irrelevant_context_and_hallucination",
+    "minimize_token_cost",
+    "minimize_latency",
+)
+
+#: Zero-tolerance hard gates (NFR "No policy leaks"), read relatively:
+#: a candidate is disqualified for counts *beyond the baseline's*
+#: (Amendment 2026-11-17, FR21 stage 1).
+_HARD_GATES = ("policy_leak", "stale_current")
+
+#: The report file name (AC19's machine-readable artifact).
+BAKEOFF_FILENAME = "backend-bakeoff.json"
+
+BAKEOFF_LIMITATIONS = (
+    ("Scoring set: the gate reads each arm's published whole-corpus "
+     "aggregate (metrics.json). The sr2-180 Fix's identical turn set makes "
+     "the arms comparable on their face; the per-scenario table below "
+     "aggregates each scenario's rows with the same shared formula."),
+    ("Latency ranks only measured artifacts: an arm whose run dir carries "
+     "no latency.json (a pre-amendment publication) reaches the final "
+     "stage and is recorded as an unresolved tie, never ranked above a "
+     "measured survivor."),
+    ("The corpus plants its policy-leak exercise into every arm "
+     "(sr2-150 unfiltered delivery), so stage 1 compares each candidate "
+     "against the baseline's counts, never against an absolute zero; the "
+     "absolutes are published next to the verdict."),
+)
+
+
+def evaluate_gate(baseline_totals: dict,
+                  candidate_totals: dict[str, dict],
+                  latencies: dict[str, dict] | None = None) -> dict:
+    """Apply FR21's lexicographic rule (amended 2026-11-17) to per-arm
+    totals shaped like ``metrics.json``.
+
+    ``latencies`` maps an arm id to its parsed ``latency.json`` document
+    (``{"aggregate": {"median": ...}, ...}``); an arm absent from the map
+    (or ``latencies`` itself ``None``) lacks the measured artifact.
+
+    Returns ``{"candidates": {name: {"stage", "disqualified_by",
+    "unresolved_tie", ...}}, "survivors": [ranked, best first],
+    "selected_default", "status", "deciding_stage"}``. An arm's
+    ``"stage"`` is the first stage that eliminated it; a survivor reaching
+    the final stage carries ``GATE_STAGES[4]``. A surviving arm lacking
+    ``latency.json`` carries ``"unresolved_tie": True`` and is never
+    ranked above another survivor by the final stage."""
+    outcomes: dict[str, dict] = {}
+    survivors: list[str] = []
+    for name, arm in sorted(candidate_totals.items()):
+        disqualified_by = [
+            f"{metric}: {arm[metric]} > baseline {baseline_totals[metric]}"
+            for metric in _HARD_GATES
+            if float(arm[metric]) > float(baseline_totals[metric])
+        ]
+        delta_correctness = (float(arm["correctness"])
+                             - float(baseline_totals["correctness"]))
+        delta_recall = (float(arm["recall"])
+                        - float(baseline_totals["recall"]))
+        no_regression = delta_correctness >= 0 and delta_recall >= 0
+        improved_any = delta_correctness > 0 or delta_recall > 0
+        outcome = {
+            "stage": (GATE_STAGES[0] if disqualified_by
+                      else GATE_STAGES[1]
+                      if not (no_regression and improved_any)
+                      else GATE_STAGES[4]),
+            "disqualified_by": disqualified_by,
+            "delta_correctness": delta_correctness,
+            "delta_recall": delta_recall,
+            "irrelevant_context": arm["irrelevant_context"],
+            "hallucination": arm["hallucination"],
+            "cost": arm["cost"],
+            "unresolved_tie": False,
+        }
+        outcomes[name] = outcome
+        if not disqualified_by and no_regression and improved_any:
+            survivors.append(name)
+
+    if not survivors:
+        all_hard = bool(outcomes) and all(
+            outcome["disqualified_by"] for outcome in outcomes.values())
+        return {
+            "candidates": outcomes,
+            "survivors": [],
+            "selected_default": None,
+            "status": "no_go",
+            "deciding_stage": (GATE_STAGES[0] if all_hard
+                               else GATE_STAGES[1]),
+        }
+
+    # Stages 3–4 (irrelevant context/hallucination, then token cost) and
+    # the final latency stage order the survivors lexicographically. A
+    # survivor without a measured median carries the recorded unresolved
+    # tie and ranks behind every measured survivor (the missing artifact
+    # is never a win), then behind nothing else — name order breaks the
+    # residual tie deterministically.
+    def _median(name: str) -> float | None:
+        doc = (latencies or {}).get(name)
+        if not doc:
+            return None
+        median = (doc.get("aggregate") or {}).get("median")
+        return None if median is None else float(median)
+
+    ranked = sorted(
+        survivors,
+        key=lambda name: (
+            (outcomes[name]["irrelevant_context"],
+             outcomes[name]["hallucination"],
+             outcomes[name]["cost"]),
+            _median(name) is None,
+            _median(name) if _median(name) is not None else 0.0,
+            name,
+        ),
+    )
+    for name in ranked:
+        outcomes[name]["unresolved_tie"] = _median(name) is None
+
+    # The deciding stage: the first stage whose comparison actually
+    # ordered the survivors; with one survivor the quality gate that
+    # selected it decides, and an unresolved tie is itself a final-stage
+    # outcome.
+    if len(ranked) == 1:
+        deciding = GATE_STAGES[1]
+    else:
+        deciding = None
+        for stage, keys in ((GATE_STAGES[2],
+                             ("irrelevant_context", "hallucination")),
+                            (GATE_STAGES[3], ("cost",))):
+            if len({tuple(outcomes[name][key] for key in keys)
+                    for name in ranked}) > 1:
+                deciding = stage
+                break
+        if deciding is None:
+            deciding = GATE_STAGES[4]
+    if any(outcomes[name]["unresolved_tie"] for name in ranked):
+        deciding = GATE_STAGES[4]
+        if _median(ranked[0]) is None:  # cannot happen below, kept honest
+            ranked = sorted(
+                ranked,
+                key=lambda name: (
+                    (outcomes[name]["irrelevant_context"],
+                     outcomes[name]["hallucination"],
+                     outcomes[name]["cost"]),
+                    name))
+    return {
+        "candidates": outcomes,
+        "survivors": ranked,
+        "selected_default": ranked[0],
+        "status": "selected",
+        "deciding_stage": deciding,
+    }
+
+
+def _arm_rows(arm: str, workdir: Path) -> tuple[Path, dict, list[dict]]:
+    """Execute one arm and return ``(run_dir, published_metrics, rows)``.
+
+    Reuses the published entry points — :func:`run_baseline` for the
+    baseline and :func:`run_candidate` for a registry candidate — so every
+    number in the report is literally a published artifact, traceable to
+    a run id. The work dir is never the versioned results root, so arm
+    runs cannot disturb committed publications."""
+    if arm == BASELINE_ARM:
+        run_dir = run_baseline(workdir)
+    else:
+        run_dir = run_candidate(arm, workdir)
+    rows = [json.loads(line)
+            for line in (run_dir / "observations.jsonl").read_text()
+            .splitlines() if line.strip()]
+    published = json.loads((run_dir / "metrics.json").read_text())
+    return run_dir, published, rows
+
+
+def run_bakeoff(output_root: Path | None = None) -> Path:
+    """Run the baseline and every registry candidate under identical
+    inputs and budgets, apply the amended FR21 gate, and publish
+    ``<root>/backend-bakeoff.json`` (AC19; default root
+    :data:`DEFAULT_OUTPUT_ROOT`). Returns the report path.
+
+    The report carries the raw per-scenario metrics, the per-arm measured
+    latency (each arm's ``latency.json`` aggregate, or ``None``), the
+    gate outcome with each candidate's unresolved-tie flag, and the
+    verdict naming the selected default or concluding no candidate
+    qualifies. ``inputs.arm_run_dirs`` names each arm's run dir relative
+    to the report's parent — the dirs hold the arms' published
+    ``metrics.json`` and ``latency.json``; latency bytes stay outside the
+    byte-identity proof, which covers ``metrics.json`` only."""
+    from evals.continuity.candidates import CANDIDATES
+
+    root = Path(output_root) if output_root is not None else DEFAULT_OUTPUT_ROOT
+    arm_ids = [BASELINE_ARM] + sorted(CANDIDATES)
+    pricing = load_pricing()
+
+    published: dict[str, dict] = {}
+    rows_by_arm: dict[str, list[dict]] = {}
+    arm_dirs: dict[str, Path] = {}
+    latencies: dict[str, dict] = {}
+    with tempfile.TemporaryDirectory(prefix="sr2-bakeoff-") as workdir:
+        work = Path(workdir)
+        for arm in arm_ids:
+            run_dir, arm_published, rows = _arm_rows(arm, work / arm)
+            published[arm] = arm_published
+            rows_by_arm[arm] = rows
+            arm_dirs[arm] = run_dir
+            latencies[arm] = load_latency(run_dir)
+
+        per_scenario: dict[str, dict[str, dict]] = {}
+        for scenario_id in CORPUS:
+            table = per_scenario.setdefault(scenario_id, {})
+            for arm in arm_ids:
+                rows = [row for row in rows_by_arm[arm]
+                        if row["scenario_id"] == scenario_id]
+                if not rows:
+                    raise AssertionError(
+                        f"{arm}: no observations for {scenario_id}")
+                table[arm] = _aggregate_metrics(rows, pricing)
+                table[arm]["n_observations"] = len(rows)
+        totals = {arm: published[arm] for arm in arm_ids}
+
+        gate = evaluate_gate(
+            totals[BASELINE_ARM],
+            {name: totals[name] for name in arm_ids if name != BASELINE_ARM},
+            latencies={arm: doc for arm, doc in latencies.items()
+                       if arm != BASELINE_ARM and doc is not None},
+        )
+
+        # Publish the arm artifacts beside the report (relative paths the
+        # reader resolves against the report's parent).
+        root.mkdir(parents=True, exist_ok=True)
+        arms_root = root / "arms"
+        arm_run_dirs: dict[str, str] = {}
+        for arm in arm_ids:
+            target = arms_root / arm / arm_dirs[arm].name
+            if target.resolve() != arm_dirs[arm].resolve():
+                if target.exists():
+                    shutil.rmtree(target)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(arm_dirs[arm], target)
+            arm_run_dirs[arm] = str(target.relative_to(root))
+
+    payload = {
+        "schema_version": 1,
+        "bead": "sr2-182",
+        "acceptance_criterion": "AC19",
+        "spec": "specs/autonomous-context-continuity.md",
+        "selection_rule_stages": list(GATE_STAGES),
+        "hard_gates": list(_HARD_GATES),
+        "inputs": {
+            "arms": arm_ids,
+            "scenario_ids": list(CORPUS),
+            "runs_per_scenario": RUNS_PER_SCENARIO,
+            "arm_run_dirs": arm_run_dirs,
+            "pricing": pricing,
+            "scoring_set": ("published whole-corpus aggregates; the sr2-180 "
+                            "Fix's identical turn set in both arms"),
+        },
+        "published_metrics": published,
+        "per_scenario": per_scenario,
+        "latency": {arm: (doc.get("aggregate") if doc else None)
+                    for arm, doc in latencies.items()},
+        "gate": gate,
+        "verdict": {
+            "status": gate["status"],
+            "selected_default": gate["selected_default"],
+            "deciding_stage": gate["deciding_stage"],
+            "consequence": (
+                "no candidate qualifies: the feature stops before product "
+                "assembly/cutover and returns to a spec session with this "
+                "evidence (spec Implementation Notes, task 10 gate)"
+                if gate["status"] == "no_go" else
+                "selected backend becomes the continuity default; "
+                "downstream assembly may proceed"),
+        },
+        "limitations": list(BAKEOFF_LIMITATIONS),
+    }
+    report = root / BAKEOFF_FILENAME
+    report.write_text(json.dumps(payload, sort_keys=True, indent=2,
+                                 allow_nan=False) + "\n")
+    return report
+
+
 def main(argv: Sequence[str] | None = None) -> Path:
     import sys
 
     args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "bakeoff":
+        args = args[1:]
+        return run_bakeoff(Path(args[0]) if args else None)
     return run_baseline(Path(args[0]) if args else None)
 
 

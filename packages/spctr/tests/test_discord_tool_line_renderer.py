@@ -18,6 +18,7 @@ streaming scripted events, mirroring
 """
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -28,6 +29,10 @@ import yaml
 from spctr.events import AgentDone, AgentTextDelta, AgentToolResult, AgentToolStart
 from spctr.interfaces.discord.config import DiscordConfig
 from spctr.interfaces.discord.interface import DiscordInterface
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from discord_resume_support import _seed_resume_doubles  # noqa: E402
 
 #: Pre-bead literals — the byte-for-byte contract with the old code.
 THINKING = "⏳ Thinking..."
@@ -45,6 +50,7 @@ def _make_mock_agent(events: list) -> MagicMock:
     agent = MagicMock()
     agent.history = []
     agent.session_id = "discord-renderer-test"
+    _seed_resume_doubles(agent)
     agent.stream_message = _scripted_stream(events)
     return agent
 
@@ -117,6 +123,7 @@ async def _drive(
     agent = MagicMock()
     agent.history = []
     agent.session_id = "discord-renderer-test"
+    _seed_resume_doubles(agent)
     agent.stream_message = _scripted_stream(events, progress_after)
     with patch("spctr.interfaces.discord.interface.DiscordBotAdapter") as MockAdapter:
         mock_adapter = _make_mock_adapter()

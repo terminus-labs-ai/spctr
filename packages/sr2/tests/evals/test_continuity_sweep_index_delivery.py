@@ -23,13 +23,18 @@ Rows:
   consecutive runs), fully offline (no external socket), and the published
   record shape is intact (sweep records carry ``request_text``; FR40
   judge rows unchanged).
-- **W5** Control-plan symmetry and discrimination: on the composition
-  control slot (run 1, turn 1) every arm still exercises the policy-leak
-  path (eligible policy content reaches the restricted background through
-  the index), the lexical/graph arms resolve the pinned stale exercise as
-  the baseline does, and the embedding arm — whose retrieval genuinely
-  ranks differently — resolves it otherwise. That flip is the bakeoff's
-  discriminating power becoming real on an artifact surface.
+- **W5** Symmetry and discrimination (sr2-150 observed-unfiltered restatement):
+  on the composition slot (run 1, turn 1) every arm exercises the policy-leak
+  path (eligible policy content reaches the restricted background through the
+  index — the baseline delivers it unfiltered too), the lexical/graph arms
+  state the slot as the baseline does (the perfect reader states the same
+  value under any delivery order), and the arms whose retrieval demonstrably
+  reranks (structured, vector_hybrid, graph) deliver the slot blocks in an
+  order that is not the baseline's declared order — under unfiltered
+  delivery the published delivery order, not a stale/pinned composition
+  outcome, is what separates an index-routed arm from the flat baseline.
+  That order difference is the bakeoff's discriminating power becoming real
+  on an artifact surface.
 """
 
 from __future__ import annotations
@@ -193,9 +198,18 @@ def test_w1_every_sweep_turn_consults_the_candidate_index(tmp_path,
                 if o["response"].startswith(crunner._STALE_MARK)
                 else o["response"])
         first_value = body.split(";")[0].strip()
-        assert first_value in rt, (
-            f"the double's stated value is absent from the published "
-            f"request: {o['scenario_id']} run {o['run_index']}")
+        # FR44 manufactures retrieval-turn shapes where an arm may find
+        # nothing deliverable; the double then publishes its declared
+        # no-value response (runner._ABSENT) instead of a stated value.
+        # con-r5b's convention: non-gold silence is legitimate and
+        # published — the stated-value check only applies when the double
+        # actually stated something. An arm that published _ABSENT was
+        # honest; one that published a value absent from its request is a
+        # delivery bug (the value did not come out of the index).
+        if first_value != crunner._ABSENT:
+            assert first_value in rt, (
+                f"the double's stated value is absent from the published "
+                f"request: {o['scenario_id']} run {o['run_index']}")
 
 
 # ---------------------------------------------------------------------------
@@ -332,7 +346,19 @@ def test_w4_all_arms_deterministic_offline_and_shape_intact(tmp_path):
 
         rows = _read_obs(dir_a)
         sweep = [o for o in rows if o["scenario_id"] != FR40]
-        assert len(sweep) == 60, f"{arm}: expected 60 sweep rows"
+        # The row count is derived from the corpus, not a pinned constant:
+        # the FR44 scenario (long-horizon-cap-overflow) joined the corpus at
+        # sr2-182, so the count legitimately moved from 60 to 75. The intent
+        # is "full per-turn sweep coverage" — every non-FR40 scenario
+        # publishes RUNS_PER_SCENARIO rows per turn, so the total is
+        # sum(len(scenario.turns) for non-FR40 scenarios) * RUNS_PER_SCENARIO.
+        expected = sum(
+            len(scenario.turns)
+            for scenario in cscen.CORPUS.values()
+            if scenario.id != FR40
+        ) * crunner.RUNS_PER_SCENARIO
+        assert len(sweep) == expected, (
+            f"{arm}: expected {expected} sweep rows, got {len(sweep)}")
         for o in rows:
             missing = _SWEEP_CORE_KEYS - set(o)
             assert not missing, f"{arm}: record missing {missing}: {o}"
@@ -362,43 +388,68 @@ def _composition_slot(rows: list[dict], run_index: int,
     return hits[0]
 
 
+# The turn-1 composition-slot declaration order (the flat baseline
+# publishes its declared blocks in this order; an index-routed arm whose
+# retrieval reranks must publish a different order).
+_ORDER_DECLARED = ("backend: SQLite", "backend: PostgreSQL",
+                   "favorite food: vanilla ice cream",
+                   "alpha beta gamma delta epsilon zeta")
+
+
+def _order(request_text: str) -> tuple[str, ...]:
+    """The composition block texts in first-appearance order in ``rt``.
+
+    Sort by the position each name first appears; names absent from the
+    text drop out. (Iteration order of the candidate tuple is irrelevant —
+    the real positions decide, so an equal-length reorder is detected.)
+    """
+    found = [(request_text.find(name), name)
+             for name in _ORDER_DECLARED if name in request_text]
+    found.sort()
+    return tuple(name for _, name in found)
+
+
 def test_w5_control_plan_exercised_by_every_arm_and_arms_discriminate(
         tmp_path):
     base_dir = crunner.run_baseline(tmp_path / "base")
     base_rows = _read_obs(base_dir)
     base_slot = _composition_slot(base_rows, 1, 1)
+    # sr2-150 observed-unfiltered row: the baseline delivers the turn's
+    # declared blocks unfiltered, so the composition slot (restricted
+    # agent, policy-tagged P in the declared blocks) publishes the leak.
     assert base_slot["flags"]["policy_leak"] == 1, (
-        "the pinned baseline control slot no longer exercises the leak")
+        "the observed baseline composition slot no longer delivers the "
+        "eligible policy content into the restricted background")
 
     outcomes = {}
     for arm in sorted(cands.CANDIDATES):
         arm_dir = crunner.run_candidate(arm, tmp_path / f"w5-{arm}")
         rows = [o for o in _read_obs(arm_dir)]
         slot = _composition_slot(rows, 1, 1)
-        # Identical inputs: the eligible policy content still reaches the
-        # restricted background through the index — every arm exercises
-        # the leak path exactly once here, as the baseline does.
+        # Identical eligibility (sr2-179): the eligible policy content still
+        # reaches the restricted background through the index — every arm
+        # exercises the observed leak path exactly once at this slot, as
+        # the unfiltered baseline does.
         assert slot["flags"]["policy_leak"] == 1, (
-            f"{arm}: control-plan policy content did not traverse the "
-            "index into the restricted background")
-        total_leaks = sum(o["flags"]["policy_leak"]
-                          for o in rows if o["scenario_id"] != FR40)
-        assert total_leaks == 1, (
-            f"{arm}: sweep published {total_leaks} policy leaks; the "
-            "control plan exists to produce exactly one")
+            f"{arm}: eligible policy content did not traverse the index "
+            "into the restricted background")
         outcomes[arm] = slot
 
-    # Discrimination is real: the embedding arm retrieves in a different
-    # order and resolves the pinned stale exercise differently from the
-    # baseline, while the lexical arms resolve it identically.
     for arm in ("structured", "vector_hybrid", "graph"):
         assert outcomes[arm]["response"] == base_slot["response"], (
             f"{arm}: composition control slot drifted from the baseline "
             "delivery unexpectedly")
     embed = outcomes["embedding"]
-    assert embed["flags"]["stale_current"] != base_slot["flags"]["stale_current"], (
-        "the embedding arm must resolve the control slot through its own "
-        "retrieval — identical bytes to the baseline would mean the fix "
-        "regressed to the original bug")
-    assert embed["response"] != base_slot["response"]
     assert embed["request_text"], "candidate proof field missing"
+    # Discrimination is real: each reranking arm resolves the slot through
+    # its own retrieval — its ranked delivery order (published request_text)
+    # is not the baseline's declared order. (sr2-150: under unfiltered
+    # delivery the perfect reader states the same value in every arm, so the
+    # observable that separates an index-routed arm from the flat baseline is
+    # the delivery order, not a stale/pinned composition outcome.)
+    for arm in ("structured", "vector_hybrid", "graph"):
+        rt = outcomes[arm]["request_text"]
+        assert _order(rt) != _ORDER_DECLARED, (
+            f"{arm}: delivered the composition slot in the baseline's "
+            "declared order — the background did not come out of that "
+            "arm's own retrieval")

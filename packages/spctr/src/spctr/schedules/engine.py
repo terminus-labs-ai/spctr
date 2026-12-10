@@ -18,11 +18,15 @@ content hash; a file first seen without ``next_run_at`` is scheduled for
 its next occurrence (never retro-fires); a file first seen with a past
 ``next_run_at`` follows the FR30 ``on_miss`` policy; a cron edit
 reschedules; ``enabled: false`` files are never due or advanced, and a
-flip back to enabled advances silently to the next occurrence.
+flip back to enabled advances silently to the next occurrence. The pause
+leaves no trace in the file, so only a flip this process observed advances
+silently: a file reading enabled with a past ``next_run_at`` after a
+restart is an ordinary FR39 first-seen row and follows FR30 (spc-1093).
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from datetime import datetime, timedelta
@@ -45,8 +49,11 @@ class ScheduleEngine:
 
     Args:
         store: The agent's persistent schedule store.
-        send: ``async (channel_id, content) -> None``. Posts a message
-            to the destination channel. Must raise on failure.
+        send: ``async (row, content) -> None``. *row* is the firing
+            :class:`Schedule`; the callable posts to
+            ``row.dest_channel_id`` and reads ``row.topic`` for
+            platform-specific destination detail (a Zulip stream topic;
+            empty for Discord rows). Must raise on failure.
         poll_seconds: Seconds between polls.
         tz: IANA zone for cron interpretation.
         agent_name: Agent name for log lines.
@@ -58,7 +65,7 @@ class ScheduleEngine:
     def __init__(
         self,
         store: ScheduleStore,
-        send: Callable[[str, str], Awaitable[None]],
+        send: Callable[[Schedule, str], Awaitable[None]],
         *,
         poll_seconds: float,
         tz: ZoneInfo,
@@ -68,6 +75,7 @@ class ScheduleEngine:
         platform: str | None = None,
         clock: Callable[[], datetime] | None = None,
         agent_runner: Callable | None = None,
+        on_runs_changed: Callable[[int], None] | None = None,
     ) -> None:
         self._schedule_store = store
         self._send = send
@@ -79,6 +87,10 @@ class ScheduleEngine:
         self._platform = platform
         self._now_fn = clock or (lambda: datetime.now(ZoneInfo("UTC")))
         self._agent_runner = agent_runner  # injectable for tests
+        # spc-1136 (FR 35): payload runs in flight, reported to an observer
+        # (the Zulip idle TTL counts a schedule run as a running turn).
+        self._runs = 0
+        self._on_runs_changed = on_runs_changed
         self._task: asyncio.Task | None = None
         # FR39/FR44: last seen (status, cron) per schedule id, this process.
         self._seen: dict[str, tuple[str, str]] = {}
@@ -87,6 +99,20 @@ class ScheduleEngine:
 
     def _now(self) -> datetime:
         return self._now_fn()
+
+    @contextlib.contextmanager
+    def _tracked_run(self):
+        """Count one payload run for ``on_runs_changed`` (spc-1136)."""
+        self._set_runs(self._runs + 1)
+        try:
+            yield
+        finally:
+            self._set_runs(self._runs - 1)
+
+    def _set_runs(self, runs: int) -> None:
+        self._runs = runs
+        if self._on_runs_changed is not None:
+            self._on_runs_changed(runs)
 
     def _next_after(self, cron: str, now: datetime) -> datetime:
         try:
@@ -214,7 +240,9 @@ class ScheduleEngine:
         """Per-file bookkeeping for one scanned row; True when it is due.
 
         FR44: a paused file is never due, caught up or advanced; seeing it
-        flip back to enabled advances it silently.  FR39: a file with no
+        flip back to enabled advances it silently in this process (a flip
+        across a restart leaves no trace to read and lands in the FR39
+        branch below, spc-1093).  FR39: a file with no
         ``next_run_at`` is scheduled, never retro-fired; a cron edit
         reschedules; a file first seen with a past ``next_run_at`` follows
         its FR30 ``on_miss``.
@@ -291,6 +319,10 @@ class ScheduleEngine:
 
     async def _execute(self, sched: Schedule, fire_time: datetime) -> None:
         """Run one schedule's payload and advance."""
+        with self._tracked_run():
+            await self._execute_untracked(sched, fire_time)
+
+    async def _execute_untracked(self, sched: Schedule, fire_time: datetime) -> None:
         try:
             spec = parse_cron(sched.cron)
             next_run = spec.next_after(fire_time, self._timezone)
@@ -345,7 +377,7 @@ class ScheduleEngine:
         label_part = f" ({sched.label})" if sched.label else ""
         message = f"⚠️ Schedule {sched.id}{label_part} failed: {result.error_line}"
         try:
-            await self._send(sched.dest_channel_id, message)
+            await self._send(sched, message)
         except Exception:
             logger.exception(
                 "schedule failure post error: agent=%s id=%s",
@@ -379,7 +411,7 @@ class ScheduleEngine:
             chunks = split_message(result.message)
             for chunk in chunks:
                 try:
-                    await self._send(sched.dest_channel_id, chunk)
+                    await self._send(sched, chunk)
                 except Exception:
                     logger.exception(
                         "schedule agent post error: agent=%s id=%s",
@@ -389,7 +421,7 @@ class ScheduleEngine:
         else:
             message = f"⚠️ Schedule {sched.id}{label_part} failed: {result.error_line}"
             try:
-                await self._send(sched.dest_channel_id, message)
+                await self._send(sched, message)
             except Exception:
                 logger.exception(
                     "schedule failure post error: agent=%s id=%s",
@@ -402,6 +434,10 @@ class ScheduleEngine:
         Executes through the normal path (posts and logs) but leaves
         ``next_run_at`` set to the next cron occurrence after now.
         """
+        with self._tracked_run():
+            await self._execute_now_untracked(sched)
+
+    async def _execute_now_untracked(self, sched: Schedule) -> None:
         now = self._now()
         try:
             spec = parse_cron(sched.cron)

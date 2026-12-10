@@ -29,9 +29,15 @@ from spctr.reminders import (
     DeliveryLoop,
     Reminder,
     ReminderOrigin,
-    ReminderStore,
     ReminderTool,
 )
+
+# spc-1154: this file's store fixture is a legacy ``*.sqlite`` path, so
+# the store under test is the sqlite implementation — built directly now
+# that the dual-mode facade is gone.  Semantics unchanged: the FR18
+# retry timing, the ``_connect``-seam pins and the spc-1075 old-schema
+# lifecycle all live in that class.
+from spctr.reminders.base_sqlite import SqliteReminderStore as ReminderStore
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from reminders_turn_support import _in_turn  # noqa: E402

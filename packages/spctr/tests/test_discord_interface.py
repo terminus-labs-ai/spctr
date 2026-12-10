@@ -13,16 +13,29 @@ Covers:
 """
 from __future__ import annotations
 
+import asyncio
+import logging
+import sys
+from collections import namedtuple
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
+from multidict import CIMultiDict
 
 from spctr.events import AgentDone, AgentTextDelta, AgentToolResult, AgentToolStart
 from spctr.interfaces.discord.adapter import DiscordBotAdapter
 from spctr.interfaces.discord.config import DiscordConfig
 from spctr.interfaces.discord.config_source import DiscordConfigSource
 from spctr.interfaces.discord.interface import DiscordInterface
+from spctr.interfaces.discord.session_map import ChannelSession
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from aiohttp_session_support import FakeResponse, FakeSession  # noqa: E402
+from discord_resume_support import _seed_resume_doubles  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -34,6 +47,7 @@ def _make_mock_agent(events: list | None = None) -> MagicMock:
     agent = MagicMock()
     agent.history = []
     agent.session_id = "discord-test"
+    _seed_resume_doubles(agent)
 
     if events is None:
         events = [AgentTextDelta(text="Hello!"), AgentDone(tool_calls_executed=0)]
@@ -251,6 +265,11 @@ async def test_slash_resets_channel_session() -> None:
 
         # First populate history
         session = interface._session_map.get_or_create(12345)
+        # spc-1026: already-live conversation — declare the initialized
+        # state (restore done, turn 0 written) and retry the rewind
+        # without an archive read.
+        session.restored = True
+        session.turn_seq = 0
         session.history.append({"role": "user", "content": []})
         assert len(session.history) == 1
 
@@ -398,7 +417,7 @@ async def test_agent_error_handled_gracefully() -> None:
         yield AgentTextDelta(text="partial")
         raise RuntimeError("LLM is down")
 
-    agent = MagicMock()
+    agent = _seed_resume_doubles(MagicMock())
     agent.history = []
     agent.session_id = "test"
     agent.stream_message = _failing_stream
@@ -890,6 +909,8 @@ async def test_slash_reset_clears_session_via_interaction() -> None:
     """/new slash command clears channel history and confirms via interaction."""
     interface, mock_adapter = await _started_interface(DiscordConfig(), _make_mock_agent())
     session = interface._session_map.get_or_create(12345)
+    session.restored = True  # spc-1026: already-live conversation
+    session.turn_seq = 0
     session.history.append({"role": "user", "content": []})
 
     await interface._handle_slash("reset", "", _make_mock_interaction(12345))
@@ -939,7 +960,7 @@ async def test_slash_ask_anchors_then_routes_to_agent() -> None:
 
     anchor = mock_adapter.interaction_send.call_args[0][1]
     assert "what is the weather?" in anchor
-    proc.assert_awaited_once_with("what is the weather?", 42)
+    proc.assert_awaited_once_with("what is the weather?", 42, None)
 
 
 @pytest.mark.asyncio
@@ -998,7 +1019,7 @@ async def test_allowed_slash_applies_config_and_executes() -> None:
         await interface._handle_slash("ask", "hi", _make_mock_interaction(73))
 
     apply.assert_called_once()
-    process.assert_awaited_once_with("hi", 73)
+    process.assert_awaited_once_with("hi", 73, None)
 
 
 @pytest.mark.asyncio
@@ -1029,7 +1050,7 @@ async def test_native_slash_uses_real_shared_parent_channel_gate() -> None:
         await interface._handle_slash("ask", "allowed", allowed_thread)
         await interface._handle_slash("ask", "denied", denied_thread)
 
-    process.assert_awaited_once_with("allowed", 999)
+    process.assert_awaited_once_with("allowed", 999, None)
     assert adapter.interaction_send.await_count == 2
 
 
@@ -1245,6 +1266,8 @@ async def test_retry_reruns_last_user_message() -> None:
         await interface.start(agent)
 
         session = interface._session_map.get_or_create(channel_id)
+        session.restored = True  # spc-1026: already-live conversation
+        session.turn_seq = 0
         session.history.append({"role": "user", "content": [{"type": "text", "text": "hello"}]})
         session.history.append({"role": "assistant", "content": [{"type": "text", "text": "hi"}]})
 
@@ -1287,6 +1310,8 @@ async def test_slash_retry_reruns_last_user_message() -> None:
     interface, mock_adapter = await _started_interface(DiscordConfig(), agent)
 
     session = interface._session_map.get_or_create(channel_id)
+    session.restored = True  # spc-1026: already-live conversation
+    session.turn_seq = 0
     session.history.append({"role": "user", "content": [{"type": "text", "text": "again?"}]})
     session.history.append({"role": "assistant", "content": [{"type": "text", "text": "sure"}]})
 
@@ -1311,3 +1336,884 @@ async def test_slash_retry_with_no_history_reports_nothing() -> None:
     run.assert_not_awaited()
     sent = mock_adapter.interaction_send.call_args[0][1]
     assert "Nothing to retry" in sent
+
+
+# ---------------------------------------------------------------------------
+# Inbound attachment ingest (spc-1143)
+# ---------------------------------------------------------------------------
+
+def _make_capturing_agent() -> tuple[MagicMock, list[str]]:
+    """Mock agent whose stream_message records the prompt text it receives."""
+    agent = _seed_resume_doubles(MagicMock())
+    agent.history = []
+    agent.session_id = "discord-attach-test"
+    captured: list[str] = []
+
+    async def _stream(text: str) -> Any:
+        captured.append(text)
+        yield AgentTextDelta(text="ok")
+        yield AgentDone(tool_calls_executed=0)
+
+    agent.stream_message = _stream
+    return agent, captured
+
+
+def _make_attachment(
+    filename: str = "crash.log",
+    size: int = 1234,
+    content_type: str = "text/plain",
+    url: str = "https://cdn.discordapp.com/attachments/1/crash.log",
+) -> MagicMock:
+    att = MagicMock()
+    att.filename = filename
+    att.size = size
+    att.content_type = content_type
+    att.url = url
+    return att
+
+
+def _make_message_with_attachments(
+    content: str,
+    attachments: list[MagicMock] | None,
+    author_name: str = "gui",
+    channel_id: int = 12345,
+) -> MagicMock:
+    """Mock discord.Message with a real list of attachment mocks."""
+    message = MagicMock()
+    message.content = content
+    # A real list — the ingest only treats list/tuple as attachments.
+    message.attachments = attachments if attachments is not None else []
+
+    channel = MagicMock()
+    channel.id = channel_id
+    message.channel = channel
+
+    author = MagicMock()
+    author.name = author_name
+    author.display_name = author_name
+    message.author = author
+    return message
+
+
+@pytest.mark.asyncio
+async def test_attachment_prompt_names_path_size_type(tmp_path) -> None:
+    """A text+attachment turn downloads the file and names it in the prompt."""
+    agent, captured = _make_capturing_agent()
+    interface, _ = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(tmp_path / "inbox")), agent
+    )
+
+    msg = _make_message_with_attachments(
+        "why does this happen?", [_make_attachment()]
+    )
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
+    ):
+        await interface._process_message(msg)
+
+    expected = tmp_path / "inbox" / "gui" / "crash.log"
+    assert expected.read_bytes() == b"attachment-bytes"
+    prompt = captured[0]
+    assert str(expected) in prompt
+    assert "crash.log | 1234 bytes | text/plain" in prompt
+
+
+@pytest.mark.asyncio
+async def test_attachments_header_default_names_block_in_prompt(tmp_path) -> None:
+    """Default config renders the block under the 'Attachments:' header."""
+    agent, captured = _make_capturing_agent()
+    interface, _ = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(tmp_path / "inbox")), agent
+    )
+
+    msg = _make_message_with_attachments("check this", [_make_attachment()])
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
+    ):
+        await interface._process_message(msg)
+
+    prompt = captured[0]
+    assert "Attachments:" in prompt
+
+
+@pytest.mark.asyncio
+async def test_attachments_header_override_lands_in_prompt(tmp_path) -> None:
+    """spc-1145: the block header is config text, varied per deployment."""
+    agent, captured = _make_capturing_agent()
+    interface, _ = await _started_interface(
+        DiscordConfig(
+            token="t",
+            inbox_dir=str(tmp_path / "inbox"),
+            attachments_header="Dateien:",
+        ),
+        agent,
+    )
+
+    msg = _make_message_with_attachments("check this", [_make_attachment()])
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
+    ):
+        await interface._process_message(msg)
+
+    prompt = captured[0]
+    assert "Dateien:" in prompt
+    assert "Attachments:" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_attachment_only_with_mention_triggers_turn(tmp_path) -> None:
+    """An attachment-only message with a mention triggers a turn (FR 2)."""
+    agent, captured = _make_capturing_agent()
+    interface, mock_adapter = await _started_interface(
+        DiscordConfig(token="t", mention_only=True, inbox_dir=str(tmp_path / "inbox")),
+        agent,
+    )
+
+    msg = _make_message_with_attachments("<@11111>", [_make_attachment()])
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
+    ):
+        await interface._process_message(msg)
+
+    assert mock_adapter.send_message.called
+    assert "crash.log" in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_attachment_without_mention_no_turn_no_download(tmp_path) -> None:
+    """A non-responding context with an attachment: no turn, no download."""
+    agent, captured = _make_capturing_agent()
+    interface, mock_adapter = await _started_interface(
+        DiscordConfig(token="t", mention_only=True, inbox_dir=str(tmp_path / "inbox")),
+        agent,
+    )
+
+    msg = _make_message_with_attachments("", [_make_attachment()])
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
+    ):
+        await interface._process_message(msg)
+
+    assert not mock_adapter.send_message.called
+    assert captured == []
+    assert not (tmp_path / "inbox").exists()
+
+
+@pytest.mark.asyncio
+async def test_empty_content_type_shown_as_received(tmp_path) -> None:
+    """A present-but-empty content_type is shown as received (AC1-r2).
+
+    No sniffing, no application/octet-stream substitution: the prompt
+    block shows the empty type verbatim and the download proceeds.
+    """
+    agent, captured = _make_capturing_agent()
+    interface, mock_adapter = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(tmp_path / "inbox")), agent
+    )
+
+    msg = _make_message_with_attachments(
+      "what type is this?", [_make_attachment(content_type="")]
+    )
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
+    ):
+        await interface._process_message(msg)
+
+    expected = tmp_path / "inbox" / "gui" / "crash.log"
+    assert expected.read_bytes() == b"attachment-bytes"
+    prompt = captured[0]
+    # The line ends with the empty type: "... bytes | " shown as received.
+    assert "crash.log | 1234 bytes | \n" in f"{prompt}\n"
+    assert "octet-stream" not in prompt
+    # No error was reported to the channel and the reply arrived normally.
+    texts = [
+      str(call.args[0]) if call.args else ""
+      for call in mock_adapter.send_message.call_args_list
+    ]
+    assert not any(
+      "failed" in t.lower() or "error" in t.lower() for t in texts
+    )
+    assert mock_adapter.send_message.called
+
+
+@pytest.mark.asyncio
+async def test_default_inbox_resolves_under_workspace_root(
+    tmp_path, monkeypatch
+) -> None:
+    """With no inbox_dir override, files land under SR2_WORKSPACE/inbox/discord."""
+    monkeypatch.setenv("SR2_WORKSPACE", str(tmp_path / "ws"))
+    agent, _ = _make_capturing_agent()
+    interface, _ = await _started_interface(DiscordConfig(token="t"), agent)
+
+    msg = _make_message_with_attachments("take a look", [_make_attachment()])
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
+    ):
+        await interface._process_message(msg)
+
+    assert (tmp_path / "ws" / "inbox" / "discord" / "gui" / "crash.log").exists()
+
+
+@pytest.mark.asyncio
+async def test_attachment_without_url_is_skipped_turn_proceeds(tmp_path) -> None:
+    """A missing URL logs a skip in the prompt block; the turn still runs."""
+    agent, captured = _make_capturing_agent()
+    interface, mock_adapter = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(tmp_path / "inbox")), agent
+    )
+
+    broken = _make_attachment(filename="broken.bin", url="")
+    msg = _make_message_with_attachments("what is this?", [broken])
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
+    ):
+        await interface._process_message(msg)
+
+    assert mock_adapter.send_message.called
+    assert "broken.bin | NOT SAVED" in captured[0]
+
+
+# ---------------------------------------------------------------------------
+# Attachment ingest hardening (spc-1144): sanitize, collisions, size cap
+# ---------------------------------------------------------------------------
+
+class _ScriptedSession:
+    """Fake aiohttp.ClientSession class: per-URL canned bytes or exception.
+
+    Patched over ``aiohttp.ClientSession`` in the interface module, so it
+    records every URL the production code actually requested — that is how
+    the cap test proves no HTTP request was made.
+    """
+
+    urls: list[str] = []
+    bodies: dict[str, bytes] = {}
+    errors: dict[str, Exception] = {}
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        pass
+
+    async def __aenter__(self) -> "_ScriptedSession":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+    def get(self, url: str) -> Any:
+        type(self).urls.append(url)
+        if url in type(self).errors:
+            return _RaisingResponse(type(self).errors[url])
+        return FakeResponse(type(self).bodies.get(url, b"attachment-bytes"))
+
+
+class _RaisingAsyncIterator:
+    """Async-only iterator that raises as soon as a chunk is requested.
+
+    Async surface on purpose (no ``__iter__``), as with real aiohttp: a
+    synchronous ``for`` would raise the wrong ``TypeError``.
+    """
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def __aiter__(self) -> "_RaisingAsyncIterator":
+        return self
+
+    async def __anext__(self) -> bytes:
+        raise self._error
+
+
+class _EmptyAsyncIterator:
+    """Async-only, immediately-exhausted iterator (HTTP errors never stream)."""
+
+    def __aiter__(self) -> "_EmptyAsyncIterator":
+        return self
+
+    async def __anext__(self) -> bytes:
+        raise StopAsyncIteration
+
+
+class _RaisingContent:
+    """Content shim: HTTP errors never reach it (they fail at ``raise_for_status``);
+    transport/timeout errors raise when the chunk iterator produces its
+    first chunk, having yielded none (spc-1147: the stream surface replaces
+    ``read()``). Both answers are async-only objects, as in real aiohttp.
+    """
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def iter_chunked(self, n: int) -> Any:
+        if not isinstance(self._error, aiohttp.ClientResponseError):
+            return _RaisingAsyncIterator(self._error)
+        # HTTP errors fail at ``raise_for_status``, before the stream is
+        # ever touched; yield nothing if a caller does reach it.
+        return _EmptyAsyncIterator()
+
+
+class _RaisingResponse:
+    """Response whose ``raise_for_status`` (HTTP error) or chunk stream (timeout) fails."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+        self.content = _RaisingContent(error)
+
+    def raise_for_status(self) -> None:
+        if isinstance(self._error, aiohttp.ClientResponseError):
+            raise self._error
+
+    async def __aenter__(self) -> "_RaisingResponse":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
+@pytest.fixture
+def scripted_session():
+    """Fresh _ScriptedSession class state, installed over the real ClientSession."""
+    _ScriptedSession.urls = []
+    _ScriptedSession.bodies = {}
+    _ScriptedSession.errors = {}
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", _ScriptedSession
+    ):
+        yield _ScriptedSession
+
+
+def _sentinel_urls(count: int) -> list[str]:
+    return [f"https://cdn.invalid/att/{i}" for i in range(count)]
+
+
+def _http_error(status: int) -> aiohttp.ClientResponseError:
+    """A ClientResponseError that stringifies (its request_info is read by __str__)."""
+    info = namedtuple("SimpleRequestInfo", ["real_url", "method", "headers"])(
+        f"https://cdn.invalid/att/{status}", "GET", CIMultiDict()
+    )
+    return aiohttp.ClientResponseError(info, (), status=status, message="Boom")
+
+
+@pytest.mark.asyncio
+async def test_hostile_and_colliding_names_land_as_distinct_safe_files(
+    tmp_path, scripted_session
+) -> None:
+    """AC3-r1/r2/r6 + AC4-r5: traversal names save safely and all four files coexist."""
+    inbox = tmp_path / "inbox"
+    agent, captured = _make_capturing_agent()
+    interface, _ = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(inbox)), agent
+    )
+    urls = _sentinel_urls(4)
+    scripted_session.bodies = {url: f"body-{i}".encode() for i, url in enumerate(urls)}
+
+    author_dir = inbox / "gui"
+    before = sorted(p.name for p in author_dir.iterdir()) if author_dir.exists() else []
+    assert before == []  # nothing exists until the turn runs
+
+    msg = _make_message_with_attachments(
+      "three hostile names",
+      [
+        _make_attachment(filename="../x.png", url=urls[0]),
+        _make_attachment(filename="x.png", url=urls[1]),
+        _make_attachment(filename="a/b.png", url=urls[2]),
+        _make_attachment(filename="..\\x.png", url=urls[3]),
+      ],
+    )
+    await interface._process_message(msg)
+
+    assert author_dir.is_dir()
+    # Nothing outside the author directory, and no nested paths were created.
+    assert sorted(p.name for p in inbox.iterdir()) == ["gui"]
+
+    saved = sorted(p.name for p in author_dir.iterdir())
+    # Three names sanitize to `x.png` (`../x.png`, plain `x.png`, `..\x.png`)
+    # and land as x.png, x-1.png, x-2.png; `a/b.png` saves as its own
+    # basename, `b.png`. No file was overwritten to make room.
+    assert saved == ["b.png", "x-1.png", "x-2.png", "x.png"]
+    assert (author_dir / "x.png").read_bytes() == b"body-0"
+    assert (author_dir / "x-1.png").read_bytes() == b"body-1"
+    assert (author_dir / "x-2.png").read_bytes() == b"body-3"
+    assert (author_dir / "b.png").read_bytes() == b"body-2"
+
+    prompt = captured[0]
+    for name in ("x.png", "x-1.png", "x-2.png", "b.png"):
+        assert str(author_dir / name) in prompt
+    # The hostile name never reaches the prompt as a path.
+    assert "../" not in prompt
+    assert "\\" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_same_name_in_two_messages_keeps_earlier_file(tmp_path, scripted_session) -> None:
+    """AC3-r4: the inbox persists, so a repeat name gets a suffix and the first file survives."""
+    inbox = tmp_path / "inbox"
+    agent, captured = _make_capturing_agent()
+    interface, _ = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(inbox)), agent
+    )
+    first_url, second_url = _sentinel_urls(2)
+    scripted_session.bodies = {first_url: b"first-body", second_url: b"second-body"}
+
+    author_dir = inbox / "gui"
+    await interface._process_message(
+      _make_message_with_attachments("msg one", [_make_attachment(filename="x.png", url=first_url)])
+    )
+    original = author_dir / "x.png"
+    assert original.read_bytes() == b"first-body"
+
+    await interface._process_message(
+      _make_message_with_attachments("msg two", [_make_attachment(filename="x.png", url=second_url)])
+    )
+
+    # The earlier attachment is intact on disk — never overwritten — and both
+    # turns named their own distinct file.
+    assert original.read_bytes() == b"first-body"
+    assert (author_dir / "x-1.png").read_bytes() == b"second-body"
+    assert sorted(p.name for p in author_dir.iterdir()) == ["x-1.png", "x.png"]
+    assert str(original) in captured[0]
+    assert str(author_dir / "x-1.png") in captured[1]
+
+
+@pytest.mark.asyncio
+async def test_name_sanitizing_to_empty_falls_back_to_attachment(
+    tmp_path, scripted_session
+) -> None:
+    """AC3-r5: `..` saves as `attachment`, and collisions suffix it the same way."""
+    inbox = tmp_path / "inbox"
+    agent, captured = _make_capturing_agent()
+    interface, _ = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(inbox)), agent
+    )
+    urls = _sentinel_urls(2)
+    scripted_session.bodies = {url: f"body-{i}".encode() for i, url in enumerate(urls)}
+
+    author_dir = inbox / "gui"
+    await interface._process_message(
+      _make_message_with_attachments(
+        "dot names",
+        [
+          _make_attachment(filename="..", url=urls[0]),
+          _make_attachment(filename="..", url=urls[1]),
+        ],
+      )
+    )
+
+    assert sorted(p.name for p in author_dir.iterdir()) == ["attachment", "attachment-1"]
+    assert (author_dir / "attachment").read_bytes() == b"body-0"
+    assert (author_dir / "attachment-1").read_bytes() == b"body-1"
+    assert "attachment" in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_over_cap_attachment_is_skipped_without_request(
+    tmp_path, scripted_session, caplog
+) -> None:
+    """AC4-r1: 30 MB against a 25 MB cap — no download, size and cap in the prompt."""
+    inbox = tmp_path / "inbox"
+    agent, captured = _make_capturing_agent()
+    interface, mock_adapter = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(inbox), max_attachment_mb=25), agent
+    )
+    url = _sentinel_urls(1)[0]
+    size = 30 * 1024 * 1024
+
+    with caplog.at_level(logging.WARNING, logger="spctr.interfaces.discord.interface"):
+        await interface._process_message(
+          _make_message_with_attachments(
+            "big file", [_make_attachment(filename="huge.zip", size=size, url=url)]
+          )
+        )
+
+    assert scripted_session.urls == []  # no HTTP request was made
+    assert not inbox.exists()  # and nothing was written
+
+    prompt = captured[0]
+    assert "huge.zip | NOT SAVED" in prompt
+    assert f"{size} bytes" in prompt
+    assert "25 MB cap" in prompt
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("huge.zip" in m and "cap" in m for m in warnings)
+
+    # The turn ran normally: reply delivered, no error surfaced to the channel.
+    assert mock_adapter.send_message.called
+    final = mock_adapter.edit_message.call_args_list[-1].args[2]
+    assert final == "ok"
+
+
+@pytest.mark.asyncio
+async def test_at_cap_size_still_downloads(tmp_path, scripted_session) -> None:
+    """The cap is exclusive: exactly max_attachment_mb is not 'over' it."""
+    inbox = tmp_path / "inbox"
+    agent, captured = _make_capturing_agent()
+    interface, _ = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(inbox), max_attachment_mb=1), agent
+    )
+    url = _sentinel_urls(1)[0]
+    size = 1 * 1024 * 1024
+
+    await interface._process_message(
+      _make_message_with_attachments(
+        "boundary", [_make_attachment(filename="edge.bin", size=size, url=url)]
+      )
+    )
+
+    assert scripted_session.urls == [url]
+    assert (inbox / "gui" / "edge.bin").exists()
+    assert "NOT SAVED" not in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_failed_download_is_noted_and_the_rest_of_the_turn_proceeds(
+    tmp_path, scripted_session, caplog
+) -> None:
+    """AC4-r2: one failing download is noted and logged; the healthy one lands."""
+    inbox = tmp_path / "inbox"
+    agent, captured = _make_capturing_agent()
+    interface, mock_adapter = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(inbox)), agent
+    )
+    bad_url, good_url = _sentinel_urls(2)
+    scripted_session.errors = {bad_url: _http_error(500)}
+    scripted_session.bodies = {good_url: b"healthy-bytes"}
+
+    with caplog.at_level(logging.WARNING, logger="spctr.interfaces.discord.interface"):
+        await interface._process_message(
+          _make_message_with_attachments(
+            "one bad one good",
+            [
+              _make_attachment(filename="bad.png", url=bad_url),
+              _make_attachment(filename="good.png", url=good_url),
+            ],
+          )
+        )
+
+    assert not (inbox / "gui" / "bad.png").exists()
+    assert (inbox / "gui" / "good.png").read_bytes() == b"healthy-bytes"
+
+    prompt = captured[0]
+    assert "bad.png | NOT SAVED (download failed" in prompt
+    assert str(inbox / "gui" / "good.png") in prompt
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("bad.png" in m and "download" in m for m in warnings)
+
+    # The turn proceeded to a normal reply.
+    assert mock_adapter.send_message.called
+    assert mock_adapter.edit_message.call_args_list[-1].args[2] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_timeout_download_is_noted_like_an_http_error(
+    tmp_path, scripted_session
+) -> None:
+    """AC4-r2's timeout half: a stalled read yields a noted ref, not a stalled turn."""
+    inbox = tmp_path / "inbox"
+    agent, captured = _make_capturing_agent()
+    interface, mock_adapter = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(inbox)), agent
+    )
+    url = _sentinel_urls(1)[0]
+    scripted_session.errors = {url: asyncio.TimeoutError()}
+
+    await interface._process_message(
+      _make_message_with_attachments("slow cdn", [_make_attachment(filename="slow.png", url=url)])
+    )
+
+    assert "slow.png | NOT SAVED (download failed" in captured[0]
+    assert not (inbox / "gui" / "slow.png").exists()
+    assert mock_adapter.send_message.called
+
+
+@pytest.mark.asyncio
+async def test_missing_url_attachment_is_skipped_with_reason(
+    tmp_path, scripted_session
+) -> None:
+    """AC4-r3: no URL means no request, a noted reason, and a healthy sibling."""
+    inbox = tmp_path / "inbox"
+    agent, captured = _make_capturing_agent()
+    interface, mock_adapter = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(inbox)), agent
+    )
+    good_url = _sentinel_urls(1)[0]
+    scripted_session.bodies = {good_url: b"good-bytes"}
+
+    await interface._process_message(
+      _make_message_with_attachments(
+        "url-less",
+        [
+          _make_attachment(filename="nourl.bin", url=""),
+          _make_attachment(filename="good.png", url=good_url),
+        ],
+      )
+    )
+
+    assert scripted_session.urls == [good_url]
+    assert "nourl.bin | NOT SAVED (no download URL)" in captured[0]
+    assert (inbox / "gui" / "good.png").read_bytes() == b"good-bytes"
+    assert mock_adapter.send_message.called
+
+
+@pytest.mark.asyncio
+async def test_zero_byte_attachment_downloads_as_empty_file(
+    tmp_path, scripted_session
+) -> None:
+    """AC4-r4: an empty body is a success — the cap must not reject 0 bytes."""
+    inbox = tmp_path / "inbox"
+    agent, captured = _make_capturing_agent()
+    interface, mock_adapter = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(inbox), max_attachment_mb=25), agent
+    )
+    url = _sentinel_urls(1)[0]
+    scripted_session.bodies = {url: b""}
+
+    await interface._process_message(
+      _make_message_with_attachments(
+        "empty file", [_make_attachment(filename="empty.txt", size=0, url=url)]
+      )
+    )
+
+    saved = inbox / "gui" / "empty.txt"
+    assert saved.exists()
+    assert saved.stat().st_size == 0
+    assert "empty.txt | NOT SAVED" not in captured[0]
+    assert "| 0 bytes |" in captured[0]
+    assert mock_adapter.edit_message.call_args_list[-1].args[2] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_failed_download_does_not_claim_the_name_a_retry_would_need(
+    tmp_path, scripted_session
+) -> None:
+    """AC4-r5: a failed download leaves no file behind; the later success keeps its own name."""
+    inbox = tmp_path / "inbox"
+    agent, captured = _make_capturing_agent()
+    interface, _ = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(inbox)), agent
+    )
+    bad_url, good_url = _sentinel_urls(2)
+    scripted_session.errors = {bad_url: _http_error(502)}
+    scripted_session.bodies = {good_url: b"recovered-bytes"}
+
+    await interface._process_message(
+      _make_message_with_attachments(
+        "first try fails", [_make_attachment(filename="x.png", url=bad_url)]
+      )
+    )
+    assert not (inbox / "gui" / "x.png").exists()
+    assert "x.png | NOT SAVED (download failed" in captured[0]
+
+    await interface._process_message(
+      _make_message_with_attachments(
+        "retry succeeds", [_make_attachment(filename="x.png", url=good_url)]
+      )
+    )
+
+    # The retry saved under the plain name because nothing occupied it, and the
+    # failed attempt left nothing that could be mistaken for a saved file.
+    assert sorted(p.name for p in (inbox / "gui").iterdir()) == ["x.png"]
+    assert (inbox / "gui" / "x.png").read_bytes() == b"recovered-bytes"
+    assert "x.png | NOT SAVED" not in captured[1]
+
+
+# ---------------------------------------------------------------------------
+# Vision passthrough (spc-1149): image attachments ride the turn as base64
+# content parts when the active model has vision, and are stored on the
+# channel turn so restores replay them.
+# ---------------------------------------------------------------------------
+
+import base64 as _b64  # noqa: E402
+
+from spctr.config import AgentConfig, ModelConfig, SpctrConfig  # noqa: E402
+from spctr.config_source import SpctrConfigSource  # noqa: E402
+from spctr.interfaces.discord.config_source import DiscordConfigView  # noqa: E402
+from sr2.models import ImageBlock, TextBlock  # noqa: E402
+
+
+def _spctr_vision(active_vision: bool, inbox: str = "/tmp/spc-1149-inbox") -> SpctrConfig:
+    return SpctrConfig(
+        agent=AgentConfig(name="t"),
+        models={
+            "default": ModelConfig(
+                model="GLM-5.3-Flash-EXL3",
+                base_url="http://relay/v1",
+                vision=active_vision,
+            ),
+        },
+        pipeline={"layers": []},
+        discord=DiscordConfig(token="t", inbox_dir=inbox),
+    )
+
+
+def _view_interface_with_vision(
+    active_vision: bool, agent: Any, inbox: str = "/tmp/spc-1149-inbox"
+) -> DiscordInterface:
+    source = SpctrConfigSource.static(_spctr_vision(active_vision, inbox))
+    interface = DiscordInterface(config_source=DiscordConfigView(source))
+    interface._agent = agent
+    interface._adapter = _make_mock_adapter()
+    return interface
+
+
+def _image_attachment(
+    filename: str = "pose0.85_00065_.png",
+    size: int = 141_312,
+    content_type: str = "image/png",
+) -> MagicMock:
+    return _make_attachment(
+        filename=filename,
+        size=size,
+        content_type=content_type,
+        url="https://cdn.discordapp.com/attachments/1/pose.png",
+    )
+
+
+@pytest.mark.asyncio
+async def test_vision_model_stores_image_blocks_on_the_turn(tmp_path) -> None:
+    """A vision model's image turn carries stored image blocks in history."""
+    agent, captured = _make_capturing_agent()
+    interface = _view_interface_with_vision(True, agent, str(tmp_path / "inbox"))
+
+    msg = _make_message_with_attachments(
+        "what is this?", [_image_attachment()]
+    )
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
+    ):
+        await interface._process_message(msg)
+
+    session = interface._session_map.get_or_create(12345)
+    turn = session.history[0]
+    kinds = [b["type"] for b in turn["content"]]
+    assert "image" in kinds
+    image_block = next(b for b in turn["content"] if b["type"] == "image")
+    assert image_block["media_type"] == "image/png"
+    assert _b64.b64decode(image_block["data"]) == b"attachment-bytes"
+    # The prompt still names the saved path for the file tools.
+    assert "pose0.85_00065_.png" in captured[0]
+    # And the capability note says the pixels are visible.
+    assert "you can see the pixels" in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_non_vision_model_stores_no_image_blocks(tmp_path) -> None:
+    """Without the vision flag, behavior is exactly spc-1143's text-only."""
+    agent, captured = _make_capturing_agent()
+    interface = _view_interface_with_vision(False, agent, str(tmp_path / "inbox"))
+
+    msg = _make_message_with_attachments(
+        "what is this?", [_image_attachment()]
+    )
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
+    ):
+        await interface._process_message(msg)
+
+    session = interface._session_map.get_or_create(12345)
+    turn = session.history[0]
+    assert all(b["type"] == "text" for b in turn["content"])
+    assert "cannot see their pixels" in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_vision_off_by_default_on_plain_config(tmp_path) -> None:
+    """A plain DiscordConfig (no model metadata) never enables vision."""
+    agent, _ = _make_capturing_agent()
+    interface, _ = await _started_interface(
+        DiscordConfig(token="t", inbox_dir=str(tmp_path / "inbox")), agent
+    )
+    assert interface._active_model_vision() is False
+    assert interface._vision_image_blocks([]) == []
+
+
+@pytest.mark.asyncio
+async def test_restore_history_rebuilds_image_blocks(tmp_path) -> None:
+    """Stored image blocks come back as ImageBlocks on the agent's history."""
+    agent = MagicMock()
+    agent.history = []
+    agent.session_id = "discord-vision-restore"
+
+    interface = _view_interface_with_vision(True, agent)
+    session = interface._session_map.get_or_create(12345)
+    session.history.append(
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "what is this?"},
+                {"type": "image", "media_type": "image/png", "data": "aGVsbG8="},
+            ],
+        }
+    )
+
+    interface._restore_history(session)
+
+    assert len(agent.history) == 1
+    msg = agent.history[0]
+    assert msg.role == "user"
+    assert isinstance(msg.content[0], TextBlock)
+    assert isinstance(msg.content[1], ImageBlock)
+    assert msg.content[1].data == "aGVsbG8="
+
+
+# ---------------------------------------------------------------------------
+# Schedules silent-start guards (spc-1157, r1/r2)
+# ---------------------------------------------------------------------------
+
+def test_start_schedules_no_handle_logs_info(caplog) -> None:
+    """r1: no schedules handle — exactly one INFO naming the skip, no engine."""
+    from types import SimpleNamespace
+
+    agent = SimpleNamespace(schedules=None)
+    interface = DiscordInterface(config=DiscordConfig(token="test"))
+
+    with caplog.at_level(logging.INFO, logger="spctr.interfaces.discord.interface"):
+        interface._start_schedules(agent)
+
+    records = [
+        r for r in caplog.records if r.name == "spctr.interfaces.discord.interface"
+    ]
+    infos = [
+        r for r in records
+        if r.levelno == logging.INFO
+        and "schedules" in r.getMessage()
+        and "no schedules handle" in r.getMessage()
+    ]
+    assert len(infos) == 1
+    assert interface._schedules_engine is None
+    assert interface._schedules_start_task is None
+
+
+def test_start_schedules_guard_trips_logs_warning(caplog) -> None:
+    """r2: recover_claimed_async sync (guard trips) — one WARNING, no engine."""
+    from types import SimpleNamespace
+
+    def _sync_recover():
+        return []
+
+    store = SimpleNamespace(recover_claimed_async=_sync_recover)
+    agent = SimpleNamespace(
+        schedules=SimpleNamespace(
+            store=store,
+            tool=None,
+            poll_seconds=30.0,
+            tz=None,
+            agent_name="test",
+            command_timeout=600.0,
+            agent_timeout=600.0,
+        )
+    )
+    interface = DiscordInterface(config=DiscordConfig(token="test"))
+
+    with caplog.at_level(logging.INFO, logger="spctr.interfaces.discord.interface"):
+        interface._start_schedules(agent)
+
+    records = [
+        r for r in caplog.records if r.name == "spctr.interfaces.discord.interface"
+    ]
+    warnings = [
+        r for r in records
+        if r.levelno == logging.WARNING
+        and "recover_claimed_async" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert interface._schedules_engine is None
+    assert interface._schedules_start_task is None

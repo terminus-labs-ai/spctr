@@ -193,6 +193,14 @@ Sampling parameters forwarded to the LLM provider. Common options:
 | `max_tokens` | int | `32768` | Max response tokens. Injected when neither `max_tokens` nor `max_completion_tokens` is set; an explicit value (including `null`) is forwarded unchanged |
 | `stream` | bool | `true` | Enable streaming |
 
+### `context_limit` (int or null, default: `null`)
+
+Total token ceiling (input estimate plus requested output, in llm-relay's estimate units) the serving endpoint accepts. When set, the context guard drops the oldest turns before sending a request over the limit, and sheds and retries when the provider rejects a request as too long. A rejection with nothing left to shed, or after the retry bound, fails with `ContextWindowExhaustedError` carrying the estimate, the limit and the provider message. Must be positive; `null` disables the proactive check. Not forwarded to the provider.
+
+### `context_safety_ratio` (float, default: `1.0`)
+
+Fraction of `context_limit` the proactive guard sheds against: requests must fit `floor(context_limit * context_safety_ratio)`, leaving a margin for estimate error. Must satisfy `0 < ratio <= 1`. No effect without `context_limit`. Not forwarded to the provider.
+
 ### `call_timeout_seconds` (float or null, default: `900.0`)
 
 Wall-clock cap on one model call, streamed or not. A call past it is aborted with
@@ -270,16 +278,58 @@ Ordered list of context compilation layers. Each layer:
 | `target` | str | Target: `"system"`, `"tools"`, or `"messages"` |
 | `resolvers` | list | Resolver configs that produce content for this layer |
 | `tool_providers` | list | Tool provider configs (for `target: "tools"` layers) |
+| `token_budget` | int or null | Layer token budget; enables the layer's budget events. Default `null` (off) |
+| `token_threshold_pct` | float or null | Emit `token_threshold` once content reaches `token_budget * token_threshold_pct` tokens. Default `null` (off) |
+| `transformers` | list | Transformer configs that rewrite this layer's content when a subscribed event fires |
+
+#### Session compaction
+
+Off by default. To keep a long tool loop under the model's context limit, give the layer holding the `session` resolver a token budget, a threshold and a `summarize` transformer subscribed to `token_threshold`. Session content grows with every tool iteration; once it passes the threshold, the transformer replaces everything between the first user prompt and the kept window with one user message (`summary_header`, then the summary text), and the loop's next request is compiled from the shortened content.
+
+A summariser subscribed to `token_threshold` or `overflow` compacts on every crossing: `max_executions` defaults to 1, which would stop the transformer after its first pass and leave the layer to grow back into the provider's limit, so an unset `max_executions` is treated as unbounded for those subscriptions (a WARNING names it at startup). Set `max_executions` explicitly to pin a cap. Compaction is not the layer's only relief: over `token_budget` the layer force-truncates, and a messages-target layer drops whole tool pairs and never the run's prompt — a request whose prompt was truncated away carries no user-role message at all (tool results travel as `role="tool"`) and the provider rejects it with `400 'No user query found in messages'`.
+
+```yaml
+    - name: conversation
+      target: messages
+      token_budget: 190000
+      token_threshold_pct: 0.6
+      resolvers:
+        - type: session
+        - type: input
+      transformers:
+        - name: compact
+          type: summarize
+          subscriptions: [{event: token_threshold}]
+          config:
+            keep_strategy: keep_within_tokens
+            keep_tokens: 50000
+            retry_growth_tokens: 10000
+            summarization_prompt: "..."
+            summary_header: "[Summary of {count} earlier messages]"
+```
+
+| `config` key | Default | Description |
+|--------------|---------|-------------|
+| `keep_strategy` | `keep_last_n` | Use `keep_within_tokens` for session messages |
+| `keep_tokens` | `0` | Newest messages kept verbatim, extended back so a tool call is never split from its results |
+| `retry_growth_tokens` | `10000` | After a failed summary (call raised, empty text, or not smaller than the span) content is left unchanged, a WARNING is logged, and no new summary call is made until content grows by this many tokens |
+| `summarization_prompt` | `"Summarize the following conversation turns concisely."` | System prompt of the summary call |
+| `summary_header` | `"[Summary of {count} earlier messages]"` | First line of the summary message; `{count}` is the number of messages replaced |
+| `model` | `default` | Key under `models` for the summary call; it goes through that model's context guard |
+
+The first user message with real text is never summarised. A previous summary falls inside the next span and is summarised again. Pair this with `models.default.context_safety_ratio` so the provider guard sheds before the endpoint rejects a request.
 
 #### Resolver types
 
 | `type` | Description | Config keys |
 |--------|-------------|-------------|
 | `static` | Static text (system prompt) | `text` (str) |
+| `markdown_file` | Markdown file(s) by path or glob; `{area}` placeholder allowed | `path` (str), `on_missing` (`skip`/`error`), `max_tokens` (int/null), `expand_imports` (bool, default false: a line that is only `@<path>` is replaced by that file, `~` and relative paths allowed, missing imports dropped), `import_max_depth` (int, default 5) |
 | `session` | Session history from current turn | none |
 | `input` | Current user message | none |
 | `plan` | Plan file resolution | `plans_root` (str), `project` (str) |
 | `topic_area` | Managed topic documents by area identity | `topics_root` (absolute str), `filename` (relative path, glob or directory allowed), `max_tokens` (optional int/null) |
+| `skill_catalog` | Registered-skill catalog (pairs with `load_skill`) | `header` (str, default `""`: no header line), `entry_format` (str, default `"- {name}: {description}"`) |
 | `memory` | Memory store lookup | `scope` (str), `limit` (int), `prefix` (str) |
 | `knowledge` | Knowledge file resolution | `knowledge_root` (str) |
 
@@ -292,6 +342,26 @@ follows from the resolved name, `~/.sr2/knowledge/<project>/`.
 
 The `project:` field keeps its name; it is the one point where an incoming
 area is translated to this resolver's notion of a project.
+
+#### Skill catalog
+
+The `skill_catalog` resolver injects the catalog of registered skills — one
+`entry_format` line per `(name, description)` pair, sorted by name — so the
+agent knows what it can pull in with the `load_skill` tool. The entries come
+from a live provider (`Runtime.skill_registry.catalog`), so a config reload
+that refills the registry is reflected on the next turn. With an empty
+`header` (the default) only the entry lines are emitted; when no provider is
+wired or the catalog is empty, nothing is injected.
+
+```yaml
+- name: system
+  target: system
+  resolvers:
+    - type: skill_catalog
+      config:
+        header: "## Available skills"
+        entry_format: "- {name}: {description}"
+```
 
 #### Topic area documents
 
@@ -423,6 +493,9 @@ discord:
   thinking_message: "⏳ Thinking..."
   auto_thread: false
   channel_areas: {}
+  inbox_dir: ""
+  max_attachment_mb: 25
+  attachments_header: "Attachments:"
 ```
 
 | Field | Type | Default | Description |
@@ -442,6 +515,9 @@ discord:
 | `thinking_message` | str | `"⏳ Thinking..."` | The placeholder sent to the channel when a turn starts, before the model call; the answer replaces it by edit, and the in-progress message shows it until streamed text arrives |
 | `auto_thread` | bool | `false` | Start a thread for each new conversation |
 | `channel_areas` | dict[str, str] | `{}` | Channel ID (as a **string**) to area name. Overrides the name derived from the channel. `""` means "this channel has no area". Keyed on the **parent** channel for threads |
+| `inbox_dir` | str | `""` | Directory where inbound message attachments are saved before the agent's turn runs. `""` means the default `<workspace_root>/inbox/discord/`, created on demand |
+| `max_attachment_mb` | int | `25` | Size cap for a single inbound attachment, in MiB; larger attachments are skipped and named in the prompt block. **Declared-only:** cap enforcement lands with the hardening slice (spc-1144) |
+| `attachments_header` | str | `"Attachments:"` | The first line of the attachments block appended to the agent's prompt when a message carried attachments; one line per saved, skipped or failed file follows it |
 
 `users`, `guilds`, and `channels` are conjunctive access filters for both
 inbound messages and native slash commands. An empty filter is unrestricted.
@@ -531,9 +607,14 @@ zulip:
   users: []               # empty = any human
   mention_only: false     # stream mode only
   topic_owner_routing: false  # stream mode only: one owner bot per topic
+  owner_window: 50        # stream mode only: newest messages read to seed that owner
   channels: []            # empty = every channel the queue delivers
   channel_areas:
     "2": ""
+  history_restore_limit: 100  # stream mode only: newest messages restored into a cold topic
+  idle_ttl: 0                # stream mode only: exit 0 after this many idle seconds (0 = never)
+  wake_anchor: null          # stream mode only: startup catch-up message id or schedule-<stamp>
+  wake_catch_up_limit: 50    # stream mode only: newer messages fetched per channel at wake
   # working indicator (stream mode)
   max_message_length: 10000
   thinking_message: "⏳ Thinking..."
@@ -550,6 +631,10 @@ zulip:
   stop_handoff_message: "⏹ stopped {agent}"
   stop_turn_message: "⏹ stopped"
   stop_idle_message: "nothing running"
+  model_none_message: "No models are configured."
+  model_list_message: "Available models: {names}"
+  model_unknown_message: "Unknown model '{name}'. Available: {names}"
+  model_switched_message: "Switched to model '{name}'."
 ```
 
 | Field | Type | Default | Description |
@@ -560,9 +645,14 @@ zulip:
 | `peer_id` | int or null | `null` | Direct mode: the human user ID used for inbound admission and outbound DMs. Required at direct-mode startup; missing or `null` raises `ValueError` before connecting. Must be an unquoted integer: strings, booleans and floats fail config validation. Stream mode ignores it |
 | `users` | list[int] | `[]` | Both modes: user IDs that may trigger a turn. Empty admits any human; nonempty admits only the listed **integer** IDs. A bot (marked `is_bot` in the registration's `realm_users`) or the bot's own account never triggers, whatever this list holds. Replaces `allowed_user_ids`: a config that still carries `allowed_user_ids` fails startup with an error naming `users`. Direct mode's `peer_id` restriction still applies |
 | `mention_only` | bool | `false` | Stream mode: when `true`, a message in a topic with no active Session in this process triggers only if it mentions the bot — `@**<full name>**`, `@**<full name>\|<user id>**` or the silent `@_**…**` form of either. Wildcard mentions (`@**all**`, `@**everyone**`, `@**channel**`, `@**topic**`) do not count. A topic that already has an active Session needs no mention. Direct mode ignores it |
-| `topic_owner_routing` | bool | `false` | Stream mode: when `true`, one owner bot answers per topic. On the first event for an unrecorded topic the topic's oldest message is fetched once (bounded timeout) and the owner is recorded: `self` when it mentions this bot, `other` when it mentions a non-wildcard realm identity that is not this bot (a human's included), `unowned` otherwise. After the opener only bot mentions move the owner — a mention of this bot claims the topic, a mention of another registered bot (by name or `\|id`) hands it over, and a mention of a human never does. A message in a topic recorded `other` is dropped silently before the `!stop` check, the Session probe and the indicator; a topic recorded `self` satisfies `mention_only` like an active Session. A failed opener fetch records nothing and evaluation proceeds unchanged, with the next event retrying. The map is in-process and cleared on restart. Direct mode ignores it |
+| `topic_owner_routing` | bool | `false` | Stream mode: when `true`, one owner bot answers per topic. On the first event for an unrecorded topic, the topic's newest `owner_window` messages (default 50) are read once in a bounded window fetch and the owner is seeded: a bot mention in the triggering message decides first, otherwise the most recent bot mention among the window decides — `self` for this bot, `other` for another registered bot (by name or `\|id`). Bot-authored messages in the window name no owner (loop guard), a human mention or wildcard never decides, and no bot mention anywhere records `unowned`. After the seed only bot mentions move the owner — a mention of this bot claims the topic, a mention of another registered bot hands it over, and a mention of a human never does. A message in a topic recorded `other` is dropped silently before the `!stop` check, the Session probe and the indicator; a topic recorded `self` satisfies `mention_only` like an active Session. A failed window fetch records nothing — not even a claim from the trigger's own mentions — and evaluation proceeds unchanged, with the next event retrying. The map is in-process and cleared on restart. Direct mode ignores it |
+| `owner_window` | int | `50` | Stream mode: under `topic_owner_routing`, how many of an unrecorded topic's newest messages that one bounded seed fetch reads — the most recent bot mention among them names the owner, otherwise the topic records `unowned`. Read from the config in force at each unrecorded topic's first event; a topic already recorded keeps its owner. Strict positive integer: a string, float, boolean, `0` or negative fails config validation. Direct mode ignores it |
+| `idle_ttl` | float | `0` | Stream mode (spc-1136, FR 35): seconds of idle after which the interface stops the process with exit 0 — no admitted inbound message, no turn running and no schedule run in flight the whole time. The clock restarts on every admitted message, at the end of every turn and at the start and end of every schedule run. `0` (the default) never exits on idle; the poll loop runs until stopped. Read from the startup-pinned block (the idle timer is armed at start, before any config reload) — a restart is required to change it. The CLI flag `--idle-ttl` sets the same field for that run only. Direct mode ignores it |
+| `wake_anchor` | str or null | `null` | Stream mode (spc-1136, FR 36): the wake anchor, a message ID or `schedule-<stamp>`. After the queue is registered at startup, a numeric anchor makes the interface fetch that message and the newer messages of the configured channels (every channel when none is configured), bounded by `wake_catch_up_limit` per channel, and feed them in id order through the same admission path the poller uses — a live queue copy of a message id this process already handled is dropped. `schedule-<stamp>` fetches nothing (the schedule engine's own start catch-up runs); a failed fetch logs one error and the process continues on its live queue. `null` (the default) fetches nothing. Read from the startup-pinned block (the wake fetch runs at startup, before any config reload) — a restart is required to change it. The CLI flag `--wake-anchor` sets the same field for that run only. Direct mode ignores it |
+| `wake_catch_up_limit` | int | `50` | Stream mode (spc-1136, FR 36): how many messages newer than the `wake_anchor` the one bounded startup catch-up fetch takes per channel (the `num_after` of that fetch). Read from the startup-pinned block (the wake fetch runs at startup, before any config reload) — a restart is required to change it. Direct mode ignores it |
 | `channels` | list[int] | `[]` | Stream mode: channel IDs that may trigger a turn. Empty admits every channel the event queue delivers (every public channel, plus private channels the bot is subscribed to); nonempty admits only the listed IDs. Entries are **integer** IDs — a quoted `"42"` is rejected, and the old ID→area mapping form fails validation |
 | `channel_areas` | dict[str, str] | `{}` | Stream mode: channel ID **written as a string** (`"42"`) to area identity; `""` means explicitly no area. An integer key is rejected. A channel with no key takes its area from its name, as Discord does |
+| `history_restore_limit` | int | `100` | Stream mode (spc-1137, FR 37): how many of a topic's newest messages build a no-archive Session's history when a cold topic is admitted. This account's own messages become assistant turns; every other sender's become user turns prefixed with the sender's name, oldest first. The trigger and any message this process already admitted are excluded by ID. The same bound caps the probe fetch, so a message older than the window is never read, and a fetch that fails to arrive blocks the turn with an explicit reply. Strict positive integer: a string, float, boolean, `0` or negative fails config validation. Direct mode ignores it |
 | `max_message_length` | int | `10000` | Stream mode: the longest single message the bot sends (Zulip's limit). A longer answer is split with the same chunking Discord uses: the first chunk replaces the placeholder and the rest follow as new messages in order. Direct mode ignores it |
 | `thinking_message` | str | `"⏳ Thinking..."` | Stream mode: the placeholder posted in the triggering topic as soon as a turn is admitted, before the model call; the answer replaces it by edit. Direct mode ignores it |
 | `empty_response_message` | str | `"(No response generated)"` | Stream mode: what the placeholder shows when the model answers with no text. Direct mode ignores it |
@@ -578,6 +668,10 @@ zulip:
 | `stop_handoff_message` | str | `"⏹ stopped {agent}"` | Stream mode: reply to `!stop` after cancelling this topic's active handoff. Direct mode ignores it |
 | `stop_turn_message` | str | `"⏹ stopped"` | Stream mode: reply to `!stop` after cancelling this topic's running turn and queued turns. Direct mode ignores it |
 | `stop_idle_message` | str | `"nothing running"` | Stream mode: reply to `!stop` when this topic has no running turn. Direct mode ignores it |
+| `model_none_message` | str | `"No models are configured."` | Reply to `!model` when the agent config declares no model profiles |
+| `model_list_message` | str | `"Available models: {names}"` | Reply to a bare `!model`; `{names}` is the comma-separated profile names in declaration order |
+| `model_unknown_message` | str | `"Unknown model '{name}'. Available: {names}"` | Reply to `!model <name>` when no profile has that name; `{name}` is the requested name and `{names}` the profile list |
+| `model_switched_message` | str | `"Switched to model '{name}'."` | Reply after `!model <name>` switches the active profile; `{name}` is the new profile |
 
 For direct mode, replace the Zulip block with a minimal configuration like this example, substituting the intended human's user ID for `8`:
 
@@ -601,8 +695,9 @@ A missing, unreadable, malformed or incomplete zuliprc fails startup with `Zulip
 mode it also sets `all_public_streams`, so public channels deliver
 messages without a bot subscription),
 `get_events(queue_id, last_event_id)`, `get_topic_messages(channel_id,
-topic)`, `get_topic_opener(channel_id, topic)` (one oldest message,
-used by `topic_owner_routing`), `send_message(type=, to=, topic=,
+topic)`, `get_topic_window(channel_id, topic, num_before=N)` (the newest
+`N` messages; the `topic_owner_routing` seed's bounded read),
+`send_message(type=, to=, topic=,
 content=)` (returns the new
 message ID) and `update_message(message_id, content)` (edits one message
 with `PATCH /api/v1/messages/{id}`). Requests go only
@@ -627,7 +722,8 @@ queue — it fetches no history and makes no model request.
   `channels` list are ignored without model work. With `mention_only`, a
   topic with no active Session starts only on a mention of the bot's
   registration `full_name`. With `topic_owner_routing`, one owner bot
-  answers per topic: the topic's first message decides the initial owner
+  answers per topic: an unrecorded topic seeds its owner from the most
+  recent bot mention among the topic's newest `owner_window` messages,
   and a later mention of another bot hands the topic over, so two bots
   sharing a channel never both answer in one topic. A `channels`,
   `users`, `mention_only` or `topic_owner_routing` edit
@@ -653,17 +749,32 @@ queue — it fetches no history and makes no model request.
   as new messages; if the final edit fails (for example the realm's edit
   time limit expired on a long turn), the answer is sent as new messages.
   A model error edits the placeholder to `error_message`. No send or edit
-  failure stops the event loop. The unsupported-history refusal and
-  reminder deliveries stay plain messages with no placeholder.
+  failure stops the event loop. The probe-failure reply and reminder
+  deliveries stay plain messages with no placeholder.
 - Model turns are serialized globally; concurrent messages in the same
   topic share one Session and keep ordered history, and distinct topics
   stay isolated.
-- Until history restoration ships, a topic that holds any message
-  besides the trigger and messages this process already admitted —
-  including bot-only alerts — gets an explicit unsupported-history reply
-  with no model/tool work, and a failed history probe blocks the turn the
-  same way.
+- History restoration (spc-1137, FR 37): a cold topic — no archive to
+  restore, no active Session in this process — is restored from Zulip
+  history, never refused. One bounded fetch reads the topic's newest
+  `history_restore_limit` messages (the same bound caps the probe) and
+  rebuilds the new Session's history oldest first: this account's own
+  messages as assistant turns — context, never commands — and every other
+  sender's, another bot's included, as user turns prefixed with the
+  sender's name. The trigger and messages this process already admitted
+  are excluded by ID, so they never masquerade as prior content. Only a
+  failed fetch still blocks: one explicit reply, no model or tool work.
 - `stop()` closes all interface-owned Sessions and the transport.
+
+### Ephemeral chat instance flags (spc-1136)
+
+Two CLI flags, for a chat instance Harbinger starts on demand. Both are `zulip` block fields — settable in YAML (`idle_ttl`, `wake_anchor`) — and each flag sets the field of the same name for that run only, overriding the YAML value. Absent, the interface behaves as before. These fields are read once from the startup-pinned block (the idle timer and the wake fetch are armed before any config reload), so changing them needs a restart — see [What needs a restart](#what-needs-a-restart).
+
+| Flag | Field | Effect |
+|---|---|---|
+| `--idle-ttl SECONDS` | `idle_ttl` (float, default `0`) | Exit 0 after `SECONDS` with no admitted inbound message, no running turn and no schedule run in flight. The clock restarts on every admitted message, at the end of every turn and at the start and end of every schedule run. `0` never exits on idle. |
+| `--wake-anchor ID` | `wake_anchor` (str or null, default `null`) | After registering the queue, fetch message `ID` and up to `wake_catch_up_limit` (int, default `50`) newer messages per configured channel, and pass them through normal admission in id order. A later live copy of a message id this process already handled is dropped. A failed fetch logs one error and the process continues on its live queue. |
+| `--wake-anchor schedule-<stamp>` | `wake_anchor` | Fetch nothing; the schedule engine's start-up catch-up runs as usual. |
 
 ### Config reload (Zulip)
 
@@ -672,10 +783,12 @@ event batch — not just this section — so `channels`, `channel_areas`,
 `users`, `mention_only`, `topic_owner_routing`, the working-indicator fields and everything outside `zulip` apply to the next message, with the same
 last-good guarantees as the [Live reload](#live-reload) section below: a
 malformed or mid-save file keeps the last known-good config in force and
-never takes the process down. `zuliprc` and `api_url` are the interface's
-own pinned fields — the transport, the registered event queue and the
-Session identities were built from them — so edits to those need a
-restart.
+never takes the process down. `zuliprc`, `api_url`, `idle_ttl`,
+`wake_anchor` and `wake_catch_up_limit` are the interface's own pinned
+fields — the transport, the registered event queue and the Session
+identities were built from the first two, and the idle timer and the wake
+fetch were armed from the last three at start, before any reload — so
+edits to any of them need a restart.
 
 ---
 
@@ -688,13 +801,27 @@ agent:
     timezone: America/Phoenix
     poll_seconds: 30.0
     zulip_topic: reminders
-    # store_path: ~/.sr2/state/{agent}/reminders.sqlite   # default
+    # store_path: ~/.sr2/reminders/{agent}   # default (directory)
 ```
 
 One switch enables BOTH the `reminder` tool and the delivery loop; disabled
 (the default) registers neither. `timezone` is required (nonempty) when
 enabled and renders all reminder times. `store_path` supports `~` and
 `${VAR}`; `{agent}` is substituted with the agent name at wiring time.
+
+The store is a DIRECTORY holding one `<id>.md` file per reminder (spc-1138,
+harbinger FR 39): YAML frontmatter between `---` fences carries the schedule
+store's shape (`next_run_at`, `status`, `channel`, `topic`, plus the
+delivery details) and the body is the reminder text. An existing sqlite
+store at the old default (`state/{agent}/reminders.sqlite`) migrates once
+on first start — its rows become files and the sqlite file is renamed
+`reminders.sqlite.migrated-<stamp>` in place, never deleted.
+
+An explicit `store_path` ending in `.sqlite` or `.db` is the one exception:
+the wiring serves it with the legacy sqlite implementation, selected at
+construction (spc-1154) — the file store itself has no sqlite code path. A
+legacy sqlite file named this way keeps its semantics for its whole life;
+it never migrates to files.
 
 ### Delivery is per platform (spc-176)
 
@@ -736,6 +863,42 @@ is the directory `$SR2_HOME/state/{agent}/schedules/`, one `<id>.md` file per
 schedule. `zulip_topic` is the post topic a schedule created from Zulip records
 when the request names none, and the topic a Zulip schedule file without a
 `topic` key posts to (FR47).
+
+### Tool texts (`agent.schedules.texts`)
+
+Every string the `schedule` tool shows a user or sends a model is a YAML
+parameter (spc-1097, YAML-parameter mandate): the tool description, the
+input-schema descriptions, the result formats and the error texts. The
+defaults are the strings pinned by the agent-reminders spec verbatim;
+structure is not text — the `action`/`type` enums, required fields and
+cron rendering stay fixed. Defaults for every field are shown in
+`config.example.yaml` and in `ScheduleTextsConfig` in `src/spctr/config.py`.
+
+Schema-description fields (no placeholders): `tool_description`,
+`cron_description`, `agent_description`, `channel_description`,
+`topic_description`, `label_description`. Plain result/error strings (no
+placeholders): `empty_list_message`, `never_run_label`,
+`need_interface_error` (FR34; keeps its increment-2 wording per FR47),
+`cross_platform_error`, `resolver_unusable_error`, `no_resolver_error`,
+`cron_required_error`, `type_required_error`, `command_required_error`,
+`instruction_required_error`, `id_required_cancel_error`,
+`id_required_run_now_error`, `engine_unavailable_error`.
+
+Template fields and their placeholders:
+
+| Field | Template values |
+|---|---|
+| `created_format` | `{id}`, `{next}` (local weekday/time/zone), `{destination}`, `{payload_type}`, `{summary}` (first 40 characters) |
+| `list_row_format` | `{id}`, `{next}` (local date/time/zone), `{cron}`, `{destination}`, `{payload_type}`, `{summary}`, `{last_status}` (falls back to `never_run_label`) |
+| `destination_format` | `{channel}` |
+| `destination_topic_format` | `{channel}`, `{topic}` (Zulip rows with a topic) |
+| `cancelled_message`, `executed_message` | `{id}` |
+| `unknown_action_error` | `{action}` |
+| `invalid_cron_error` | `{reason}` (parser message) |
+| `unknown_payload_type_error` | `{type}` |
+| `command_too_long_error`, `instruction_too_long_error` | `{max}` (FR25 size limits) |
+| `channel_not_found_error`, `channel_ambiguous_error` | `{channel}` |
+| `schedule_not_found_error`, `already_cancelled_error`, `cancel_failed_error`, `cancelled_schedule_error` | `{id}` |
 
 ### Tool actions
 
@@ -825,6 +988,7 @@ not just the agent file.
 | `models.default.api_key` | Subsequent calls use the new key |
 | `models.default.params` | New sampling params take effect |
 | `models.default.call_timeout_seconds`, `models.default.stall_timeout_seconds` | New guard limits apply to the next call; a call in flight keeps its own |
+| `models.default.context_limit`, `models.default.context_safety_ratio` | The rebuilt callable guards the next call with the new limit |
 | `models.default.stream_retries`, `models.default.stream_retry_backoff_seconds` | New retry settings apply to the next streamed call |
 | `pipeline.*` | Each conversation rebuilds its SR2 on its next turn |
 | `agent.tools` | Tools added, removed, or reconfigured |
@@ -857,6 +1021,7 @@ value the process started with stays in force.
 | `provenance_store_path` | Backs a connection opened once at startup |
 | `discord.token` | The gateway session was opened with it |
 | `zulip.zuliprc`, `zulip.api_url` | The transport, registered event queue and Session identities were built from them |
+| `zulip.idle_ttl`, `zulip.wake_anchor`, `zulip.wake_catch_up_limit` | The idle timer and the wake fetch are armed from the startup-pinned block before any config reload |
 
 A change to one of these logs a warning **once** — not per message — then keeps
 the startup value:

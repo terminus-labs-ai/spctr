@@ -2,18 +2,28 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import AsyncIterator
 from typing import Any
 
 import litellm
 
 from sr2.integrations.context_guard import (
+  ContextWindowExhaustedError,
   estimate_request_tokens,
   is_context_overflow_error,
   requested_output_tokens,
   shed_oldest_messages,
 )
-from sr2.models import TextBlock, ThinkingBlock, TokenUsage, ToolUseBlock, ToolResultBlock
+from sr2.models import (
+  ImageBlock,
+  TextBlock,
+  ThinkingBlock,
+  TokenUsage,
+  ToolInputError,
+  ToolUseBlock,
+  ToolResultBlock,
+)
 from sr2.protocols.llm import CompletionRequest, CompletionResponse, StreamEvent
 
 logger = logging.getLogger(__name__)
@@ -48,9 +58,46 @@ def _safe_parse_tool_arguments(arguments: str) -> tuple[dict | None, str | None]
     return None, str(exc)
 
 
+def _malformed_tool_use(
+  *,
+  call_id: str,
+  name: str,
+  parse_error: str | None,
+  arguments: str,
+  truncated: bool,
+  finish_reason: str,
+) -> ToolUseBlock:
+  """obsidian-2sr3: the single construction site of the malformed-tool-call signal.
+
+  Builds the ToolUseBlock whose arguments failed to parse (``input={}``) with
+  the typed ``tool_input_error`` contract the orchestrator reads, and emits
+  the one WARNING both stream() and complete() log (raw arguments bounded to
+  RAW_ARG_LOG_LIMIT). Callers put the returned block's ``tool_input_error``
+  on their event or block; nobody re-formats it.
+  """
+  logger.warning(
+    "invalid tool-call arguments: tool=%s finish_reason=%s error=%s raw=%r",
+    name,
+    finish_reason,
+    parse_error,
+    arguments[:RAW_ARG_LOG_LIMIT],
+  )
+  return ToolUseBlock(
+    id=call_id,
+    name=name,
+    input={},
+    tool_input_error=ToolInputError(
+      error=parse_error,
+      raw_arguments=arguments[:RAW_ARG_LOG_LIMIT],
+      truncated=truncated,
+    ),
+  )
+
+
 class LiteLLMCallable:
   def __init__(self, model: str, base_url: str | None = None,
-               context_limit: int | None = None, **kwargs) -> None:
+               context_limit: int | None = None,
+               context_safety_ratio: float = 1.0, **kwargs) -> None:
     # When hitting an OpenAI-compatible endpoint with a bare model name,
     # litellm needs a provider prefix to route the call correctly.
     if base_url is not None and "/" not in model:
@@ -62,7 +109,11 @@ class LiteLLMCallable:
     # obsidian-pt2k.1: total token ceiling (input estimate + requested
     # output) the serving endpoint accepts, in the hub's own estimate units.
     # None disables the guard and every request goes out as compiled.
-    self._context_limit = context_limit
+    # context_safety_ratio (0 < r <= 1) leaves a margin below that ceiling;
+    # it is consumed here and never forwarded to litellm.
+    self._context_limit = (
+      None if context_limit is None else math.floor(context_limit * context_safety_ratio)
+    )
 
   @property
   def model(self) -> str:
@@ -118,14 +169,34 @@ class LiteLLMCallable:
         # sr2-113: ThinkingBlock has a .text attribute but is not visible
         # content — send it as reasoning_content, never in content.
         thinking_parts = [b.text for b in msg.content if isinstance(b, ThinkingBlock)]
-        out = {
-          "role": msg.role,
-          "content": "".join(
-            b.text
-            for b in msg.content
-            if hasattr(b, "text") and not isinstance(b, ThinkingBlock)
-          ),
-        }
+        # spc-1149: a user message carrying ImageBlocks goes out as OpenAI
+        # content parts (text + image_url with a data: URL), preserving
+        # block order. Text-only messages keep the plain string form.
+        image_blocks = [b for b in msg.content if isinstance(b, ImageBlock)]
+        if msg.role == "user" and image_blocks:
+          parts: list[dict[str, Any]] = []
+          for block in msg.content:
+            if isinstance(block, TextBlock):
+              parts.append({"type": "text", "text": block.text})
+            elif isinstance(block, ImageBlock):
+              parts.append(
+                {
+                  "type": "image_url",
+                  "image_url": {
+                    "url": f"data:{block.media_type};base64,{block.data}"
+                  },
+                }
+              )
+          out = {"role": msg.role, "content": parts}
+        else:
+          out = {
+            "role": msg.role,
+            "content": "".join(
+              b.text
+              for b in msg.content
+              if hasattr(b, "text") and not isinstance(b, ThinkingBlock)
+            ),
+          }
         if msg.role == "assistant" and thinking_parts:
           out["reasoning_content"] = "".join(thinking_parts)
         result.append(out)
@@ -182,7 +253,8 @@ class LiteLLMCallable:
 
     A context-length rejection (estimates under-count vs. the node) sheds one
     more turn and retries, bounded by MAX_CONTEXT_OVERFLOW_RETRIES. Any other
-    error, and a request with nothing left to shed, propagate immediately.
+    error propagates immediately; an overflow with nothing left to shed, or
+    with retries exhausted, raises ContextWindowExhaustedError.
     """
     attempt = 0
     while True:
@@ -205,11 +277,16 @@ class LiteLLMCallable:
           model=self._model, messages=messages, **self._kwargs, **extra,
         )
       except Exception as exc:
-        if attempt >= MAX_CONTEXT_OVERFLOW_RETRIES or not is_context_overflow_error(exc):
+        if not is_context_overflow_error(exc):
           raise
-        shed = shed_oldest_messages(messages)
+        shed = None if attempt >= MAX_CONTEXT_OVERFLOW_RETRIES else shed_oldest_messages(messages)
         if shed is None:
-          raise
+          raise ContextWindowExhaustedError(
+            estimate_request_tokens(messages, extra.get("tools"))
+            + requested_output_tokens(self._kwargs),
+            self._context_limit,
+            str(exc),
+          ) from exc
         messages = shed
         attempt += 1
         logger.warning(
@@ -244,33 +321,17 @@ class LiteLLMCallable:
         if parsed is not None:
           content.append(ToolUseBlock(id=tc.id, name=name, input=parsed))
           continue
-        truncated = choice.finish_reason == "length"
-        if truncated:
-          logger.warning(
-            "truncated tool call (finish_reason=length): tool=%s error=%s raw=%r",
-            name,
-            parse_error,
-            arguments[:RAW_ARG_LOG_LIMIT],
-          )
-        else:
-          logger.warning(
-            "invalid tool-call arguments: tool=%s finish_reason=%s error=%s raw=%r",
-            name,
-            finish_reason,
-            parse_error,
-            arguments[:RAW_ARG_LOG_LIMIT],
-          )
+        # obsidian-2sr3: the malformed-tool-call signal is built (and its
+        # warning logged) exactly once, in _malformed_tool_use, shared with
+        # stream(). The block carries it as a typed field, not a meta dict.
         content.append(
-          ToolUseBlock(
-            id=tc.id,
+          _malformed_tool_use(
+            call_id=tc.id,
             name=name,
-            input={},
-            meta={
-              "invalid_arguments": True,
-              "truncated": truncated,
-              "error": parse_error,
-              "raw_arguments": arguments[:RAW_ARG_LOG_LIMIT],
-            },
+            parse_error=parse_error,
+            arguments=arguments,
+            truncated=choice.finish_reason == "length",
+            finish_reason=finish_reason,
           )
         )
       stop_reason = "tool_use"
@@ -366,40 +427,46 @@ class LiteLLMCallable:
       acc = tool_call_acc[idx]
       parsed, parse_error = _safe_parse_tool_arguments(acc["arguments"])
       if parsed is not None:
-        meta: dict[str, Any] = {}
-        if length_finish:
-          # Arguments are complete, but the stop was length-driven — tag the
-          # event so callers can see the call arrived at a length boundary.
-          meta["truncated"] = True
+        # Arguments are complete, but the stop was length-driven — keep the
+        # length-boundary tag (obsidian-2sr3) so callers can see the call
+        # arrived at a length boundary. ``arguments_complete=True`` is what
+        # marks it as a notice rather than the malformed signal: base executed
+        # such a call (its meta carried only "truncated"), so the orchestrator
+        # must still run it.
+        length_tag = (
+          ToolInputError(
+            arguments_complete=True,
+            error="arguments complete but the stream hit the output length limit",
+            truncated=True,
+          )
+          if length_finish
+          else None
+        )
         yield StreamEvent(
           type="tool_use",
           tool_use_id=acc["id"],
           tool_name=acc["name"],
           tool_input=parsed,
-          meta=meta,
+          tool_input_error=length_tag,
         )
         continue
 
-      meta: dict[str, Any] = {
-        "invalid_arguments": True,
-        "error": parse_error,
-        "raw_arguments": acc["arguments"][:RAW_ARG_LOG_LIMIT],
-      }
-      if length_finish:
-        meta["truncated"] = True
-      logger.warning(
-        "invalid tool-call arguments: tool=%s finish_reason=%s error=%s raw=%r",
-        acc["name"],
-        _finish_reason_text(finish_reason),
-        parse_error,
-        acc["arguments"][:RAW_ARG_LOG_LIMIT],
+      # obsidian-2sr3: one construction site for the malformed signal, its
+      # warning and its typed contract, shared with complete().
+      malformed = _malformed_tool_use(
+        call_id=acc["id"],
+        name=acc["name"],
+        parse_error=parse_error,
+        arguments=acc["arguments"],
+        truncated=length_finish,
+        finish_reason=_finish_reason_text(finish_reason),
       )
       yield StreamEvent(
         type="tool_use",
-        tool_use_id=acc["id"],
-        tool_name=acc["name"],
+        tool_use_id=malformed.id,
+        tool_name=malformed.name,
         tool_input={},
-        meta=meta,
+        tool_input_error=malformed.tool_input_error,
       )
 
     yield StreamEvent(

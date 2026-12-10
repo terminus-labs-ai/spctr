@@ -24,6 +24,8 @@ the silent-substitution bug this feature exists to remove (FR 10, NFR
 from __future__ import annotations
 
 import logging
+import sys
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -34,6 +36,11 @@ from spctr.events import AgentDone, AgentTextDelta
 from spctr.interfaces.discord.config import DiscordConfig
 from spctr.interfaces.discord.config_source import DiscordConfigSource
 from spctr.interfaces.discord.interface import DiscordInterface
+from spctr.interfaces.discord.session_map import ChannelSession
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from discord_resume_support import _seed_resume_doubles  # noqa: E402
 
 PARENT_ID = 555
 THREAD_ID = 999
@@ -196,6 +203,7 @@ def _make_recording_agent() -> MagicMock:
     agent.history = []
     agent.session_id = "discord-test"
     agent.run_context = None
+    _seed_resume_doubles(agent)
     state: dict[str, Any] = {"ctx": None}
     seen: list[Any] = []
 
