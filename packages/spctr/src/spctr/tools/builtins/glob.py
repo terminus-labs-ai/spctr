@@ -30,7 +30,14 @@ class GlobTool:
         "relative to the search directory, sorted ascending. Use '**' for "
         "recursive matching across nested directories; '**' never follows "
         "symlinked directories. Results are capped at 1000 matches, with a "
-        "notice when the cap is reached."
+        "notice when the cap is reached. Unlike Python stdlib glob, "
+        "'**' diverges in four ways: a trailing '**' yields directories "
+        "only, so files at the root are excluded; the directory-slash "
+        "forms '**/' and '**/*/' match nothing; '**' matches hidden "
+        "directories; and a mid-pattern '**' also matches at the root, "
+        "so patterns like '**/<literal>' return root-level hits where "
+        "stdlib returns none (e.g. '**/*.txt' returns d.txt, '**/c' "
+        "returns a/b/c)."
     )
     input_schema = {
         "type": "object",
