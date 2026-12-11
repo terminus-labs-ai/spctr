@@ -81,6 +81,21 @@ agent:
     - name: file_write
       class_path: spctr.tools.builtins.file_write.FileWriteTool
 
+    # Output caps for the search tools. Same order as the built-in tools
+    # table in docs/CONFIG-REFERENCE.md. Both are registered by default;
+    # shown commented here so nothing changes at load.
+    # - name: grep
+    #   class_path: spctr.tools.builtins.grep.GrepTool
+    #   config:
+    #     max_line_length: 500        # truncate a matching line longer than this
+    #     max_matches: 100            # stop emitting after this many matching lines
+    #     # ignore_dirs: [venv, tmp]  # optional; merged with the built-in defaults
+
+    # - name: glob
+    #   class_path: spctr.tools.builtins.glob.GlobTool
+    #   config:
+    #     max_results: 1000           # stop emitting after this many matches
+
     # Uncomment to enable web search via a SearXNG instance
     # - name: web_search
     #   class_path: spctr.tools.builtins.web_search.WebSearchTool
