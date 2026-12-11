@@ -345,3 +345,207 @@ async def test_glob_default_max_results_is_positive_and_constructor_default(tmp_
     assert len(lines) < 5000
     notice = lines[-1].lower()
     assert "omitted" in notice
+
+
+# ---------------------------------------------------------------------------
+# Recursive "**" semantics pinned at head (bead spc-1169, option (a))
+#
+# The hand-rolled ** walk (spc-1163) diverges from stdlib glob in three
+# documented ways; this bead pins the CURRENT head behaviour and requires
+# GlobTool.description to state each divergence in prose.
+#
+# Fixture tree (AC1-r1 through AC5-r1 rows), built per-test under tmp_path:
+#   a/f.py  a/b/g.py  a/b/c/h.py  d.txt  dot/.hidden/i.py
+# ---------------------------------------------------------------------------
+
+def _build_five_path_tree(base) -> None:
+    for rel in ("a/f.py", "a/b/g.py", "a/b/c/h.py", "d.txt", "dot/.hidden/i.py"):
+        _write_file(base / rel)
+
+
+@pytest.mark.asyncio
+async def test_bare_double_star_returns_directories_only_head_semantics(tmp_path) -> None:
+    """AC1-r1: bare '**' pins the HEAD semantics — directories only.
+
+    Option (a) was chosen: the hand-rolled walk emits every directory below
+    the search root (including hidden ones) and no files; stdlib glob
+    would also return files at the root (d.txt, a/f.py). The docstring
+    names the chosen semantics; GlobTool.description must state this
+    divergence (AC4-r1).
+    """
+    from spctr.tools.builtins.glob import GlobTool
+
+    _build_five_path_tree(tmp_path)
+
+    tool = GlobTool()
+    result = await tool(pattern="**", path=str(tmp_path))
+
+    assert result.splitlines() == ["a", "a/b", "a/b/c", "dot", "dot/.hidden"]
+
+
+@pytest.mark.asyncio
+async def test_bare_double_star_on_empty_dir_returns_no_files_found(tmp_path) -> None:
+    """AC1-r2: bare '**' against an empty directory returns "No files found."."""
+    from spctr.tools.builtins.glob import GlobTool
+
+    tool = GlobTool()
+    result = await tool(pattern="**", path=str(tmp_path))
+
+    assert result == "No files found."
+
+
+@pytest.mark.asyncio
+async def test_trailing_slash_double_star_returns_no_files_found(tmp_path) -> None:
+    """AC2-r1: '**/' (head) matches nothing — "No files found.".
+
+    Stdlib glob returns the slash-terminated directory set; the head walk
+    emits nothing for the directory-slash form.
+    """
+    from spctr.tools.builtins.glob import GlobTool
+
+    _build_five_path_tree(tmp_path)
+
+    tool = GlobTool()
+    result = await tool(pattern="**/", path=str(tmp_path))
+
+    assert result == "No files found."
+
+
+@pytest.mark.asyncio
+async def test_trailing_slash_double_star_star_returns_no_files_found(tmp_path) -> None:
+    """AC2-r2: '**/*/' (head) matches nothing — "No files found."."""
+    from spctr.tools.builtins.glob import GlobTool
+
+    _build_five_path_tree(tmp_path)
+
+    tool = GlobTool()
+    result = await tool(pattern="**/*/", path=str(tmp_path))
+
+    assert result == "No files found."
+
+
+@pytest.mark.asyncio
+async def test_double_star_star_includes_hidden_dirs_head_semantics(tmp_path) -> None:
+    """AC3-r1: '**/*' matches hidden directories (head), unlike stdlib.
+
+    Stdlib excludes dot-prefixed names from *; the head walk includes
+    dot/.hidden and dot/.hidden/i.py in the result.
+    """
+    from spctr.tools.builtins.glob import GlobTool
+
+    _build_five_path_tree(tmp_path)
+
+    tool = GlobTool()
+    result = await tool(pattern="**/*", path=str(tmp_path))
+
+    assert result.splitlines() == [
+        "a",
+        "a/b",
+        "a/b/c",
+        "a/b/c/h.py",
+        "a/b/g.py",
+        "a/f.py",
+        "d.txt",
+        "dot",
+        "dot/.hidden",
+        "dot/.hidden/i.py",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_dot_double_star_py_matches_hidden_dir_head_semantics(tmp_path) -> None:
+    """AC3-r2: 'dot/**/*.py' matches dot/.hidden/i.py (head); stdlib matches nothing."""
+    from spctr.tools.builtins.glob import GlobTool
+
+    _build_five_path_tree(tmp_path)
+
+    tool = GlobTool()
+    result = await tool(pattern="dot/**/*.py", path=str(tmp_path))
+
+    assert result.splitlines() == ["dot/.hidden/i.py"]
+
+
+def test_description_states_every_stdlib_glob_divergence() -> None:
+    """AC4-r1: GlobTool.description states each remaining divergence in prose.
+
+    Option (a) keeps the head behaviour, so the description must let a model
+    read, in plain prose, all four divergences from stdlib glob on this
+    Python:
+      (i)   a trailing '**' yields directories only and excludes files at
+            the search root;
+      (ii)  the directory-slash forms '**/' and '**/*/' match nothing;
+      (iii) '**' matches hidden (dot-prefixed) directories;
+      (iv)  a mid-pattern '**' also matches at the root, so patterns like
+            '**/<literal>' (e.g. '**/d.txt' or '**/c') return root-level /
+            literal hits where stdlib recursive glob returns none.
+    Each divergence is checked by key terms (case-insensitive) so C is free
+    to phrase the prose. This test is expected RED until the description is
+    amended; it is the bead's discriminator.
+    """
+    from spctr.tools.builtins.glob import GlobTool
+
+    d = GlobTool.description.lower()
+
+    # (i) trailing '**' yields directories only; files at the search root
+    #     (d.txt, a/f.py) are excluded — stdlib would include them.
+    assert "trailing" in d, "description must call out the trailing '**' form"
+    assert "directories only" in d, (
+        "description must state trailing '**' yields directories only"
+    )
+    assert "root" in d, "description must name the search root"
+    assert "file" in d, (
+        "description must state files at the search root are excluded"
+    )
+
+    # (ii) the directory-slash forms match nothing.
+    assert "**/" in d, "description must name the '**/' form"
+    assert "**/*/" in d, "description must name the '**/*/' form"
+    no_words = ("no match", "no files", "nothing", "none")
+    assert any(w in d for w in no_words), (
+        "description must say the directory-slash forms match nothing"
+    )
+
+    # (iii) '**' matches hidden directories.
+    assert "hidden" in d, "description must state '**' matches hidden dirs"
+
+    # (iv) mid-pattern '**' matches at the root: '**/<literal>' returns
+    #     root-level hits (e.g. d.txt, c) where stdlib does not.
+    assert "literal" in d, (
+        "description must state '**/<literal>' patterns behave unlike "
+        "stdlib (mid-pattern '**' matches at the root)"
+    )
+    assert ("d.txt" in d or "root-level" in d), (
+        "description must illustrate the '**/<literal>' root-level "
+        "behaviour (e.g. '**/d.txt' -> d.txt)"
+    )
+    assert "stdlib" in d or "python's glob" in d or "python glob" in d, (
+        "description must name the reference it diverges from (stdlib glob)"
+    )
+
+
+@pytest.mark.asyncio
+async def test_parity_patterns_pin_head_outputs(tmp_path) -> None:
+    """AC5-r1: pin head outputs for the six parity-class patterns.
+
+    NOTE: the contract's premise "output identical to base stdlib glob"
+    is FALSE for two of the six: at base (plain glob.glob) '**/*.txt'
+    returned [] and '**/c' returned []; under option (a) the head values
+    (['d.txt'], ['a/b/c']) are pinned here instead, and both join AC4's
+    list of divergences the description must state.
+    """
+    from spctr.tools.builtins.glob import GlobTool
+
+    _build_five_path_tree(tmp_path)
+
+    tool = GlobTool()
+    expectations = {
+        "**/f.py": ["a/f.py"],
+        "**/*.txt": ["d.txt"],
+        "a/**/g.py": ["a/b/g.py"],
+        "**/b/*": ["a/b/c", "a/b/g.py"],
+        "**/c": ["a/b/c"],
+        "**/.hidden/*.py": ["dot/.hidden/i.py"],
+    }
+    for pattern, expected in expectations.items():
+        result = await tool(pattern=pattern, path=str(tmp_path))
+        assert result.splitlines() == expected, f"pattern {pattern!r}"
