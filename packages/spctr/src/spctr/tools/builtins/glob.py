@@ -25,12 +25,20 @@ class GlobTool:
     """
 
     name = "glob"
-    description = (
+    # Template for the model-facing description. __init__ formats it with
+    # the configured ``max_results`` and stores the result on the instance,
+    # so the cap statement stays true when a deployment overrides the
+    # limit via tool config. The registry reads ``description`` off the
+    # instance (``tool_instance.description`` in
+    # registry.register_from_class_path). The class attribute below keeps
+    # the prose readable with the default cap for class-level readers.
+    _DESCRIPTION_TEMPLATE = (
         "Find files matching a shell-style glob pattern. Returns paths "
         "relative to the search directory, sorted ascending. Use '**' for "
         "recursive matching across nested directories; '**' never follows "
-        "symlinked directories. Results are capped at 1000 matches, with a "
-        "notice when the cap is reached. Unlike Python stdlib glob, "
+        "symlinked directories. Results are capped at {max_results} "
+        "matches, with a notice when the cap is reached. Unlike Python "
+        "stdlib glob, "
         "'**' diverges in four ways: a trailing '**' yields directories "
         "only, so files at the root are excluded; the directory-slash "
         "forms '**/' and '**/*/' match nothing; '**' matches hidden "
@@ -39,6 +47,8 @@ class GlobTool:
         "stdlib returns none (e.g. '**/*.txt' returns d.txt, '**/c' "
         "returns a/b/c)."
     )
+    _DEFAULT_MAX_RESULTS = 1000
+    description = _DESCRIPTION_TEMPLATE.format(max_results=_DEFAULT_MAX_RESULTS)
     input_schema = {
         "type": "object",
         "properties": {
@@ -62,6 +72,7 @@ class GlobTool:
     ) -> None:
         self.floor = WorkspaceFloor(workspace_root)
         self.max_results = max_results
+        self.description = self._DESCRIPTION_TEMPLATE.format(max_results=max_results)
 
     async def __call__(self, pattern: str, path: str = ".") -> str:
         # "." means the workspace root under a floor, not the process cwd.

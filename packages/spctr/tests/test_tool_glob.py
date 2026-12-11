@@ -523,6 +523,34 @@ def test_description_states_every_stdlib_glob_divergence() -> None:
     )
 
 
+def test_description_states_the_configured_cap() -> None:
+    """spctr-20 AC1: the cap sentence interpolates the configured limit.
+
+    A deployment setting ``max_results: 100`` must not be shown a
+    description claiming a 1000-match cap. The description is built per
+    instance from the constructor value (the registry reads
+    ``tool_instance.description``), so:
+      - the default instance still states 1000;
+      - an overridden instance states its own limit, not 1000.
+    """
+    from spctr.tools.builtins.glob import GlobTool
+
+    default = GlobTool().description
+    assert "capped at 1000 matches" in default, (
+        "default instance must state the default 1000-match cap"
+    )
+
+    capped = GlobTool(max_results=100).description
+    assert "capped at 100 matches" in capped, (
+        "description must interpolate the configured max_results"
+    )
+    assert "1000" not in capped, (
+        "description must not keep the default figure when overridden"
+    )
+    # The divergence prose spc-1169 requires survives template formatting.
+    assert "stdlib" in capped and "trailing" in capped
+
+
 @pytest.mark.asyncio
 async def test_parity_patterns_pin_head_outputs(tmp_path) -> None:
     """AC5-r1: pin head outputs for the six parity-class patterns.
