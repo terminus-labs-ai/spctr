@@ -114,13 +114,6 @@ class TestSkipConditions:
         err = capsys.readouterr().err
         assert "systemd-run not found" in err
 
-    def test_skips_when_systemd_user_not_running(self, monkeypatch, capsys):
-        """AC2-r1: the "user systemd not reachable" skip is linux behaviour —
-        pin the platform so the test is the positive linux-side pin for that
-        notice (it must not be gated away with the non-linux silencing)."""
-        monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.delenv("SR2_SCOPE_UNIT", raising=False)
-
 
 class TestNonLinuxPlatform:
     """spctr-19 AC2: on non-linux hosts the scope step is silent.
@@ -214,6 +207,8 @@ class TestNonLinuxPlatform:
 
 class TestReExec:
     def test_execs_systemd_run_with_correct_args(self, monkeypatch):
+        # re-exec scope entry is linux-only (spctr-19 AC2): pin the platform.
+        monkeypatch.setattr(sys, "platform", "linux")
         monkeypatch.delenv("SR2_SCOPE_UNIT", raising=False)
         monkeypatch.delenv("INVOCATION_ID", raising=False)
         monkeypatch.delenv("SR2_NO_SCOPE", raising=False)
@@ -246,6 +241,8 @@ class TestReExec:
         assert cmd[cmd.index("--") + 1:] == fake_argv
 
     def test_sets_sr2_scope_unit_before_exec(self, monkeypatch):
+        # re-exec scope entry is linux-only (spctr-19 AC2): pin the platform.
+        monkeypatch.setattr(sys, "platform", "linux")
         monkeypatch.delenv("SR2_SCOPE_UNIT", raising=False)
         monkeypatch.delenv("INVOCATION_ID", raising=False)
         monkeypatch.delenv("SR2_NO_SCOPE", raising=False)
@@ -267,6 +264,8 @@ class TestReExec:
         assert env_snapshot.get("SR2_SCOPE_UNIT") == "spctr-42"
 
     def test_uses_session_id_in_unit_name(self, monkeypatch):
+        # re-exec scope entry is linux-only (spctr-19 AC2): pin the platform.
+        monkeypatch.setattr(sys, "platform", "linux")
         monkeypatch.delenv("SR2_SCOPE_UNIT", raising=False)
         monkeypatch.delenv("INVOCATION_ID", raising=False)
         monkeypatch.delenv("SR2_NO_SCOPE", raising=False)
@@ -410,6 +409,10 @@ class TestEntrypointIntegration:
             )
             shim.chmod(shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
+    @pytest.mark.skipif(
+        sys.platform != "linux",
+        reason="re-exec scope entry is linux-only (spctr-19 AC2)",
+    )
     def test_cli_main_reexecs_under_memory_capped_scope(self, tmp_path):
         capture_dir = tmp_path / "captures"
         capture_dir.mkdir()
