@@ -226,6 +226,72 @@ class TestDiscoverSkillsInDir:
         assert skills == []
         assert "does not exist" in caplog.text.lower()
 
+    def test_skillignore_demotes_frontmatterless_flat_md_to_debug(self, tmp_path: Path, caplog):
+        """AC3-r1: a .skillignore-listed flat .md logs at DEBUG, not WARNING.
+
+        The ignored file must still not be registered — only the severity
+        changes.  An unlisted frontmatter-less .md in the same directory
+        keeps today's WARNING.
+        """
+        (tmp_path / "CONVENTIONS.md").write_text(
+            "# Shared project conventions\n\nNot a skill by design.\n"
+        )
+        (tmp_path / "noisy.md").write_text("# Scratch notes\n\nNot a skill.\n")
+        (tmp_path / ".skillignore").write_text(
+            "CONVENTIONS.md\n"
+        )
+
+        with caplog.at_level(logging.DEBUG, logger="spctr.skills.core"):
+            skills = discover_skills_in_dir(tmp_path)
+
+        assert skills == []
+        assert "CONVENTIONS" not in {s.name for s in skills}
+        warnings = [
+            r for r in caplog.records if r.levelno == logging.WARNING
+        ]
+        assert not any("CONVENTIONS.md" in r.getMessage() for r in warnings)
+        assert any("noisy.md" in r.getMessage() for r in warnings)
+        debugs = [
+            r for r in caplog.records if r.levelno == logging.DEBUG
+        ]
+        assert any("CONVENTIONS.md" in r.getMessage() for r in debugs)
+
+    def test_skillignore_with_comments_and_blank_lines(self, tmp_path: Path, caplog):
+        """Contract: # comments and blank lines are ignored; exact filenames only."""
+        (tmp_path / "CONVENTIONS.md").write_text("Shared docs.\n")
+        (tmp_path / "other-doc.md").write_text("More shared docs.\n")
+        (tmp_path / ".skillignore").write_text(
+            "# shared root docs are not skills\n"
+            "CONVENTIONS.md\n"
+            "\n"
+            "  \n"
+        )
+
+        with caplog.at_level(logging.DEBUG, logger="spctr.skills.core"):
+            skills = discover_skills_in_dir(tmp_path)
+
+        assert skills == []
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert not any("CONVENTIONS.md" in r.getMessage() for r in warnings)
+        assert any("other-doc.md" in r.getMessage() for r in warnings)
+
+    def test_missing_skillignore_keeps_warning(self, tmp_path: Path, caplog):
+        """AC3-r2: without a .skillignore the frontmatter-less flat .md
+        still logs at WARNING and is skipped (unchanged default)."""
+        (tmp_path / "CONVENTIONS.md").write_text(
+            "# Shared project conventions\n\nNot a skill by design.\n"
+        )
+
+        with caplog.at_level(logging.WARNING, logger="spctr.skills.core"):
+            skills = discover_skills_in_dir(tmp_path)
+
+        assert skills == []
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(
+            "CONVENTIONS.md" in r.getMessage() and "No frontmatter" in r.getMessage()
+            for r in warnings
+        )
+
     def test_only_globs_md_files(self, tmp_path: Path):
         """Only *.md files are discovered; other extensions are ignored."""
         (tmp_path / "skill.md").write_text(_SKILL_MINIMAL)

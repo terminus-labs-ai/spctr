@@ -99,6 +99,9 @@ class TestSkipConditions:
             mock_exec.assert_not_called()
 
     def test_skips_when_systemd_run_unavailable(self, monkeypatch, capsys):
+        # Linux-only behaviour: the "systemd-run not found" notice is
+        # emitted only on linux (spctr-19 AC2), so pin the platform.
+        monkeypatch.setattr(sys, "platform", "linux")
         monkeypatch.delenv("SR2_SCOPE_UNIT", raising=False)
         monkeypatch.delenv("INVOCATION_ID", raising=False)
         monkeypatch.delenv("SR2_NO_SCOPE", raising=False)
@@ -110,6 +113,78 @@ class TestSkipConditions:
             mock_exec.assert_not_called()
         err = capsys.readouterr().err
         assert "systemd-run not found" in err
+
+
+class TestNonLinuxPlatform:
+    """spctr-19 AC2: on non-linux hosts the scope step is silent.
+
+    A macOS launch has no systemd at all, so the notice is noise.  The
+    function must return before even probing for ``systemd-run``.
+    """
+
+    def test_no_notice_on_darwin_without_systemd_run(self, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.delenv("SR2_SCOPE_UNIT", raising=False)
+        monkeypatch.delenv("INVOCATION_ID", raising=False)
+        monkeypatch.delenv("SR2_NO_SCOPE", raising=False)
+        with (
+            patch(
+                "spctr.scoping._systemd_run_available",
+                return_value=False,
+            ) as probe,
+            patch("spctr.scoping.os.execvp") as mock_exec,
+        ):
+            result = maybe_enter_scope([])
+            mock_exec.assert_not_called()
+        assert result is None
+        assert capsys.readouterr().err == ""
+        # "Without probing" per AC2: the darwin path must not even look.
+        assert not probe.called
+
+    def test_no_notice_on_windows(self, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.delenv("SR2_SCOPE_UNIT", raising=False)
+        monkeypatch.delenv("INVOCATION_ID", raising=False)
+        monkeypatch.delenv("SR2_NO_SCOPE", raising=False)
+        with (
+            patch("spctr.scoping._systemd_run_available", return_value=False),
+            patch("spctr.scoping.os.execvp") as mock_exec,
+        ):
+            result = maybe_enter_scope([])
+            mock_exec.assert_not_called()
+        assert result is None
+        assert capsys.readouterr().err == ""
+
+    def test_linux_without_systemd_run_still_notices(self, monkeypatch, capsys):
+        """AC2-r2: on linux with no systemd-run the existing notice stays."""
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.delenv("SR2_SCOPE_UNIT", raising=False)
+        monkeypatch.delenv("INVOCATION_ID", raising=False)
+        monkeypatch.delenv("SR2_NO_SCOPE", raising=False)
+        with (
+            patch("spctr.scoping._systemd_run_available", return_value=False),
+            patch("spctr.scoping.os.execvp") as mock_exec,
+        ):
+            result = maybe_enter_scope([])
+            mock_exec.assert_not_called()
+        assert result is None
+        err = capsys.readouterr().err
+        assert "systemd-run not found" in err
+
+    def test_non_linux_with_systemd_run_present_stays_silent(self, monkeypatch, capsys):
+        """Even a linux-lookalike with systemd-run must not re-exec off-linux."""
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.delenv("SR2_SCOPE_UNIT", raising=False)
+        monkeypatch.delenv("INVOCATION_ID", raising=False)
+        monkeypatch.delenv("SR2_NO_SCOPE", raising=False)
+        with (
+            patch("spctr.scoping._systemd_run_available", return_value=True),
+            patch("spctr.scoping._systemd_user_running", return_value=True),
+            patch("spctr.scoping.os.execvp") as mock_exec,
+        ):
+            maybe_enter_scope(["config.yaml"])
+        mock_exec.assert_not_called()
+        assert capsys.readouterr().err == ""
 
     def test_skips_when_systemd_user_not_running(self, monkeypatch, capsys):
         monkeypatch.delenv("SR2_SCOPE_UNIT", raising=False)
