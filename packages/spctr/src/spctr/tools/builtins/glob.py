@@ -30,8 +30,12 @@ class GlobTool:
     # so the cap statement stays true when a deployment overrides the
     # limit via tool config. The registry reads ``description`` off the
     # instance (``tool_instance.description`` in
-    # registry.register_from_class_path). The class attribute below keeps
-    # the prose readable with the default cap for class-level readers.
+    # registry.register_from_class_path). The class attribute below formats
+    # the default constant so class-level readers see the default cap.
+    # ``_DEFAULT_MAX_RESULTS`` is the single source of truth for the cap:
+    # the class attribute, the ``__init__`` default and the helper call
+    # all derive from it, so the model-facing cap prose and the runtime
+    # cap cannot drift.
     _DESCRIPTION_TEMPLATE = (
         "Find files matching a shell-style glob pattern. Returns paths "
         "relative to the search directory, sorted ascending. Use '**' for "
@@ -68,7 +72,7 @@ class GlobTool:
     def __init__(
         self,
         workspace_root: str | None = None,
-        max_results: int = 1000,
+        max_results: int = _DEFAULT_MAX_RESULTS,
     ) -> None:
         self.floor = WorkspaceFloor(workspace_root)
         self.max_results = max_results
@@ -91,8 +95,8 @@ class GlobTool:
 def _glob_search(
     pattern: str,
     path: str,
-    floor: WorkspaceFloor | None = None,
-    max_results: int = 1000,
+    floor: WorkspaceFloor | None,
+    max_results: int,
 ) -> str:
     matches, total = _glob_matches(pattern, path, max_results)
     if floor is not None and floor.enforced:

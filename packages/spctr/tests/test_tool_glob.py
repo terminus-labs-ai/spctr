@@ -523,6 +523,31 @@ def test_description_states_every_stdlib_glob_divergence() -> None:
     )
 
 
+def test_max_results_literal_single_source() -> None:
+    """AC1-r3: ``_DEFAULT_MAX_RESULTS`` is the only 1000 literal in glob.py.
+
+    The ``__init__`` default must read the constant verbatim, and no
+    ``max_results: int = <digit>`` signature may survive — so a future
+    literal re-introduction fails this test.
+    """
+    import re
+
+    from spctr.tools.builtins import glob as glob_mod
+
+    source = open(glob_mod.__file__, encoding="utf-8").read()
+    lines = [line.strip() for line in source.splitlines()]
+
+    # The signature line ends with a comma (multi-line signature), so
+    # compare after stripping it.
+    assert any(
+        line.rstrip(",").strip() == "max_results: int = _DEFAULT_MAX_RESULTS"
+        for line in lines
+    ), "__init__ default must derive from the _DEFAULT_MAX_RESULTS constant"
+    assert not any(re.match(r"max_results: int = \d+", line) for line in lines), (
+        "no max_results signature may keep an independent literal default"
+    )
+
+
 def test_description_states_the_configured_cap() -> None:
     """spctr-20 AC1: the cap sentence interpolates the configured limit.
 
