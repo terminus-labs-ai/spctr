@@ -132,6 +132,7 @@ def get_sr2_conventions_skill() -> Skill:
         version="0.1.0",
         content=SR2_CONVENTIONS_CONTENT,
         tags=["sr2", "conventions", "pipeline", "planning"],
+        is_builtin=True,
     )
 
 
@@ -379,6 +380,7 @@ def get_solid_review_skill() -> Skill:
         version="0.1.0",
         content=SOLID_REVIEW_CONTENT,
         tags=["review", "solid", "dry", "architecture", "audit"],
+        is_builtin=True,
     )
 
 

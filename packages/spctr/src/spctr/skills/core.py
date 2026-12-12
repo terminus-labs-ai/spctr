@@ -32,6 +32,9 @@ class Skill:
         version: Semantic version string (e.g., "0.1.0").
         content: The full text content injected when the skill is loaded.
         tags: Keywords for filtering/categorization (immutable tuple).
+        is_builtin: True only for skills shipped by ``skills/builtin.py``.
+            Lets the registry tell a designed builtin override apart from an
+            accidental collision when picking the log severity.
     """
 
     name: str
@@ -39,6 +42,7 @@ class Skill:
     version: str = "0.1.0"
     content: str = ""
     tags: tuple[str, ...] = field(default_factory=tuple)
+    is_builtin: bool = False
 
     def __post_init__(self) -> None:
         # Enforce true immutability: convert mutable sequences to tuple.
@@ -121,7 +125,12 @@ class SkillRegistry:
             ValueError: If a skill with this name is already registered.
         """
         if skill.name in self._skills:
-            logger.warning(
+            existing = self._skills[skill.name]
+            # Overriding a builtin is the designed tiering (a vault skill
+            # deliberately superseding ``builtin.DEFAULT_SKILLS``), so it is
+            # informational; anything else is a real collision.
+            logger.log(
+                logging.INFO if existing.is_builtin else logging.WARNING,
                 "Skill '%s' already registered — overwriting",
                 skill.name,
             )
@@ -406,6 +415,27 @@ def _parse_skill_frontmatter(
     )
 
 
+def _read_skillignore(dir_path: Path) -> set[str]:
+    """Return the filenames a directory's ``.skillignore`` marks as non-skills.
+
+    One exact filename per line; ``#`` comments and blank lines are ignored.
+    A missing or unreadable file yields an empty set.  ``.skillignore`` is
+    never itself a ``.md`` candidate, so it is never in the returned set's
+    reach.
+    """
+    try:
+        text = (dir_path / ".skillignore").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return set()
+    ignored: set[str] = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        ignored.add(line)
+    return ignored
+
+
 def discover_skills_in_dir(
     dir_path: str | Path,
     env: dict[str, str] | None = None,
@@ -467,6 +497,11 @@ def discover_skills_in_dir(
 
     skills: list[Skill] = []
 
+    # Shared root docs (e.g. skills/CONVENTIONS.md) are referenced by path
+    # from agents-root and are not skills by design; a per-directory
+    # .skillignore names them so their refusal is a note, not a warning.
+    ignored_names = _read_skillignore(resolved)
+
     # (file, fallback_name). A fallback name is what makes frontmatter
     # optional, so only the bundled form carries one.
     candidates: list[tuple[Path, str | None]] = [
@@ -477,6 +512,12 @@ def discover_skills_in_dir(
     ]
 
     for md_file, fallback_name in candidates:
+        if fallback_name is None and md_file.name in ignored_names:
+            logger.debug(
+                "Ignoring %s via .skillignore — not a skill",
+                md_file,
+            )
+            continue
         try:
             text = md_file.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:

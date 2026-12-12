@@ -9,7 +9,9 @@ Skip conditions (the process continues unsoped):
 - ``SR2_SCOPE_UNIT`` is set — gmap or workflow dispatch already scoped us.
 - ``INVOCATION_ID`` is set — running as a systemd service (e.g. sr2-discord@*).
 - ``SR2_NO_SCOPE=1`` — explicit opt-out for debugging or constrained environments.
-- ``systemd-run`` is not on PATH — print a warning and continue.
+- ``sys.platform`` is not ``linux`` — return silently before probing; a host
+  without systemd (e.g. every macOS launch) gets no notice.
+- ``systemd-run`` is not on PATH — print a warning and continue (linux only).
 
 Configuration via environment:
 - ``SR2_SCOPE_MEMORY_MAX``: memory limit, default ``6G``.
@@ -98,6 +100,10 @@ def maybe_enter_scope(argv: list[str]) -> None:
     if _is_systemd_service():
         return
     if _opt_out():
+        return
+    # systemd is a linux facility; hosts on any other platform have no
+    # systemd-run to find, so stay silent rather than notice the obvious.
+    if sys.platform != "linux":
         return
     if not _systemd_run_available():
         print(
