@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from sr2.protocols.llm import LLMCallable
 
 from sr2.config.models import ToolLoopLimitError
-from sr2.models import Message, TextBlock, ToolResultBlock, ToolUseBlock
+from sr2.models import ContentBlock, Message, TextBlock, ToolResultBlock, ToolUseBlock
 from sr2.orchestrator import SR2
 from sr2.pipeline.events import Event, EventPhase
 from sr2.pipeline.token_counting import CharacterTokenCounter
@@ -439,8 +439,17 @@ class Session:
                     with suppress(asyncio.CancelledError):
                         await task
 
-    async def stream_message(self, text: str) -> AsyncIterator[AgentEvent]:
-        """Stream agent events for a user message, logging turn boundaries."""
+    async def stream_message(
+        self, text: str, images: list[ContentBlock] | None = None
+    ) -> AsyncIterator[AgentEvent]:
+        """Stream agent events for a user message, logging turn boundaries.
+
+        ``images`` (spctr-22, spec FR 8) are extra content blocks —
+        ``ImageBlock``s of this turn's attachments — appended to the user
+        Message after the text block, so the outgoing request carries them
+        as image parts. They never enter the turn-start log: the logged
+        input stays the text.
+        """
         self._log_event("turn.start", {"input": text})
         self._turns_in_flight += 1
         # spc-137: name this session for tools launched during the turn (the
@@ -458,7 +467,7 @@ class Session:
             started = time.monotonic()
             tool_calls = 0
             try:
-                async for ev in self._stream_turn(text):
+                async for ev in self._stream_turn(text, images):
                     if isinstance(ev, AgentDone):
                         tool_calls = ev.tool_calls_executed
                     yield ev
@@ -485,7 +494,9 @@ class Session:
             if self._close_requested and self._turns_in_flight == 0:
                 self._close_log_now()
 
-    async def _stream_turn(self, text: str) -> AsyncIterator[AgentEvent]:
+    async def _stream_turn(
+        self, text: str, images: list[ContentBlock] | None = None
+    ) -> AsyncIterator[AgentEvent]:
         """Stream agent events for a user message, serialized by _lock."""
         async with self._lock:
             self._refresh_sr2_if_stale()
@@ -496,7 +507,13 @@ class Session:
                 notice = self._restore_failed_notice
                 self._restore_failed_notice = None
                 yield AgentTextDelta(text=notice + "\n\n")
-            self.history.append(Message(role="user", content=[TextBlock(text=text)]))
+            # spctr-22 (FR 8): the current turn's user Message carries the
+            # image blocks alongside the text, so the request's final user
+            # message holds text + image parts, not a text-only claim.
+            user_content: list[ContentBlock] = [TextBlock(text=text)]
+            if images:
+                user_content.extend(images)
+            self.history.append(Message(role="user", content=user_content))
 
             prior = self.history[:-1]
             increment = self.history[-1].content
@@ -564,11 +581,13 @@ class Session:
             )
             yield AgentDone(tool_calls_executed=total_tool_calls)
 
-    async def handle_user_message(self, text: str) -> TurnResult:
+    async def handle_user_message(
+        self, text: str, images: list[ContentBlock] | None = None
+    ) -> TurnResult:
         """Process a user message and return a TurnResult."""
         text_parts: list[str] = []
         total = 0
-        async for ev in self.stream_message(text):
+        async for ev in self.stream_message(text, images):
             if isinstance(ev, AgentTextDelta):
                 text_parts.append(ev.text)
             elif isinstance(ev, AgentDone):

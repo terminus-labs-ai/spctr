@@ -749,16 +749,16 @@ class DiscordInterface:
       refs = await self._download_attachments(message)
       images = self._vision_image_blocks(refs)
       if refs:
-        image_count = sum(
-          1
-          for ref in refs
-          if ref.path is not None and is_image_content_type(ref.content_type)
-        )
+        # spctr-22 (FR 10): the block renders from what preparation
+        # actually produced — the vision claim appears solely when the
+        # request will carry the matching image parts (the count of the
+        # blocks built). A load failure leaves no blocks and no claim: the
+        # increment-1 path listing (AC 9-r2).
         block = attachment_prompt_block(
           refs,
           header=self.config.attachments_header,
           vision=self._active_model_vision(),
-          image_count=image_count,
+          image_count=len(images),
         )
         content = f"{content}\n\n{block}" if content else block
 
@@ -908,12 +908,19 @@ class DiscordInterface:
     """ImageBlocks for saved image attachments when the model has vision.
 
     Empty when vision is off (the spc-1143 text-only behavior) or when no
-    saved attachment is an image. Never raises: load failures are skipped
-    inside :func:`image_blocks_for`.
+    saved attachment is an image. Individual load failures are skipped
+    inside :func:`image_blocks_for`; spctr-22 (FR 10) additionally guards
+    the call itself — if building the parts raises, the turn proceeds with
+    no images (the attachments block falls back to the path listing) and
+    without the vision claim.
     """
     if not self._active_model_vision():
       return []
-    return image_blocks_for(refs)
+    try:
+      return image_blocks_for(refs)
+    except Exception as exc:
+      logger.warning("Vision image parts unavailable this turn: %s", exc)
+      return []
 
   def _command_context(self, channel_id: int) -> CommandContext:
     """Build a CommandContext, enriched with live model info when available.
@@ -1300,7 +1307,7 @@ class DiscordInterface:
         # Drive the agent and render stream events to Discord
         try:
           response_parts, stream_error = await self._drive_agent_stream(
-            content, channel_id, thinking_id
+            content, channel_id, thinking_id, images
           )
         finally:
           # The facade switches to another channel as soon as the lock
@@ -1353,6 +1360,7 @@ class DiscordInterface:
     content: str,
     channel_id: int,
     thinking_id: int | None,
+    images: list[Any] | None = None,
   ) -> tuple[list[str], Exception | None]:
     """Drive the agent's message stream and render events to Discord.
 
@@ -1364,6 +1372,8 @@ class DiscordInterface:
         content: The user's message text.
         channel_id: Discord channel ID.
         thinking_id: ID of the thinking placeholder message.
+        images: ImageBlocks riding this turn as vision content
+            (spctr-22, FR 8); None or empty for text-only turns.
 
     Returns:
         Tuple of (collected response text parts, error or None).
@@ -1375,7 +1385,7 @@ class DiscordInterface:
     loop = asyncio.get_event_loop()
 
     try:
-      async for event in self._agent.stream_message(content):
+      async for event in self._agent.stream_message(content, images):
         if isinstance(event, AgentTextDelta):
           response_parts.append(event.text)
           self._maybe_edit_stream(
