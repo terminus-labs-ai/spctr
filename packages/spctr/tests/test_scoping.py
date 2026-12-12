@@ -114,6 +114,13 @@ class TestSkipConditions:
         err = capsys.readouterr().err
         assert "systemd-run not found" in err
 
+    def test_skips_when_systemd_user_not_running(self, monkeypatch, capsys):
+        """AC2-r1: the "user systemd not reachable" skip is linux behaviour —
+        pin the platform so the test is the positive linux-side pin for that
+        notice (it must not be gated away with the non-linux silencing)."""
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.delenv("SR2_SCOPE_UNIT", raising=False)
+
 
 class TestNonLinuxPlatform:
     """spctr-19 AC2: on non-linux hosts the scope step is silent.
@@ -171,6 +178,24 @@ class TestNonLinuxPlatform:
         err = capsys.readouterr().err
         assert "systemd-run not found" in err
 
+    def test_skips_when_systemd_user_not_running(self, monkeypatch, capsys):
+        """AC2-r1: the "user systemd not reachable" skip is linux behaviour —
+        pin the platform so this test is the positive linux-side pin for that
+        notice (it must not be gated away with the non-linux silencing)."""
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.delenv("SR2_SCOPE_UNIT", raising=False)
+        monkeypatch.delenv("INVOCATION_ID", raising=False)
+        monkeypatch.delenv("SR2_NO_SCOPE", raising=False)
+        with (
+            patch("spctr.scoping._systemd_run_available", return_value=True),
+            patch("spctr.scoping._systemd_user_running", return_value=False),
+            patch("spctr.scoping.os.execvp") as mock_exec,
+        ):
+            maybe_enter_scope(["config.yaml"])
+            mock_exec.assert_not_called()
+        err = capsys.readouterr().err
+        assert "not reachable" in err
+
     def test_non_linux_with_systemd_run_present_stays_silent(self, monkeypatch, capsys):
         """Even a linux-lookalike with systemd-run must not re-exec off-linux."""
         monkeypatch.setattr(sys, "platform", "darwin")
@@ -185,20 +210,6 @@ class TestNonLinuxPlatform:
             maybe_enter_scope(["config.yaml"])
         mock_exec.assert_not_called()
         assert capsys.readouterr().err == ""
-
-    def test_skips_when_systemd_user_not_running(self, monkeypatch, capsys):
-        monkeypatch.delenv("SR2_SCOPE_UNIT", raising=False)
-        monkeypatch.delenv("INVOCATION_ID", raising=False)
-        monkeypatch.delenv("SR2_NO_SCOPE", raising=False)
-        with (
-            patch("spctr.scoping._systemd_run_available", return_value=True),
-            patch("spctr.scoping._systemd_user_running", return_value=False),
-            patch("spctr.scoping.os.execvp") as mock_exec,
-        ):
-            maybe_enter_scope(["config.yaml"])
-            mock_exec.assert_not_called()
-        err = capsys.readouterr().err
-        assert "not reachable" in err
 
 
 class TestReExec:
