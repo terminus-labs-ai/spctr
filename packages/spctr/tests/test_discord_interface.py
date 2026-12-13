@@ -52,7 +52,9 @@ def _make_mock_agent(events: list | None = None) -> MagicMock:
     if events is None:
         events = [AgentTextDelta(text="Hello!"), AgentDone(tool_calls_executed=0)]
 
-    async def _stream(text: str) -> Any:
+    # spctr-22: the interface passes this turn's image blocks to
+    # stream_message; the double accepts them and ignores them.
+    async def _stream(text: str, images: list[Any] | None = None) -> Any:
         for ev in events:
             yield ev
 
@@ -413,7 +415,7 @@ async def test_long_response_chunked() -> None:
 @pytest.mark.asyncio
 async def test_agent_error_handled_gracefully() -> None:
     """Agent errors don't crash the interface; error message is sent."""
-    async def _failing_stream(text: str) -> Any:
+    async def _failing_stream(text: str, images: list[Any] | None = None) -> Any:
         yield AgentTextDelta(text="partial")
         raise RuntimeError("LLM is down")
 
@@ -1171,7 +1173,7 @@ async def test_stop_cancels_active_run_and_finalizes_partial() -> None:
     channel = 12345
     first_delta = asyncio.Event()
 
-    async def _blocking_stream(text: str):
+    async def _blocking_stream(text: str, images: list[Any] | None = None):
         yield AgentTextDelta(text="partial answer")
         first_delta.set()
         await asyncio.Event().wait()  # block until cancelled
@@ -1349,7 +1351,7 @@ def _make_capturing_agent() -> tuple[MagicMock, list[str]]:
     agent.session_id = "discord-attach-test"
     captured: list[str] = []
 
-    async def _stream(text: str) -> Any:
+    async def _stream(text: str, images: list[Any] | None = None) -> Any:
         captured.append(text)
         yield AgentTextDelta(text="ok")
         yield AgentDone(tool_calls_executed=0)
@@ -2058,12 +2060,13 @@ def _image_attachment(
     filename: str = "pose0.85_00065_.png",
     size: int = 141_312,
     content_type: str = "image/png",
+    url: str = "https://cdn.invalid/att/0",
 ) -> MagicMock:
     return _make_attachment(
         filename=filename,
         size=size,
         content_type=content_type,
-        url="https://cdn.discordapp.com/attachments/1/pose.png",
+        url=url,
     )
 
 
@@ -2217,3 +2220,289 @@ def test_start_schedules_guard_trips_logs_warning(caplog) -> None:
     assert len(warnings) == 1
     assert interface._schedules_engine is None
     assert interface._schedules_start_task is None
+
+
+# ---------------------------------------------------------------------------
+# spctr-22 (FR 8–10): the handoff end-to-end, proven against the REAL
+# Session → SR2 → pipeline stack and a capturing fake model backend. The
+# rows below are the case table's Discord-level halves: AC7-r1, AC7-r2,
+# AC9-r1, AC9-r2. The request is captured as the model boundary sees it;
+# its wire form is rendered by sr2's shipped ImageBlock converter
+# (LiteLLMCallable._build_messages, called through its module-level
+# entry point so this stays reading code, not exercising it).
+# ---------------------------------------------------------------------------
+
+import copy as _copy  # noqa: E402
+from pathlib import Path as _Path  # noqa: E402
+
+from sr2.config.models import PipelineConfig  # noqa: E402
+from sr2.integrations.litellm import LiteLLMCallable as _LiteLLM  # noqa: E402
+from sr2.models import Message as _SrMessage  # noqa: E402
+from sr2.models import TextBlock as _SrText  # noqa: E402
+from sr2.models import TokenUsage as _SrUsage  # noqa: E402
+from sr2.protocols.llm import (  # noqa: E402
+    CompletionRequest as _CompletionRequest,
+    CompletionResponse as _CompletionResponse,
+    StreamEvent as _StreamEvent,
+)
+
+from spctr.agent import Agent as _Agent
+from spctr.session import Session as _RealSession  # noqa: E402
+from spctr.tools.registry import ToolRegistry as _ToolRegistry  # noqa: E402
+
+# Distinctive stand-ins for PNG bytes: each sentinel's base64 may appear
+# only inside an image_url part, never inside any text part.
+VIMG_1 = b"VIMG22A-fixture-png-bytes-one"
+VIMG_2 = b"VIMG22B-fixture-png-bytes-two"
+
+
+def _vdata(image: bytes) -> str:
+    return _b64.b64encode(image).decode("ascii")
+
+
+def _vuri(image: bytes) -> str:
+    return f"data:image/png;base64,{_vdata(image)}"
+
+
+class _VisionCapturingLLM:
+    """LLMCallable double recording each request handed to ``stream``.
+
+    ``model`` mirrors the shipped handle's attribute (the
+    ``test_resume_discord.FakeLLM`` shape); ``model_config`` stays None —
+    Session._build_sr2 only probes it when ``retarget`` exists.
+    """
+
+    model = "test-vision"
+
+    def __init__(self) -> None:
+        self.requests: list[Any] = []
+
+    @property
+    def model_config(self) -> None:
+        # Session._build_sr2 probes retarget/model_config on the handle;
+        # this fixture handle is stable and has neither.
+        return None
+
+    async def complete(self, request: Any) -> Any:
+        self.requests.append(request)
+        return _CompletionResponse(
+            id="r",
+            content=[_SrText(text="ok")],
+            stop_reason="end_turn",
+            usage=_SrUsage(),
+        )
+
+    async def stream(self, request: Any):
+        self.requests.append(request)
+        yield _StreamEvent(type="text", text="ok")
+        yield _StreamEvent(type="end")
+
+
+def _vision_spctr_config(inbox: str, active_vision: bool) -> SpctrConfig:
+    return SpctrConfig(
+        agent=AgentConfig(name="s22-d"),
+        models={
+            "default": ModelConfig(
+                model="test-vision", base_url="http://test:1", vision=active_vision
+            )
+        },
+        pipeline=PipelineConfig.model_validate(
+            {
+                "layers": [
+                    {
+                        "name": "conversation",
+                        "target": "messages",
+                        "resolvers": [{"type": "session"}, {"type": "input"}],
+                    }
+                ]
+            }
+        ),
+        discord=DiscordConfig(token="t", inbox_dir=inbox),
+    )
+
+
+def _vision_interface_and_agent(tmp_path, active_vision: bool = True):
+    """Interface wired to a REAL Session-backed agent and a capturing LLM.
+
+    Config view and agent share one SpctrConfig snapshot, so the
+    interface's vision flag and the agent's model come from the same
+    fixture config. The agent is the shipped ``Agent`` facade over the
+    real ``Runtime``/``Session``/``SR2`` stack; the LLM handle alone is
+    the fake — patched in at the documented seam (``LiveLLM``'s
+    ``LiteLLMCallable``, test_reminders_reload.py:90) so the real handle
+    is never constructed and no network exists. Downloads run for real
+    into tmp_path; the caller scripts aiohttp.
+
+    Call ``interface._stop_inplace_for_test()`` when done: it only
+    unwinds the instance state this fixture leaves behind (a live agent
+    holding the fake handle), touching no shared state.
+    """
+    source = SpctrConfigSource.static(
+        _vision_spctr_config(str(tmp_path / "inbox"), active_vision)
+    )
+    llm = _VisionCapturingLLM()
+    with patch("spctr.live_llm.LiteLLMCallable", return_value=llm):
+        real_agent = _Agent(config=source.current, session_id="s22-discord")
+    interface = DiscordInterface(config_source=DiscordConfigView(source))
+    interface._agent = real_agent
+    interface._adapter = _make_mock_adapter()
+
+    def _stop_inplace() -> None:
+        real_agent._session.close()
+
+    interface._stop_inplace_for_test = _stop_inplace
+    return interface, llm
+
+
+_VISION_WIRE = _LiteLLM(model="openai/test-fixture")
+
+
+def _vision_wire_parts(request: Any) -> list[tuple[str, list[Any]]]:
+    """Wire roles + part lists of a captured request's rendering."""
+    return [
+        (
+            m["role"],
+            m["content"] if isinstance(m["content"], list) else [m["content"]],
+        )
+        for m in _VISION_WIRE._build_messages(_copy.deepcopy(request))
+    ]
+
+
+def _assert_no_base64_in_text(wire: list[tuple[str, list[Any]]], *images: bytes) -> None:
+    for _role, parts in wire:
+        for part in parts:
+            if isinstance(part, dict) and part.get("type") == "text":
+                for image in images:
+                    assert _vdata(image) not in part["text"]
+
+
+@pytest.mark.asyncio
+async def test_vision_turn_request_carries_text_and_image_url_parts(
+    tmp_path, scripted_session
+) -> None:
+    """AC7-r1: one PNG attachment → the request's final user message is a
+    text part (the prompt block) plus an image_url part with the saved
+    file's data URI."""
+    interface, llm = _vision_interface_and_agent(tmp_path)
+    url = _sentinel_urls(1)[0]
+    scripted_session.bodies = {url: VIMG_1}
+
+    await interface._process_message(
+        _make_message_with_attachments("what is this?", [_image_attachment(url=url)])
+    )
+
+    assert len(llm.requests) == 1
+    request = llm.requests[0]
+    final = request.messages[-1]
+    assert final.role == "user"
+    assert [b.type for b in final.content] == ["text", "image"]
+    assert final.content[1].data == _vdata(VIMG_1)
+
+    # Wire form: text part + image_url data URI, and the base64 appears
+    # in no text part anywhere on the wire.
+    wire = _vision_wire_parts(request)
+    assert wire[-1][0] == "user"
+    assert wire[-1][1][0]["type"] == "text"
+    assert wire[-1][1][1] == {"type": "image_url", "image_url": {"url": _vuri(VIMG_1)}}
+    _assert_no_base64_in_text(wire, VIMG_1)
+
+
+@pytest.mark.asyncio
+async def test_two_image_attachments_produce_two_parts_in_order(
+    tmp_path, scripted_session
+) -> None:
+    """AC7-r2: two image attachments → two image_url parts, one per saved
+    file, in attachment order (first saved file first)."""
+    interface, llm = _vision_interface_and_agent(tmp_path)
+    url1, url2 = _sentinel_urls(2)
+    scripted_session.bodies = {url1: VIMG_1, url2: VIMG_2}
+
+    await interface._process_message(
+        _make_message_with_attachments(
+          "compare these",
+          [
+            _image_attachment(filename="one.png", url=url1),
+            _image_attachment(filename="two.png", url=url2),
+          ],
+        )
+    )
+
+    assert len(llm.requests) == 1
+    final = llm.requests[0].messages[-1]
+    assert [b.type for b in final.content] == ["text", "image", "image"]
+    assert final.content[1].data == _vdata(VIMG_1)
+    assert final.content[2].data == _vdata(VIMG_2)
+
+    wire = _vision_wire_parts(llm.requests[0])
+    assert wire[-1][1][1]["image_url"]["url"] == _vuri(VIMG_1)
+    assert wire[-1][1][2]["image_url"]["url"] == _vuri(VIMG_2)
+    _assert_no_base64_in_text(wire, VIMG_1, VIMG_2)
+
+
+@pytest.mark.asyncio
+async def test_vision_claim_and_image_parts_arrive_together(
+    tmp_path, scripted_session
+) -> None:
+    """AC9-r1: when injection succeeds, the prompt block carries the vision
+    claim AND the same request carries the matching image_url part."""
+    interface, llm = _vision_interface_and_agent(tmp_path)
+    url = _sentinel_urls(1)[0]
+    scripted_session.bodies = {url: VIMG_1}
+
+    await interface._process_message(
+        _make_message_with_attachments("look", [_image_attachment(url=url)])
+    )
+
+    assert len(llm.requests) == 1
+    request = llm.requests[0]
+    prompt = request.messages[-1].content[0].text
+    assert "you can see the pixels" in prompt
+    # Same request, matching part: exactly one image, and it is this file.
+    images = [b for m in request.messages for b in m.content if b.type == "image"]
+    assert len(images) == 1
+    assert images[0].data == _vdata(VIMG_1)
+    # The claim number equals the number of parts actually carried.
+    assert "1 image attachment(s)" in prompt
+
+
+@pytest.mark.asyncio
+async def test_image_part_failure_falls_back_to_path_listing(
+    tmp_path, scripted_session, monkeypatch
+) -> None:
+    """AC9-r2: image-part construction raising at request time → the turn
+    proceeds, the attachments block is the increment-1 path listing, and
+    no vision claim is emitted anywhere."""
+    interface, llm = _vision_interface_and_agent(tmp_path)
+    url = _sentinel_urls(1)[0]
+    scripted_session.bodies = {url: VIMG_1}
+
+    def _boom(_refs):
+        raise OSError("file vanished between download and vision load")
+
+    monkeypatch.setattr(
+        "spctr.interfaces.discord.interface.image_blocks_for", _boom
+    )
+
+    await interface._process_message(
+        _make_message_with_attachments("look", [_image_attachment(url=url)])
+    )
+
+    # The turn ran and completed (the FR 7 restore-failed notice may
+    # precede the reply: the harness has no provenance store).
+    assert len(llm.requests) == 1
+    mock_adapter = interface._adapter
+    assert mock_adapter.edit_message.call_args_list[-1].args[2].endswith("ok")
+    prompt = llm.requests[0].messages[-1].content[0].text
+    # No claim of any kind — neither "can see" nor the no-vision line.
+    assert "you can see the pixels" not in prompt
+    assert "cannot see their pixels" not in prompt
+    # The increment-1 form: the block lists the saved path, with the
+    # metadata line exactly (a leading "- " distinguishes it from the
+    # vision line, which ends the same way).
+    saved = tmp_path / "inbox" / "gui" / "pose0.85_00065_.png"
+    assert str(saved) in prompt
+    assert f"- {saved} | pose0.85_00065_.png | 141312 bytes | image/png" in prompt
+    # And the request carries no image part the claim would refer to.
+    assert not any(
+        b.type == "image" for m in llm.requests[0].messages for b in m.content
+    )

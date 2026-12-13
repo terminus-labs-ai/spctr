@@ -444,11 +444,14 @@ class Session:
     ) -> AsyncIterator[AgentEvent]:
         """Stream agent events for a user message, logging turn boundaries.
 
-        ``images`` (spctr-22, spec FR 8) are extra content blocks —
-        ``ImageBlock``s of this turn's attachments — appended to the user
-        Message after the text block, so the outgoing request carries them
-        as image parts. They never enter the turn-start log: the logged
-        input stays the text.
+        ``images`` (spctr-22, spec FR 8) is an optional list of extra
+        content blocks — ``ImageBlock``s of this turn's attachments —
+        appended to the user Message after the text block, so the
+        outgoing request carries them as image parts. It is optional and
+        the public seams (``Agent.stream_message``, this method,
+        ``handle_user_message``) accept it both positionally and by
+        keyword, so existing text-only callers and test doubles keep
+        working. The logged turn input stays the text.
         """
         self._log_event("turn.start", {"input": text})
         self._turns_in_flight += 1
@@ -467,7 +470,7 @@ class Session:
             started = time.monotonic()
             tool_calls = 0
             try:
-                async for ev in self._stream_turn(text, images):
+                async for ev in self._stream_turn(text, images=images):
                     if isinstance(ev, AgentDone):
                         tool_calls = ev.tool_calls_executed
                     yield ev

@@ -750,15 +750,27 @@ class DiscordInterface:
       images = self._vision_image_blocks(refs)
       if refs:
         # spctr-22 (FR 10): the block renders from what preparation
-        # actually produced — the vision claim appears solely when the
-        # request will carry the matching image parts (the count of the
-        # blocks built). A load failure leaves no blocks and no claim: the
-        # increment-1 path listing (AC 9-r2).
+        # actually produced. When the vision flag is on, the count is the
+        # image parts the request will really carry — the vision claim
+        # appears solely alongside them, and a load failure leaves no
+        # parts and no claim (the increment-1 path listing, AC 9-r2).
+        # Without the flag, the count is the image attachments on disk —
+        # spc-1149's "saved but no vision" line for the file tools.
+        image_count = (
+          len(images)
+          if self._active_model_vision()
+          else sum(
+            1
+            for ref in refs
+            if ref.path is not None
+            and is_image_content_type(ref.content_type)
+          )
+        )
         block = attachment_prompt_block(
           refs,
           header=self.config.attachments_header,
           vision=self._active_model_vision(),
-          image_count=len(images),
+          image_count=image_count,
         )
         content = f"{content}\n\n{block}" if content else block
 

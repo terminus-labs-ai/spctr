@@ -94,7 +94,7 @@ def _make_mock_agent(events: list | None = None) -> MagicMock:
     if events is None:
         events = [AgentTextDelta(text="OK"), AgentDone()]
 
-    async def _stream(text: str) -> Any:
+    async def _stream(text: str, images: list[Any] | None = None) -> Any:
         for ev in events:
             yield ev
 

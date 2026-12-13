@@ -213,7 +213,7 @@ def _make_recording_agent() -> MagicMock:
 
     agent.set_run_context = MagicMock(side_effect=_set_run_context)
 
-    async def _stream(_text: str) -> Any:
+    async def _stream(_text: str, images: list[Any] | None = None) -> Any:
         seen.append(state["ctx"])
         for ev in (AgentTextDelta(text="ok"), AgentDone(tool_calls_executed=0)):
             yield ev

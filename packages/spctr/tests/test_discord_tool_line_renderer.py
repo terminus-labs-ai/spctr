@@ -63,7 +63,7 @@ def _scripted_stream(events: list, flush_after: int | None = None):
     The live interface instance is handed in by ``_drive``.
     """
 
-    async def _stream(text: str) -> Any:
+    async def _stream(text: str, images: list[Any] | None = None) -> Any:
         for index, ev in enumerate(events):
             yield ev
             if flush_after is not None and index == flush_after - 1:

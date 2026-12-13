@@ -267,7 +267,7 @@ def _create_turn(
 
   captured = [] if into is None else into
 
-  async def _stream(_text: str):
+  async def _stream(_text: str, images=None):
     captured.append(
       await agent.reminders.tool(
         action="create", text="lembrete", in_minutes=60, channel=channel_name
@@ -574,7 +574,7 @@ class TestOriginIsolation:
     scopes_seen: set = set()
     _placeholder_reached(interface, scopes_seen, turn_a_in_flight)
 
-    async def _stream(_text: str):
+    async def _stream(_text: str, images=None):
       from spctr.events import AgentTextDelta
 
       scope = turn_scope.get()

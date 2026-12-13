@@ -245,14 +245,23 @@ class Agent:
         """Connect all MCP clients and register their tool bridges."""
         await self._runtime.initialize()
 
-    async def stream_message(self, text: str) -> AsyncIterator[AgentEvent]:
-        """Stream agent events for a user message."""
-        async for ev in self._session.stream_message(text):
+    async def stream_message(
+        self, text: str, images: list[Any] | None = None
+    ) -> AsyncIterator[AgentEvent]:
+        """Stream agent events for a user message.
+
+        ``images`` (spctr-22, spec FR 8) is this turn's vision content.
+        Accepting it as an optional trailing parameter keeps every
+        existing caller and test double working; None means text-only.
+        """
+        async for ev in self._session.stream_message(text, images=images):
             yield ev
 
-    async def handle_user_message(self, text: str) -> TurnResult:
+    async def handle_user_message(
+        self, text: str, images: list[Any] | None = None
+    ) -> TurnResult:
         """Process a user message through the SR2-powered tool loop."""
-        return await self._session.handle_user_message(text)
+        return await self._session.handle_user_message(text, images=images)
 
     def register_tool(
         self,
