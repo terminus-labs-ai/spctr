@@ -4,8 +4,9 @@ A ``baseline_debt`` marker cites the bead that tracks the known failure.
 This guard fails when any collected ``baseline_debt`` marker carries no bead
 id or a malformed one (not matching ``^(spc|sr2)-\\d+$``), so a marker can
 never silently lose its ticket. It also asserts that each still-open bead FR5
-names (spc-1029, spc-1030, spc-965; spc-1017 and spc-179 closed
-2026-11-10) has at least one test carrying the marker, so a re-marking pass
+names (spc-1029, spc-965; spc-1017 and spc-179 closed
+2026-11-10; spc-1030 closed 2026-11-21) has at least one test carrying the
+marker, so a re-marking pass
 cannot quietly drop one.
 
 The marker report is produced by a small pytest plugin
@@ -27,7 +28,9 @@ from pathlib import Path
 import pytest
 
 # The still-open FR5 beads; each must have >= 1 test marked baseline_debt.
-REQUIRED_BEADS = ("spc-1029", "spc-1030", "spc-965")
+# spc-1030 closed 2026-11-21: the dispatch e2e tests now serve their own
+# loopback LLM fake and carry no marker.
+REQUIRED_BEADS = ("spc-1029", "spc-965")
 
 BEAD_ID = r"(spc|sr2)-\d+"
 

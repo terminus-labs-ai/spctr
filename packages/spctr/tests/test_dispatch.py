@@ -1,20 +1,25 @@
 """Tests for the 'dispatch' subcommand (headless run + JSON envelope).
 
 Unit tests cover the response-contract parsing (final block, VERDICT, WROTE,
-status -> exit code) with no LLM. The e2e test runs the real CLI entry point
-in a subprocess — isolated temp SR2_HOME, no ambient config — pointed at the
-local relay's smallest model, following the J1 journey pattern
+status -> exit code) with no LLM. The e2e tests run the real CLI entry point
+in a subprocess — isolated temp SR2_HOME, no ambient config — pointed at a
+scripted OpenAI-compatible fake this file serves on an ephemeral loopback
+port (spc-1030: the journey owns its model boundary and never talks to the
+ambient relay), following the J1 journey pattern
 (test_cli_startup_exit_e2e.py).
 
 Run: PYTHONPATH=src .venv/bin/python -m pytest tests/test_dispatch.py -v
 """
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
+import urllib.request
 from dataclasses import asdict
 from pathlib import Path
 
@@ -33,9 +38,8 @@ from spctr.dispatch import (
     parse_verdict,
 )
 
-# Local relay, smallest model (J1 pattern).
-LLM_BASE_URL = "http://localhost:11434/v1"
-LLM_MODEL = "qwen3.8-flash"
+# Scripted in-test model (the fake below), not the ambient relay (spc-1030).
+LLM_MODEL = "fake-dispatch-model"
 E2E_TIMEOUT_SECONDS = 120.0
 
 
@@ -148,7 +152,7 @@ def test_envelope_json_round_trips():
 
 
 # ---------------------------------------------------------------------------
-# E2E: real CLI subprocess against the local relay
+# E2E: real CLI subprocess against this file's scripted loopback LLM fake
 # ---------------------------------------------------------------------------
 
 _CONFIG_TEMPLATE = """
@@ -209,15 +213,122 @@ _TIMEOUT_CONFIG_TEMPLATE = (
 )
 
 
+def _sse(*chunks: dict) -> bytes:
+    """OpenAI SSE body: one data line per chunk, then the terminal marker."""
+    return b"".join(
+        f"data: {json.dumps(c)}\n\n".encode() for c in chunks
+    ) + b"data: [DONE]\n\n"
+
+
+def _chunk(delta: dict, finish: str | None = None) -> dict:
+    return {
+        "id": "fake",
+        "object": "chat.completion.chunk",
+        "model": LLM_MODEL,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+    }
+
+
+def _usage_chunk() -> dict:
+    """spc-1008: streaming completions end with a usage-only chunk (no choices)."""
+    return {
+        "id": "fake",
+        "object": "chat.completion.chunk",
+        "model": LLM_MODEL,
+        "choices": [],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+
+
+def _start_fake_llm(*, tool_call_command: str | None = None):
+    """Scripted OpenAI-compatible endpoint on an ephemeral loopback port.
+
+    First completion: either one ``terminal`` tool call running
+    ``tool_call_command`` (finish_reason="tool_calls"), or — when no command
+    is scripted — a plain answer ending "\\n\\nVERDICT: DONE". Later
+    completions: the same final answer. Counts requests so a fake that never
+    answered cannot pass.
+    """
+    state = {"calls": 0}
+
+    def _final_answer() -> bytes:
+        return _sse(
+            _chunk({"role": "assistant", "content": ""}),
+            _chunk({"content": "\\n\\nVERDICT: DONE"}),
+            _chunk({}, finish="stop"),
+            _usage_chunk(),
+        )
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            if not self.path.rstrip("/").endswith("/chat/completions"):
+                self.send_error(404)
+                return
+            state["calls"] += 1
+            if tool_call_command is not None and state["calls"] == 1:
+                body = _sse(
+                    _chunk({"role": "assistant", "content": ""}),
+                    _chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_terminal_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "terminal",
+                                        "arguments": json.dumps(
+                                            {"command": tool_call_command}
+                                        ),
+                                    },
+                                }
+                            ]
+                        }
+                    ),
+                    _chunk({}, finish="tool_calls"),
+                    _usage_chunk(),
+                )
+            else:
+                # The timeout scenario scripts no second completion: the
+                # turn's --timeout fires while the tool subprocess runs.
+                body = _final_answer()
+            self._respond_sse(body)
+
+        def _respond_sse(self, body: bytes) -> None:
+            payload = body.encode() if isinstance(body, str) else body
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_address[1]}/v1"
+    return server, base_url, state
+
+
 def _write_isolated_home(
-    workdir: Path, template: str = _CONFIG_TEMPLATE
+    workdir: Path, template: str = _CONFIG_TEMPLATE, *, base_url: str
 ) -> tuple[Path, Path]:
     """Temp SR2_HOME with an agents dir + agent yaml; returns (home, agent yaml)."""
     home = workdir / "sr2-home"
     agents = home / "agents"
     agents.mkdir(parents=True)
     (agents / "e2e-dispatch.yaml").write_text(
-        template.format(model=LLM_MODEL, base_url=LLM_BASE_URL),
+        template.format(model=LLM_MODEL, base_url=base_url),
         encoding="utf-8",
     )
     return home, agents
@@ -250,72 +361,124 @@ def _run_dispatch_cli(
     return proc
 
 
-@pytest.mark.baseline_debt("spc-1030")
+def test_dispatch_module_never_names_the_ambient_relay():
+    """AC2 (spc-1030): the e2e boundary is pinned loopback.
+
+    The journey used to point ``base_url`` at the ambient relay, so relay
+    downtime failed the dispatch tests for a reason unrelated to dispatch.
+    This file must not name the relay port at all (split-literal so the pin
+    itself cannot trip the scan), and the fake it serves instead must
+    answer a chat completion from an ephemeral 127.0.0.1 port.
+    """
+    source = Path(__file__).read_text(encoding="utf-8")
+    ambient_relay_port = "11" + "434"
+    assert ambient_relay_port not in source, (
+        "test_dispatch.py must not name the ambient relay port: the dispatch "
+        "journey serves its own LLM fake on an ephemeral loopback port (spc-1030)."
+    )
+
+    server, base_url, _state = _start_fake_llm()
+    try:
+        assert base_url.startswith("http://127.0.0.1:")
+        body = json.dumps(
+            {
+                "model": LLM_MODEL,
+                "messages": [{"role": "user", "content": "ping"}],
+                "stream": True,
+            }
+        ).encode()
+        req = urllib.request.Request(
+            base_url.rstrip("/") + "/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            text = resp.read().decode()
+        assert "data: [DONE]" in text
+        assert "VERDICT: DONE" in text
+    finally:
+        server.shutdown()
+
+
 def test_dispatch_e2e_done_envelope_to_stdout(tmp_path):
-    home, agents = _write_isolated_home(tmp_path)
-    env = _child_env(home)
+    server, base_url, llm_state = _start_fake_llm()
+    try:
+        home, agents = _write_isolated_home(tmp_path, base_url=base_url)
+        env = _child_env(home)
 
-    proc = _run_dispatch_cli(
-        [
-            "--agent", "e2e-dispatch",
-            "--agents-dir", str(agents),
-            "--prompt", _E2E_PROMPT,
-            "--timeout", "90",
-        ],
-        env=env,
-        cwd=tmp_path,
-    )
+        proc = _run_dispatch_cli(
+            [
+                "--agent", "e2e-dispatch",
+                "--agents-dir", str(agents),
+                "--prompt", _E2E_PROMPT,
+                "--timeout", "90",
+            ],
+            env=env,
+            cwd=tmp_path,
+        )
 
-    assert proc.returncode == 0, proc.stderr[-2000:]
-    envelope = json.loads(proc.stdout)
-    assert envelope["agent"] == "e2e-dispatch"
-    assert envelope["status"] == "done"
-    assert envelope["exit_code"] == 0
-    assert envelope["session_id"].startswith("dispatch-e2e-dispatch-")
-    assert "VERDICT: DONE" in envelope["message"]
-    assert envelope["wrote"] == []
-    assert envelope["duration_s"] >= 0
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        envelope = json.loads(proc.stdout)
+        assert envelope["agent"] == "e2e-dispatch"
+        assert envelope["status"] == "done"
+        assert envelope["exit_code"] == 0
+        assert envelope["session_id"].startswith("dispatch-e2e-dispatch-")
+        assert "VERDICT: DONE" in envelope["message"]
+        assert envelope["wrote"] == []
+        assert envelope["duration_s"] >= 0
+        # The fake really answered: a fake that never served the turn cannot pass.
+        assert llm_state["calls"] >= 1
+    finally:
+        server.shutdown()
 
 
-@pytest.mark.baseline_debt("spc-1030")
 def test_dispatch_e2e_out_file(tmp_path):
-    home, agents = _write_isolated_home(tmp_path)
-    env = _child_env(home)
-    out = tmp_path / "nested" / "result.json"
+    server, base_url, llm_state = _start_fake_llm()
+    try:
+        home, agents = _write_isolated_home(tmp_path, base_url=base_url)
+        env = _child_env(home)
+        out = tmp_path / "nested" / "result.json"
 
-    proc = _run_dispatch_cli(
-        [
-            "--agent", "e2e-dispatch",
-            "--agents-dir", str(agents),
-            "--prompt", _E2E_PROMPT,
-            "--out", str(out),
-            "--timeout", "90",
-        ],
-        env=env,
-        cwd=tmp_path,
-    )
+        proc = _run_dispatch_cli(
+            [
+                "--agent", "e2e-dispatch",
+                "--agents-dir", str(agents),
+                "--prompt", _E2E_PROMPT,
+                "--out", str(out),
+                "--timeout", "90",
+            ],
+            env=env,
+            cwd=tmp_path,
+        )
 
-    assert proc.returncode == 0, proc.stderr[-2000:]
-    envelope = json.loads(out.read_text(encoding="utf-8"))
-    assert envelope["status"] == "done"
-    # With --out, stdout stays clean (no JSON mixed in for callers to parse).
-    assert proc.stdout.strip() == ""
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        envelope = json.loads(out.read_text(encoding="utf-8"))
+        assert envelope["status"] == "done"
+        # With --out, stdout stays clean (no JSON mixed in for callers to parse).
+        assert proc.stdout.strip() == ""
+        # The fake really answered: a fake that never served the turn cannot pass.
+        assert llm_state["calls"] >= 1
+    finally:
+        server.shutdown()
 
 
 def test_dispatch_unknown_agent_exits_error(tmp_path):
-    home, _ = _write_isolated_home(tmp_path)
-    env = _child_env(home)
+    server, base_url, _state = _start_fake_llm()
+    try:
+        home, _ = _write_isolated_home(tmp_path, base_url=base_url)
+        env = _child_env(home)
 
-    proc = _run_dispatch_cli(
-        ["--agent", "no-such-agent", "--prompt", "hi"],
-        env=env,
-        cwd=tmp_path,
-    )
-    assert proc.returncode == STATUS_EXIT_CODES["error"]
-    assert "config error" in proc.stderr
+        proc = _run_dispatch_cli(
+            ["--agent", "no-such-agent", "--prompt", "hi"],
+            env=env,
+            cwd=tmp_path,
+        )
+        assert proc.returncode == STATUS_EXIT_CODES["error"]
+        assert "config error" in proc.stderr
+    finally:
+        server.shutdown()
 
 
-@pytest.mark.baseline_debt("spc-1030")
 def test_dispatch_e2e_timeout_leaves_no_surviving_children(tmp_path):
     """spc-947 defect 3: a turn timeout while a terminal command is running
     must leave no surviving child process after dispatch exits.
@@ -329,41 +492,55 @@ def test_dispatch_e2e_timeout_leaves_no_surviving_children(tmp_path):
     sleeper's argv — not on a shared literal an unrelated host process
     (a sibling suite running this same test) could carry. Sync test,
     so this polls the marker scan itself rather than the async helper.
+
+    spc-1030: the model turn is scripted by this file's fake — the first
+    completion asks the terminal tool to run the marker+sleep command
+    (finish_reason="tool_calls"); no second completion is ever reached
+    within the 20 s bound, so the timeout lands mid-tool like the field
+    failure.
     """
-    home, agents = _write_isolated_home(tmp_path, template=_TIMEOUT_CONFIG_TEMPLATE)
-    env = _child_env(home)
     marker = tmp_path / "started.txt"
     token = _new_cleanup_token()
+    tool_command = f"echo started > {marker} && sleep {token}"
     prompt = (
         "Use the terminal tool to run EXACTLY this one command "
         "(a single terminal tool call):\n"
-        f"echo started > {marker} && sleep {token}\n"
+        f"{tool_command}\n"
         "Wait for it to finish; do not stop early."
     )
 
-    proc = _run_dispatch_cli(
-        [
-            "--agent", "e2e-dispatch",
-            "--agents-dir", str(agents),
-            "--prompt", prompt,
-            "--timeout", "20",
-        ],
-        env=env,
-        cwd=tmp_path,
-    )
+    server, base_url, _llm_state = _start_fake_llm(tool_call_command=tool_command)
+    try:
+        home, agents = _write_isolated_home(
+            tmp_path, template=_TIMEOUT_CONFIG_TEMPLATE, base_url=base_url
+        )
+        env = _child_env(home)
 
-    assert proc.returncode == 4, proc.stderr[-2000:]
-    envelope = json.loads(proc.stdout)
-    assert envelope["status"] == "timeout"
-    assert marker.exists(), "terminal command never started; test is a no-op"
-    # Bounded poll (same window the async helper uses): a killed group the
-    # kernel has not finished reaping must not fail the run.
-    deadline = time.monotonic() + 5.0
-    survivors = _surviving_pids(token)
-    while survivors and time.monotonic() < deadline:
-        time.sleep(0.05)
+        proc = _run_dispatch_cli(
+            [
+                "--agent", "e2e-dispatch",
+                "--agents-dir", str(agents),
+                "--prompt", prompt,
+                "--timeout", "20",
+            ],
+            env=env,
+            cwd=tmp_path,
+        )
+
+        assert proc.returncode == 4, proc.stderr[-2000:]
+        envelope = json.loads(proc.stdout)
+        assert envelope["status"] == "timeout"
+        assert marker.exists(), "terminal command never started; test is a no-op"
+        # Bounded poll (same window the async helper uses): a killed group the
+        # kernel has not finished reaping must not fail the run.
+        deadline = time.monotonic() + 5.0
         survivors = _surviving_pids(token)
-    assert survivors == []
+        while survivors and time.monotonic() < deadline:
+            time.sleep(0.05)
+            survivors = _surviving_pids(token)
+        assert survivors == []
+    finally:
+        server.shutdown()
 
 
 def test_dispatch_prompt_and_prompt_file_are_mutually_exclusive(tmp_path):
