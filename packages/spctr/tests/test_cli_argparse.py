@@ -110,6 +110,20 @@ class TestParseArgsBrokenForms:
             _parse_args(["config.yaml", "--trace", "hello"])
         assert exc_info.value.code == 2
 
+    def test_interleaved_option_yields_no_result(self) -> None:
+        """The guard rejects rather than warns: a split command never returns.
+
+        Proves the post-parse guard is not a cosmetic error printed after a
+        successful parse — no Namespace escapes ``_parse_args`` for the
+        interleaved form.
+        """
+        with pytest.raises(SystemExit) as exc_info:
+            args = _parse_args(
+                ["config.yaml", "--interface", "single_shot", "leaked prompt"]
+            )
+            raise AssertionError(f"interleaved form returned {args!r}")
+        assert exc_info.value.code == 2
+
     def test_agent_between_config_and_prompt_fails(self) -> None:
         """--agent between config and prompt also fails."""
         with pytest.raises(SystemExit) as exc_info:
