@@ -231,7 +231,75 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "duplicates of processed ids). 'schedule-<stamp>' fetches "
              "nothing; the schedule engine's own catch-up runs as today.",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    _enforce_positionals_before_options(parser, argv)
+    return args
+
+
+def _option_consumes_value(
+    parser: argparse.ArgumentParser, token: str
+) -> bool:
+    """True when this option token might swallow a following token as its value.
+
+    Abbreviations are resolved against the parser's option strings so the
+    classifier cannot guess wrong for a prefixed long option (e.g. --sess
+    for --session-id).  An option given as ``--opt=value`` carries its value
+    in the same token and consumes nothing more.
+    """
+    if "=" in token:
+        return False
+    action = parser._option_string_actions.get(token)
+    if action is None:
+        matches = [
+            option
+            for option in parser._option_string_actions
+            if option.startswith(token)
+        ]
+        # Unambiguous abbreviation, or an unknown token (argparse has
+        # already errored, or will): assume it may take a value.
+        return len(matches) != 1 or parser._option_string_actions[matches[0]].nargs != 0
+    return action.nargs != 0
+
+
+def _enforce_positionals_before_options(
+    parser: argparse.ArgumentParser, argv: list[str] | None
+) -> None:
+    """Reject an option interleaved between the config/prompt positionals.
+
+    Docs contract: positionals must appear before options.  Since Python
+    3.12.5 argparse accepts ``config --opt value prompt``, detect after
+    parsing that the positionals are not contiguous at the front and report
+    through ``parser.error`` so the exit code stays argparse's own 2.
+    Positionals arriving purely after all options (the ``--agent edi
+    --interface discord`` service form) are not an ordering violation:
+    ``positionals`` is a list of *indices*, so ``[0, 1, ...]`` is the only
+    contiguous-front layout.
+    """
+    if argv is None:
+        return
+    tokens = list(argv)
+    positionals: list[int] = []
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token == "--":
+            positionals.extend(range(i + 1, len(tokens)))
+            break
+        if len(token) > 1 and token.startswith("-"):
+            # Skip an option's value when stored in a separate token:
+            # "--opt value"; "--opt=value" carries its value in the token.
+            if _option_consumes_value(parser, token) and "=" not in token:
+                i += 2
+            else:
+                i += 1
+            continue
+        positionals.append(i)
+        i += 1
+    if positionals and positionals != list(range(len(positionals))):
+        parser.error(
+            "positional arguments (config, prompt) must appear before "
+            "options and contiguously at the front of the command line"
+        )
 
 
 def _load_interface(interface_name: str, **kwargs: Any) -> Any:
