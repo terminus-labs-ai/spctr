@@ -22,6 +22,12 @@ but the retention loop under test removes by mtime order, so a
 concurrent untracked dir could be deleted out from under it. The
 sr2-187 publication-root test below likewise runs a real default-root
 ``run_baseline`` here and removes its own run dir in teardown.
+
+The keep-both ruling reconciling retention with the publication root's
+gitignore (sr2-182 tracked-protection vs sr2-187 gitignore), and the
+recorded decision that an explicit ``output_root`` skips retention
+entirely, live in ``packages/sr2/docs/evals/continuity-baseline.md``
+("Publication-root reconciliation (spctr-12)").
 """
 
 from __future__ import annotations
@@ -344,3 +350,112 @@ def test_publication_root_ignored_keeps_porcelain_clean():
     finally:
         if current.exists():
             shutil.rmtree(current)
+
+
+def test_run_baseline_explicit_root_skips_retention_entirely(tmp_path):
+    """spctr-12 AC2 (pinned contract: skip): a ``run_baseline(output_root=
+    ...)`` run prunes nothing under the explicit root.
+
+    The root is seeded inside a scratch Git repo (``git init`` under
+    tmp_path) with one committed publication-style run dir plus
+    stale-looking untracked sibling dirs older than
+    ``_PUBLISHED_RUN_RETENTION`` semantics would evict at the default
+    root. After the explicit-root run, BOTH the tracked sibling AND the
+    untracked stale siblings survive: their survival is what pins
+    "retention is skipped for non-default roots" rather than "the run
+    removed nothing for some other reason" or "tracked-protection ran
+    here". The pinned default-root contract (protect tracked, evict
+    untracked stale) is the other test in this module; the ruling to
+    keep the skip is recorded in
+    ``packages/sr2/docs/evals/continuity-baseline.md``.
+    """
+    if shutil.which("git") is None:
+        pytest.skip("git not installed; cannot seed the scratch repo")
+    root = tmp_path / "explicit-results-root"
+    root.mkdir()
+
+    # Committed publication-style sibling, HEAD-aged so it does not even
+    # look stale.
+    tracked_dir = root / crunner.run_id()
+    tracked_dir.mkdir()
+    shutil.copyfile(TRACKED_PUBLISHED_DIR / "metrics.json",
+                    tracked_dir / "metrics.json")
+    (tracked_dir / "observations.jsonl").write_text("")
+    # Id-independent scratch repo: empty global/system config files, and
+    # per-command identity via -c (git 2.47 has no init --config-dir).
+    cfg = tmp_path / "empty-git-config"
+    cfg.write_text("")
+
+    def _git_at(*args: str) -> subprocess.CompletedProcess:
+        env = {**os.environ,
+               "GIT_CONFIG_GLOBAL": str(cfg),
+               "GIT_CONFIG_SYSTEM": str(cfg)}
+        return subprocess.run(["git", *args], cwd=root,
+                              capture_output=True, env=env)
+
+    init = _git_at("init", "-q", ".")
+    assert init.returncode == 0, init.stderr.decode()
+    add = _git_at("add", "-A", "--", tracked_dir.name)
+    assert add.returncode == 0, add.stderr.decode()
+    commit = _git_at("-c", "user.name=spctr-12 seed",
+                     "-c", "user.email=spctr-12@example.invalid",
+                     "-c", "commit.gpgsign=false",
+                     "commit", "-q", "-m", "seed published run dir")
+    assert commit.returncode == 0, commit.stderr.decode()
+
+    # Untracked stale siblings, older than eviction would tolerate, plus
+    # one file entry to pin that nothing under the root is pruned.
+    stale = root / "stale-untracked-sibling"
+    stale.mkdir()
+    (stale / "metrics.json").write_text("{}\n")
+    stray = root / "stray-file.txt"
+    stray.write_text("keep me\n")
+    old = (datetime.now(tz=timezone.utc) - 4 * _ONE_WEEK).timestamp()
+    for p in (stale, stale / "metrics.json", stray):
+        os.utime(p, (old, old))
+
+    # Precondition: the tracked dir is really Git-tracked in the scratch
+    # repo, so the test would fail if protection — not the skip — were
+    # what saved it from a retention pass pointed at this root.
+    ls = _git_at("ls-files", "--", tracked_dir.name)
+    assert ls.returncode == 0 and ls.stdout.decode().split(), (
+        "spctr-12 AC2: the scratch repo must track the publication dir")
+
+    default_before = sorted(
+        d.name for d in RESULTS_ROOT.iterdir() if d.is_dir())
+    assert TRACKED_PUBLISHED_DIR.is_dir()
+
+    run_dir = crunner.run_baseline(output_root=root)
+    try:
+        assert Path(run_dir).parent.resolve() == root.resolve(), (
+            "spctr-12 AC2: run_baseline(output_root=...) must publish "
+            f"under the explicit root; got {run_dir!r}")
+        assert (Path(run_dir) / "metrics.json").is_file(), (
+            "spctr-12 AC2: the explicit-root run must still publish")
+        assert tracked_dir.is_dir(), (
+            "spctr-12 AC2: the Git-tracked sibling under the explicit "
+            "root must survive the run")
+        for fname in ("metrics.json", "observations.jsonl"):
+            assert (tracked_dir / fname).is_file(), (
+                f"spctr-12 AC2: tracked sibling artifact {fname!r} "
+                "missing after the explicit-root run")
+        assert stale.is_dir() and (stale / "metrics.json").is_file(), (
+            "spctr-12 AC2: untracked stale siblings must survive too — "
+            "retention is skipped for non-default roots; caller-owned "
+            "trees are never pruned by the eval runner")
+        assert stray.is_file(), (
+            "spctr-12 AC2: nothing under an explicit root is pruned")
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+    # The pinned default root keeps the other half of the contract: its
+    # tracked publication dir survives untouched across the whole test.
+    assert TRACKED_PUBLISHED_DIR.is_dir(), (
+        "spctr-12 AC2: the default root's tracked published dir must be "
+        "untouched by an explicit-root run")
+    default_after = sorted(
+        d.name for d in RESULTS_ROOT.iterdir() if d.is_dir())
+    assert default_after == default_before, (
+        "spctr-12 AC2: an explicit-root run must not add or remove any "
+        f"dir under the default root; before={default_before!r}, "
+        f"after={default_after!r}")

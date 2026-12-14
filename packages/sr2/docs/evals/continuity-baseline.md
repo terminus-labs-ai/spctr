@@ -81,6 +81,25 @@ with `git add -f evals/continuity/results/<run-id>/`. The sr2-186
 run-id probe's exclusion of the publication root stays module code,
 unchanged.
 
+### Publication-root reconciliation (spctr-12)
+
+The sr2-182 tracked-protection approach and the sr2-187 gitignore of the
+publication root are **kept both** — they are orthogonal guarantees, not
+competing ones. Tracked-protection (sr2-182, b1e7557: retention consults
+the Git-tracked set and never removes a tracked dir, and removes nothing
+when the probe fails) is the **deletion-safety** guarantee at the default
+root. The gitignore (sr2-187) is the **porcelain-cleanliness** guarantee
+for untracked run-dir churn. A non-default `output_root` skips retention
+entirely by design (`run_baseline`'s
+`root.resolve() == DEFAULT_OUTPUT_ROOT.resolve()` guard): caller-owned
+trees are never pruned by the eval runner, so no tracked dir under an
+explicit root — gitignored or not — is ever eligible for deletion there.
+This is the sr2-187 option (a) mechanism in full: the gitignore keeps
+explicit-root churn invisible to cleanliness gates, while the
+default-root tracked-protection set covers deletion safety. Pinned by
+`test_run_baseline_explicit_root_skips_retention_entirely` in
+`tests/evals/test_continuity_runner_retention.py`.
+
 For comparison, the same corpus replayed at the previous source state
 (pricing background tokens at the output rate) produced observations
 byte-identical to this run and a `metrics.json` differing only in
