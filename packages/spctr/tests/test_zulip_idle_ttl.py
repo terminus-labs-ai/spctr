@@ -308,6 +308,8 @@ class _ScheduleHandle:
         self.agent_name = "miranda"
         self.command_timeout = 1.0
         self.agent_timeout = 1.0
+        self.invalid_notice_channel_id = ""
+        self.texts = None
         self.tool = None
         self.clock = None
 

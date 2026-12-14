@@ -794,6 +794,8 @@ class ZulipInterface:
             agent_timeout=schedules.agent_timeout,
             platform="zulip",
             on_runs_changed=self._schedule_runs_changed,
+            invalid_notice_channel_id=schedules.invalid_notice_channel_id,
+            texts=schedules.texts,
         )
         tool = getattr(schedules, "tool", None)
         if tool is not None:

@@ -851,6 +851,7 @@ agent:
     command_timeout_seconds: 600.0
     agent_timeout_seconds: 600.0
     zulip_topic: schedules       # default
+    # invalid_notice_channel_id: ""   # fallback channel for invalid-file notices (empty: log only)
     # store_path: ~/.sr2/state/{agent}/schedules/   # default (directory)
 ```
 
@@ -862,7 +863,10 @@ wiring time. Resolved against `SR2_HOME` (the spc-160 lesson); the default
 is the directory `$SR2_HOME/state/{agent}/schedules/`, one `<id>.md` file per
 schedule. `zulip_topic` is the post topic a schedule created from Zulip records
 when the request names none, and the topic a Zulip schedule file without a
-`topic` key posts to (FR47).
+`topic` key posts to (FR47). `invalid_notice_channel_id` is the fallback
+channel a schedule-invalid notice posts to when the file's own
+frontmatter has no usable destination; empty (the default) means the
+engine logs the invalid file at ERROR without posting.
 
 ### Tool texts (`agent.schedules.texts`)
 
@@ -893,6 +897,7 @@ Template fields and their placeholders:
 | `destination_format` | `{channel}` |
 | `destination_topic_format` | `{channel}`, `{topic}` (Zulip rows with a topic) |
 | `cancelled_message`, `executed_message` | `{id}` |
+| `invalid_file_notice` | `{filename}`, `{reason}` |
 | `unknown_action_error` | `{action}` |
 | `invalid_cron_error` | `{reason}` (parser message) |
 | `unknown_payload_type_error` | `{type}` |

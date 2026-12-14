@@ -1115,6 +1115,26 @@ class TestScanPrimitive:
         assert invalid == []
         assert [s.id for s in valid] == ["bigbody"]
 
+    def test_invalid_entry_carries_destination_hint(self, tmp_path):
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        base = tmp_path / "schedules"
+        (base / "hinted.md").write_text(
+            "---\ncron: 61 * * * *\ntype: command\ncommand: x\n"
+            "platform: zulip\nchannel: '48'\ntopic: feed\n---\n",
+            encoding="utf-8",
+        )
+        (base / "unparseable.md").write_text(
+            "---\ncron: [unclosed\n---\n", encoding="utf-8"
+        )
+        _valid, invalid = store.scan()
+        entries = {e.filename: e for e in invalid}
+        assert entries["hinted.md"].platform == "zulip"
+        assert entries["hinted.md"].dest_channel_id == "48"
+        assert entries["hinted.md"].topic == "feed"
+        assert entries["unparseable.md"].platform == ""
+        assert entries["unparseable.md"].dest_channel_id == ""
+        assert entries["unparseable.md"].topic == ""
+
     def test_invalid_file_does_not_block_valid_sibling(self, tmp_path):
         """FR40: an invalid file is skipped entirely; siblings unaffected."""
         store = ScheduleStore(tmp_path / "schedules", agent="miranda")
