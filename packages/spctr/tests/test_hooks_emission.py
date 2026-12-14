@@ -12,23 +12,20 @@ each module covers every emission site.
 from __future__ import annotations
 
 import asyncio
-import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-
-from sr2.config.models import PipelineConfig
-from sr2.protocols.llm import CompletionRequest, CompletionResponse, StreamEvent
-from sr2.models import TextBlock, TokenUsage
-
-from spctr.config import AgentConfig, ModelConfig, SpctrConfig
+from spctr.config import SpctrConfig
 from spctr.core import RunContext, RunMode
-from spctr.events import AgentTextDelta
-from spctr.hooks import run_hooks
+from spctr.events import AgentDone, AgentTextDelta
 from spctr.session import Session
 from spctr.tools.registry import ToolRegistry
+from sr2.models import TextBlock, TokenUsage
+from sr2.protocols.llm import CompletionRequest, CompletionResponse, StreamEvent
 
+if TYPE_CHECKING:
+    from spctr.runtime import Runtime
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -130,9 +127,8 @@ def _make_runtime(config: SpctrConfig) -> MagicMock:
     """
     from spctr.runtime import Runtime
 
-    with patch("spctr.live_llm.LiteLLMCallable"):
-        with patch("spctr.session.SR2"):
-            runtime = Runtime(config=config)
+    with patch("spctr.live_llm.LiteLLMCallable"), patch("spctr.session.SR2"):
+        runtime = Runtime(config=config)
     return runtime
 
 
@@ -196,15 +192,25 @@ async def test_ac5_r1_turn_start_schedules_user_prompt_submit():
     assert call["payload"]["session_id"] == "hooks-frame"
 
 
-async def test_ac5_r2_turn_completion_schedules_stop_with_last_message():
+async def test_ac5_r2_turn_completion_schedules_stop_at_the_anchor():
     """AC5-r2: turn ending with assistant text "hi there" -> Stop chain
-    with last_assistant_message == "hi there" and background_tasks == []."""
+    with last_assistant_message == "hi there" and background_tasks == [].
+
+    The Stop chain must already be *scheduled* when stream_message yields
+    its final event: the recorder only sees the coroutine body once the loop
+    runs it, so assert on the emission task set — a non-empty set before any
+    flush pins the anchor itself, not merely the post-turn state.
+    """
     recorder = _Recorder()
     config = _config(hooks={"Stop": [{"command": "true"}]})
     llm = _CapturingLLM(texts=["hi ", "there"])
     session = _session(config, llm)
     with patch("spctr.runtime.run_hooks", recorder), patch("spctr.session.run_hooks", recorder):
-        await _full_turn(session, "say hi")
+        events = [ev async for ev in session.stream_message("say hi")]
+        assert events and isinstance(events[-1], AgentDone)
+        # No flush yet: the Stop task was scheduled synchronously at the
+        # turn.complete anchor and is still pending in the session's set.
+        assert len(session._hook_tasks) == 1
         await _flush()
     stop_calls = [c for c in recorder.calls if c["event"] == "Stop"]
     assert len(stop_calls) == 1

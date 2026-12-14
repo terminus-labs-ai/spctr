@@ -525,6 +525,9 @@ class Session:
             # Stop hook (spc-1181, FR 4/FR 5): fire-and-forget at the
             # turn.complete anchor only — error and cancel paths re-raise
             # before reaching it, so a failed turn schedules no Stop chain.
+            # Emitted synchronously (no `await` between the turn.complete
+            # anchor and create_task) so the Stop chain is scheduled at the
+            # anchor, not merely sometime after the generator resumes.
             stop_hooks = self.config.hooks.get("Stop")
             if stop_hooks:
                 interface = self._run_context.interface if self._run_context else None
