@@ -253,9 +253,7 @@ def _reject_interleaved_positionals(
     positionals) is the broken form, reported through ``parser.error`` so
     the exit code stays argparse's own 2.
     """
-    if argv is None:
-        return
-    tokens = list(argv)
+    tokens = list(argv) if argv is not None else sys.argv[1:]
     split = (
         "positional arguments (config, prompt) must appear before options "
         "and contiguously at the front of the command line"
