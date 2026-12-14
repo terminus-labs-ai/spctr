@@ -101,6 +101,11 @@ class Session:
         self._registry = registry
         self.history: list[Message] = []
         self._lock = asyncio.Lock()
+        # spc-1187: the CURRENT turn's assistant text fragments for the Stop
+        # hook payload (spec FR 4). Declared before any turn runs; each
+        # stream_message call rebinds it to its own fresh list at turn start
+        # (see the invariant comment at the accumulation site).
+        self._stop_text_acc: list[str] = []
         self._resume_result: ResumeResult | None = None
         self._restore_failed_notice: str | None = None
 
@@ -497,13 +502,22 @@ class Session:
             tool_calls = 0
             # spc-1181 (AC5): accumulate the turn's AgentTextDelta fragments so
             # the Stop hook at turn.complete can report last_assistant_message.
-            self._stop_text_acc: list[str] = []
+            # spc-1187 invariant: this call accumulates into its OWN list and
+            # rebinds it onto self._stop_text_acc at turn start. _stream_turn
+            # produces AgentTextDelta only while holding self._lock, and appends
+            # happen only in this generator frame — so a concurrent
+            # stream_message on this Session can neither interleave deltas into
+            # this turn's fragments nor leak a previous turn's leftovers into
+            # this turn's Stop payload (a shared-list reset alone does not
+            # cover that: another call's body reset can run mid-turn).
+            turn_stop_text: list[str] = []
+            self._stop_text_acc = turn_stop_text  # reset per turn
             try:
                 async for ev in self._stream_turn(text, images=images):
                     if isinstance(ev, AgentDone):
                         tool_calls = ev.tool_calls_executed
                     elif isinstance(ev, AgentTextDelta):
-                        self._stop_text_acc.append(ev.text)
+                        turn_stop_text.append(ev.text)
                     yield ev
             except asyncio.CancelledError:
                 self._log_event("turn.cancel", {"duration_ms": _ms_since(started)})
@@ -531,7 +545,14 @@ class Session:
             stop_hooks = self.config.hooks.get("Stop")
             if stop_hooks:
                 interface = self._run_context.interface if self._run_context else None
-                last_text = "".join(self._stop_text_acc)
+                # spc-1187: joining turn_stop_text — this call's own
+                # accumulator — is race-free by construction: the list lives in
+                # this generator frame, so no concurrent stream_message on this
+                # Session can append into it or read from it. The
+                # self._stop_text_acc attribute mirrors only the most recently
+                # started turn; _stream_turn's self._lock serializes delta
+                # production across turns. See the accumulation-site invariant.
+                last_text = "".join(turn_stop_text)
                 task = asyncio.create_task(
                     run_hooks(
                         stop_hooks,

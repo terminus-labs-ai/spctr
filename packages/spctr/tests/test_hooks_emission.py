@@ -292,3 +292,129 @@ async def test_ac6_r1_no_hooks_configured_spawns_nothing():
         assert any(isinstance(ev, AgentTextDelta) for ev in events)
         await _flush()
     assert recorder.calls == [], f"expected zero hook calls, got {recorder.calls}"
+
+
+# ---------------------------------------------------------------------------
+# spc-1187 — Stop accumulation contract: declared attribute + concurrency
+# ---------------------------------------------------------------------------
+
+
+def test_ac1_r1_stop_text_acc_declared_at_construction():
+    """AC1-r1: Session.__init__ assigns self._stop_text_acc so the attribute
+    exists before the first turn runs (no lazy creation in the generator)."""
+    session = _session(_config())
+    assert hasattr(session, "_stop_text_acc")
+    assert session._stop_text_acc == []
+
+
+def test_ac2_r1_invariant_comments_present_at_both_sites():
+    """AC2-r1: the _stream_turn/self._lock invariant is written into the
+    source at the accumulation site and at the Stop-hook read site."""
+    import re
+    from pathlib import Path
+
+    import spctr.session as session_module
+
+    source = Path(session_module.__file__).read_text(encoding="utf-8")
+    # Accumulation site: invariant comment naming the _stream_turn/self._lock
+    # serialization, immediately above the per-turn accumulator binding.
+    acc_match = re.search(
+        r"# spc-1187 invariant.*?self\._stop_text_acc = turn_stop_text",
+        source,
+        re.DOTALL,
+    )
+    assert acc_match, (
+        "accumulation-site comment naming the _stream_turn/self._lock "
+        "invariant is missing"
+    )
+    assert "_lock" in acc_match.group(0)
+    # Stop-hook read site: validity comment before the join.
+    read_match = re.search(
+        r"# spc-1187:.*?last_text = \"\"\.join\(turn_stop_text\)",
+        source,
+        re.DOTALL,
+    )
+    assert read_match, (
+        "Stop-hook read-site comment on last_text validity is missing"
+    )
+    assert "_lock" in read_match.group(0)
+
+
+class _ScriptedLLM:
+    """LLMCallable faking per-turn scripts keyed by the turn's user text.
+
+    Turn prompts containing ``slow_key`` stream their fragments with an
+    ``await asyncio.sleep(0)`` between them (so other tasks get the loop mid
+    turn); fast turns stream without ever yielding to the event loop.
+    """
+
+    def __init__(self, slow_key: str = "AAA", delay_fragments: int = 2) -> None:
+        self.slow_key = slow_key
+        self.delay_fragments = delay_fragments
+
+    @property
+    def model_config(self) -> None:
+        return None
+
+    async def complete(self, request: CompletionRequest) -> CompletionResponse:
+        return CompletionResponse(
+            id="r",
+            content=[TextBlock(text="ok")],
+            stop_reason="end_turn",
+            usage=TokenUsage(),
+        )
+
+    async def stream(self, request: CompletionRequest):
+        user_text = ""
+        for message in reversed(request.messages):
+            if message.role == "user":
+                user_text = "".join(
+                    b.text for b in message.content if isinstance(b, TextBlock)
+                )
+                break
+        fragments = [user_text[i:i + 1] for i in range(len(user_text))] or ["x"]
+        slow = self.slow_key in user_text
+        for fragment in fragments:
+            yield StreamEvent(type="text", text=fragment)
+            if slow:
+                await asyncio.sleep(0)
+        yield StreamEvent(type="end")
+
+
+async def test_ac3_r1_concurrent_turns_do_not_cross_contaminate_stop():
+    """AC3-r1: two concurrent stream_message tasks on ONE Session (turn A
+    "AAA" streaming slowly, turn B "BBB" quickly) each fire a Stop hook whose
+    last_assistant_message is exactly its own turn's text, in completion
+    order, with none of the other turn's text present.
+
+    This pins the spc-1187 invariant end-to-end: the per-turn accumulator is
+    never readable across turns dirty, so the Stop payload cannot mix turns.
+    """
+    recorder = _Recorder()
+    config = _config(hooks={"Stop": [{"command": "true"}]})
+    llm = _ScriptedLLM(slow_key="AAA")
+    session = _session(config, llm)
+
+    async def _drive(text: str) -> str:
+        return "".join(
+            ev.text
+            for ev in [
+                ev async for ev in session.stream_message(text)
+                if isinstance(ev, AgentTextDelta)
+            ]
+        )
+
+    with patch("spctr.runtime.run_hooks", recorder), patch("spctr.session.run_hooks", recorder):
+        results = await asyncio.gather(_drive("AAA"), _drive("BBB"))
+        await _flush()
+
+    assert results == ["AAA", "BBB"]
+    stops = [
+        c["payload"]["last_assistant_message"]
+        for c in recorder.calls
+        if c["event"] == "Stop"
+    ]
+    assert stops == ["AAA", "BBB"], (
+        f"Stop payloads must equal each turn's own text in completion order, got {stops}"
+    )
+    assert all(s is not None and s != "" for s in stops)
