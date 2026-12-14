@@ -231,7 +231,94 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              "duplicates of processed ids). 'schedule-<stamp>' fetches "
              "nothing; the schedule engine's own catch-up runs as today.",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    _reject_interleaved_positionals(parser, argv)
+    return args
+
+
+def _reject_interleaved_positionals(
+    parser: argparse.ArgumentParser, argv: list[str] | None
+) -> None:
+    """Reject an option that split the config/prompt positional block.
+
+    Docs contract: positional arguments (config, prompt) must appear before
+    options.  Since Python 3.12.5 argparse's greedy ``nargs="*"`` prompt
+    accepts the broken ``config --opt value prompt`` form that older
+    argparse rejected, so after ``parse_args`` succeeds the guard re-scans
+    argv.  An option token that consumed a value is a split only when
+    positionals exist on *both* sides of it: trailing option blocks after
+    ``config prompt`` (and the positional-less ``--agent edi --interface
+    discord`` service form) stay valid, while a positional reached past an
+    option-with-value (or after a bare flag that itself sat between
+    positionals) is the broken form, reported through ``parser.error`` so
+    the exit code stays argparse's own 2.
+    """
+    tokens = list(argv) if argv is not None else sys.argv[1:]
+    split = (
+        "positional arguments (config, prompt) must appear before options "
+        "and contiguously at the front of the command line"
+    )
+
+    def is_option(token: str) -> bool:
+        return len(token) > 1 and token.startswith("-")
+
+    # Leading positional block: the contiguous positionals before the first
+    # option (possibly empty — the --agent service form has none).
+    front_end = 0
+    while front_end < len(tokens) and not is_option(tokens[front_end]):
+        front_end += 1
+    # Walk the option section.  A token is a *positional* when it does not
+    # start with "-" and was not consumed as an option value.
+    saw_value_option = False
+    positionals_after_options: list[int] = []
+    i = front_end
+    while i < len(tokens):
+        token = tokens[i]
+        if is_option(token):
+            if token == "--":
+                # Everything after "--" is positional.
+                positionals_after_options.extend(range(i + 1, len(tokens)))
+                break
+            if "=" not in token and _option_takes_value(parser, token):
+                saw_value_option = True
+                i += 2
+                continue
+            # A bare flag splits the positionals when positionals sit on
+            # both sides of it (config --flag prompt); it never retroactively
+            # splits a positional block that ended before the options began.
+            saw_value_option = saw_value_option or (
+                front_end > 0
+                and i + 1 < len(tokens)
+                and not is_option(tokens[i + 1])
+            )
+            i += 1
+            continue
+        positionals_after_options.append(i)
+        i += 1
+    if saw_value_option and front_end > 0 and positionals_after_options:
+        parser.error(split)
+
+
+def _option_takes_value(
+    parser: argparse.ArgumentParser, token: str
+) -> bool:
+    """Whether this option token consumes the next argv token as its value.
+
+    Flags (``nargs == 0``, e.g. ``--trace``) consume nothing; ``--opt=value``
+    carries its value in the same token.  Abbreviations are resolved against
+    the parser's option strings so a prefixed long option (``--sess`` for
+    ``--session-id``) is classified by the option it abbreviates; an unknown
+    token is assumed to take a value (argparse rejects it either way).
+    """
+    action = parser._option_string_actions.get(token)
+    if action is None:
+        matches = [
+            option
+            for option in parser._option_string_actions
+            if option.startswith(token)
+        ]
+        return len(matches) != 1 or parser._option_string_actions[matches[0]].nargs != 0
+    return action.nargs != 0
 
 
 def _load_interface(interface_name: str, **kwargs: Any) -> Any:
