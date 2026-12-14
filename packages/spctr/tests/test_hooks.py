@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import datetime
 import json
-import pathlib
 import re
 import shlex
 import time
@@ -305,52 +304,41 @@ class TestExecution:
     async def test_d1_r2_other_unserialisable_shapes_logged_never_raises(
         self, caplog, tmp_path
     ):
-        """D1-r2: the other non-serialisable shapes in the table —
-        datetime (second TypeError shape) and a ValueError-shaped payload
-        (a default serializer that raises ValueError for the value) —
-        are each logged to spctr.hooks, never raised, nothing spawned."""
+        """D1-r2: the other non-serialisable shapes in the table — a
+        second TypeError-shaped payload (datetime, then pathlib.Path) and
+        a ValueError-shaped payload (a circular reference, which
+        json.dumps rejects with ValueError, not TypeError) — are each
+        logged to spctr.hooks, never raised, nothing spawned."""
+        import pathlib
+
         caplog.set_level("INFO", logger="spctr.hooks")
-        marker_a = tmp_path / "a"
-        marker_b = tmp_path / "b"
 
-        # TypeError-shaped (datetime) payload.
-        hooks = [HookConfig(command=f"touch {shlex.quote(str(marker_a))}")]
-        await run_hooks(
-            hooks, "Stop",
-            {"session_id": "f1", "meta": datetime.datetime.now()},
-            interface=None,
-        )
-        assert not marker_a.exists()
-        assert "Stop" in caplog.text
+        # Each shape gets its own single-entry chain and marker: the
+        # marker proves nothing spawned, and clearing caplog per shape
+        # pins exactly one INFO record per failure.
+        shapes = [
+            ("datetime", {"session_id": "f1", "meta": datetime.datetime.now()}),
+            ("Path", {"session_id": "f1", "meta": pathlib.Path("/tmp/x")}),
+        ]
+        # ValueError-shaped payload: a circular reference built naturally,
+        # so the plain json.dumps inside run_hooks raises a real ValueError.
+        circular: dict = {"session_id": "f1"}
+        circular["self"] = circular
+        shapes.append(("circular reference", circular))
 
-        # ValueError-shaped payload: the serializer itself raises
-        # ValueError for an unserialisable value — exercised via a
-        # wrapper around json.dumps that forwards the real one.
-        def _value_error_dumps(p, *a, **kw):
-            kw.setdefault("default", _refuses)
-            return original_dumps(p, *a, **kw)
-
-        def _refuses(_value):
-            raise ValueError("fixture: value cannot be serialised")
-
-        caplog.clear()
-        hooks_b = [HookConfig(command=f"touch {shlex.quote(str(marker_b))}")]
-        import spctr.hooks as hooks_mod
-
-        original_dumps = hooks_mod.json.dumps
-        hooks_mod.json.dumps = _value_error_dumps
-        try:
-            await run_hooks(
-                hooks_b, "Stop", {"session_id": "f1", "meta": object()},
-                interface=None,
+        for index, (label, payload) in enumerate(shapes):
+            marker = tmp_path / f"marker-{index}"
+            hooks = [HookConfig(command=f"touch {shlex.quote(str(marker))}")]
+            caplog.clear()
+            # run_hooks must swallow the failure — no raise escapes.
+            await run_hooks(hooks, "Stop", payload, interface=None)
+            assert not marker.exists(), f"{label}: no hook may be spawned"
+            records = [r for r in caplog.records if r.name == "spctr.hooks"]
+            assert len(records) == 1, f"{label}: expected exactly one log record"
+            assert records[0].levelno == 20, f"{label}: expected INFO"  # INFO
+            assert "Stop" in records[0].getMessage(), (
+                f"{label}: the log line must name the event"
             )
-        finally:
-            hooks_mod.json.dumps = original_dumps
-        assert not marker_b.exists()
-        records = [r for r in caplog.records if r.name == "spctr.hooks"]
-        assert len(records) == 1
-        assert records[0].levelno == 20  # INFO
-        assert "Stop" in records[0].getMessage()
 
     async def test_d2_r1_non_serialisable_payload_skips_whole_chain(
         self, caplog, tmp_path
