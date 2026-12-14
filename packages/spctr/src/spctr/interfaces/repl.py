@@ -123,6 +123,39 @@ _COMMANDS = [
     "/model",
 ]
 
+# Message backgrounds for scrollback (spctr-29, FR1-2/FR4): the operator's
+# submitted message and the agent's committed reply get distinct backgrounds
+# so the two read as separate blocks.  Module-level strings — no config keys
+# this increment.  Both are dark 256-grey steps so Rich's coloured Markdown
+# foregrounds and the dim/italic thinking style stay legible on them in a
+# typical dark terminal; the values are ours to pick, the distinctness is the
+# contract.
+USER_MSG_STYLE = "on grey23"
+AGENT_MSG_STYLE = "on color(235)"
+
+
+def _no_color() -> bool:
+    """True when the environment asks for unstyled output (NO_COLOR)."""
+    return bool(int(os.environ.get("NO_COLOR", "0")))
+
+
+def render_user_echo(text: str) -> Text:
+    """Markup-safe echo of one submitted user message (spctr-29, FR1/FR3).
+
+    Returns a single Rich ``Text`` — a bold ``You:`` label plus the message
+    body with markup disabled, the same assemble idiom as
+    ``render_replay_items`` — carrying ``USER_MSG_STYLE`` on the Text, so
+    square-bracket tags in what the user typed appear verbatim and can never
+    be styled on or raise a markup error.  Multi-line input stays one block.
+    ``NO_COLOR`` strips the background (the label's bold foreground matches
+    the plain user rows of the replay transcript); the styles Rich emits for
+    them are plain text.
+    """
+    echo = Text.assemble(("You: ", "bold"), (text, ""))
+    if not _no_color():
+        echo.style = USER_MSG_STYLE
+    return echo
+
 
 def render_markdown(text: str, console: Console | None = None) -> Text | Markdown:
     """Return a Rich renderable for markdown text.
@@ -797,6 +830,9 @@ class REPLInterface:
                 if not self._running:
                     break
             else:
+                # Echo the submitted message to scrollback before the turn
+                # runs (spctr-29, FR1): agent output can never land above it.
+                self.console.print(render_user_echo(text))
                 await self._run_turn(agent, text)
 
         self.console.print("[dim]Bye.[/dim]")
@@ -963,9 +999,15 @@ class REPLInterface:
             thinking_acc.clear()
             live.update(_frame())
             if body.strip():
-                no_color = bool(int(os.environ.get("NO_COLOR", "0")))
+                no_color = _no_color()
+                # The agent background (spctr-29, FR2) goes on the print, not
+                # the renderable, so it stays out of the streaming frame and
+                # vanishes with NO_COLOR, which strips backgrounds.
                 self.console.print(
-                    render_markdown(body), highlight=not no_color, soft_wrap=True
+                    render_markdown(body),
+                    highlight=not no_color,
+                    soft_wrap=True,
+                    style=None if no_color else AGENT_MSG_STYLE,
                 )
                 committed_any = True
 
