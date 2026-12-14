@@ -1569,13 +1569,14 @@ class DiscordInterface:
 
     # Pattern 2: Plain text paths (common image extensions)
     plain_pattern = re.compile(
-      r"(/(?:\w+/)*\.(?:png|jpg|jpeg|gif|webp|bmp))",
+      r"(?<![\w:/.])(/[\w./-]+\.(?:png|jpg|jpeg|gif|webp|bmp))(?![\w])",
       re.IGNORECASE,
     )
-    for m in list(plain_pattern.finditer(text)):
-      img_path = m.group(1)
+    for img_path in dict.fromkeys(
+      m.group(1) for m in plain_pattern.finditer(text)
+    ):
       if await self._try_upload(img_path, channel_id):
-        text = text.replace(m.group(0), "📎 [image attached]")
+        text = text.replace(img_path, "📎 [image attached]")
 
     return text
 

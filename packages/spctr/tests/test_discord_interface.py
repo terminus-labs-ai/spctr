@@ -2506,3 +2506,91 @@ async def test_image_part_failure_falls_back_to_path_listing(
     assert not any(
         b.type == "image" for m in llm.requests[0].messages for b in m.content
     )
+
+
+# ---------------------------------------------------------------------------
+# Bare image-path upload in reply text (spc-1176)
+# ---------------------------------------------------------------------------
+
+def _image_upload_interface() -> DiscordInterface:
+    """Interface with a mock adapter exposing send_image."""
+    interface = DiscordInterface(config=DiscordConfig())
+    mock_adapter = _make_mock_adapter()
+    mock_adapter.send_image = AsyncMock()
+    interface._adapter = mock_adapter
+    return interface
+
+
+@pytest.mark.asyncio
+async def test_bare_image_path_with_hyphens_uploads(tmp_path) -> None:
+    """spc-1176: a plain absolute path containing hyphens, underscores and
+    digits is detected and uploaded, mid-sentence and before a period."""
+    interface = _image_upload_interface()
+    img = tmp_path / "concept-art" / "adventurer-01" / "adventurer-01_00001_.png"
+    img.parent.mkdir(parents=True)
+    img.write_bytes(b"\x89PNG")
+    text = f"I saved the sprite to {img}. Hope you like it!"
+
+    result = await interface._upload_images_in_text(text, channel_id=12345)
+
+    interface._adapter.send_image.assert_awaited_once_with(12345, Path(img))
+    assert "📎 [image attached]" in result
+    assert str(img) not in result
+
+
+@pytest.mark.asyncio
+async def test_bare_image_path_uploads_once_when_repeated(tmp_path) -> None:
+    """A path mentioned twice in one reply uploads once; both mentions
+    are replaced."""
+    interface = _image_upload_interface()
+    img = tmp_path / "art-01" / "pic_01.png"
+    img.parent.mkdir(parents=True)
+    img.write_bytes(b"\x89PNG")
+    text = f"See {img} for details; again, {img} is the file."
+
+    result = await interface._upload_images_in_text(text, channel_id=12345)
+
+    interface._adapter.send_image.assert_awaited_once_with(12345, Path(img))
+    assert result.count("📎 [image attached]") == 2
+    assert str(img) not in result
+
+
+@pytest.mark.asyncio
+async def test_url_and_relative_image_paths_not_uploaded(tmp_path) -> None:
+    """URLs and relative paths that merely contain an image filename are
+    not treated as local files."""
+    interface = _image_upload_interface()
+    text = "Check https://example.com/img/a.png or rel/dir/a.png instead."
+
+    result = await interface._upload_images_in_text(text, channel_id=12345)
+
+    interface._adapter.send_image.assert_not_awaited()
+    assert result == text
+
+
+@pytest.mark.asyncio
+async def test_markdown_image_still_uploads(tmp_path) -> None:
+    """Regression guard: pattern 1 ![alt](/path) keeps working."""
+    interface = _image_upload_interface()
+    img = tmp_path / "shot.png"
+    img.write_bytes(b"\x89PNG")
+    text = f"Here it is: ![alt]({img})"
+
+    result = await interface._upload_images_in_text(text, channel_id=12345)
+
+    interface._adapter.send_image.assert_awaited_once_with(12345, Path(img))
+    assert "📎 [image attached]" in result
+    assert str(img) not in result
+
+
+@pytest.mark.asyncio
+async def test_bare_image_path_missing_file_not_uploaded(tmp_path) -> None:
+    """A bare path to a file that does not exist is left alone."""
+    interface = _image_upload_interface()
+    missing = tmp_path / "nope" / "gone.png"
+    text = f"Saved to {missing} — check it out."
+
+    result = await interface._upload_images_in_text(text, channel_id=12345)
+
+    interface._adapter.send_image.assert_not_awaited()
+    assert result == text
