@@ -317,9 +317,12 @@ def test_ac2_r1_invariant_comments_present_at_both_sites():
 
     source = Path(session_module.__file__).read_text(encoding="utf-8")
     # Accumulation site: invariant comment naming the _stream_turn/self._lock
-    # serialization, immediately above the per-turn accumulator binding.
+    # serialization, immediately above the per-turn accumulator binding. The
+    # negative lookahead pins adjacency: no OTHER spc-1187 marker may sit
+    # between the comment and the code line (else one distant comment could
+    # satisfy both site checks).
     acc_match = re.search(
-        r"# spc-1187 invariant.*?self\._stop_text_acc = turn_stop_text",
+        r"# spc-1187 invariant(?:(?!# spc-1187).)*?self\._stop_text_acc = turn_stop_text",
         source,
         re.DOTALL,
     )
@@ -328,9 +331,9 @@ def test_ac2_r1_invariant_comments_present_at_both_sites():
         "invariant is missing"
     )
     assert "_lock" in acc_match.group(0)
-    # Stop-hook read site: validity comment before the join.
+    # Stop-hook read site: validity comment immediately before the join.
     read_match = re.search(
-        r"# spc-1187:.*?last_text = \"\"\.join\(turn_stop_text\)",
+        r"# spc-1187:(?:(?!# spc-1187).)*?last_text = \"\"\.join\(turn_stop_text\)",
         source,
         re.DOTALL,
     )
