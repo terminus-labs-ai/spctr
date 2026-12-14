@@ -24,6 +24,7 @@ agent:
   #   command_timeout_seconds: 600.0
   #   agent_timeout_seconds: 600.0
   #   zulip_topic: schedules
+  #   # invalid_notice_channel_id: ""   # fallback channel for invalid-file notices (empty: log only)
   #   # store_path: ~/.sr2/state/{agent}/schedules/
   #   # Every string the schedule tool shows or advertises (spc-1097);
   #   # defaults are the spec strings, shown here unchanged.
@@ -42,6 +43,7 @@ agent:
   #     never_run_label: never run
   #     cancelled_message: "Cancelled schedule {id}"
   #     executed_message: "Schedule {id} executed. Next run remains as scheduled."
+  #     invalid_file_notice: "⚠️ Schedule file {filename} is invalid and will not run: {reason}"
   #     need_interface_error: "Error: Schedules need the Discord interface"
   #     cross_platform_error: "Error: Cross-platform schedules are not supported"
   #     resolver_unusable_error: "Error: channel lookup returned an unusable result"

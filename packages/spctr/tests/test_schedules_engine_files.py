@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from spctr.config import ScheduleTextsConfig
 from spctr.schedules import AgentResult, Schedule, ScheduleEngine, ScheduleStore
 
 UTC = ZoneInfo("UTC")
@@ -30,15 +31,19 @@ class Clock:
 
 
 class Harness:
-    def __init__(self, tmp_path: Path, platform: str = "discord") -> None:
+    def __init__(self, tmp_path: Path, platform: str = "discord",
+                 invalid_notice_channel_id: str = "", texts=None) -> None:
         self.dir = tmp_path / "schedules"
         self.store = ScheduleStore(self.dir, agent="miranda")
         self.clock = Clock(NOW)
         self.sent: list[tuple[str, str]] = []
+        self.topics: list[str] = []
         self.instructions: list[str] = []
         self.tmp = tmp_path
         self.on_agent_run = None
         self._platform = platform
+        self._invalid_notice_channel_id = invalid_notice_channel_id
+        self._texts = texts
         self.engine = self._new_engine()
 
     def _new_engine(self) -> ScheduleEngine:
@@ -46,6 +51,8 @@ class Harness:
             self.store, send=self._send, poll_seconds=POLL, tz=UTC,
             agent_name="test", platform=self._platform, clock=self.clock,
             agent_runner=self._runner,
+            invalid_notice_channel_id=self._invalid_notice_channel_id,
+            texts=self._texts,
         )
 
     def restart(self) -> None:
@@ -54,8 +61,9 @@ class Harness:
         self.store = ScheduleStore(self.dir, agent="miranda")
         self.engine = self._new_engine()
 
-    async def _send(self, row: Schedule, content: str) -> None:
+    async def _send(self, row, content: str) -> None:
         self.sent.append((row.dest_channel_id, content))
+        self.topics.append(row.topic)
 
     async def _runner(self, target, instruction, *, timeout, agent, clock):
         self.instructions.append(instruction)
@@ -272,6 +280,113 @@ class TestAC42Invalid:
         _replace_line(path, "61 7 * * *", "0 7 * * *")
         await h.poll_at(NOW + timedelta(seconds=30))
         assert h.store.get("fixme").next_run_at == TOMORROW_7
+
+
+# ---------------------------------------------------------------------------
+# Invalid-file channel notices: a bad file posts once per content hash,
+# never silently.
+# ---------------------------------------------------------------------------
+
+class TestInvalidFileNotice:
+    async def test_notice_posts_to_file_channel(self, tmp_path):
+        h = Harness(tmp_path, platform="zulip")
+        h.write("bad", [
+            "cron: \"61 * * * *\"", "type: command", "command: \"x\"",
+            "platform: zulip", "channel: \"48\"", "topic: \"feed\"",
+        ])
+        await h.poll_at(NOW)
+        assert len(h.sent) == 1
+        assert h.sent[0][0] == "48"
+        assert h.topics == ["feed"]
+        assert "bad.md" in h.sent[0][1] and "invalid cron" in h.sent[0][1]
+
+    async def test_notice_dedupes_per_content_hash(self, tmp_path):
+        h = Harness(tmp_path, platform="zulip")
+        path = h.write("bad", [
+            "cron: \"61 * * * *\"", "type: command", "command: \"x\"",
+            "platform: zulip", "channel: \"48\"",
+        ])
+        await h.poll_at(NOW)
+        await h.poll_at(NOW + timedelta(seconds=30))
+        assert len(h.sent) == 1
+        _replace_line(path, "61 * * * *", "62 * * * *")
+        await h.poll_at(NOW + timedelta(seconds=60))
+        assert len(h.sent) == 2
+
+    async def test_other_platform_file_not_posted(self, tmp_path):
+        h = Harness(tmp_path, platform="discord",
+                    invalid_notice_channel_id="99")
+        h.write("zbad", [
+            "cron: \"61 * * * *\"", "type: command", "command: \"x\"",
+            "platform: zulip", "channel: \"48\"",
+        ])
+        await h.poll_at(NOW)
+        assert h.sent == []
+
+    async def test_hintless_file_posts_to_fallback(self, tmp_path):
+        h = Harness(tmp_path, invalid_notice_channel_id="99")
+        h.write("broken", ["cron: [unclosed"])
+        await h.poll_at(NOW)
+        assert len(h.sent) == 1
+        assert h.sent[0][0] == "99" and h.topics == [""]
+        assert "broken.md" in h.sent[0][1]
+        await h.poll_at(NOW + timedelta(seconds=30))
+        assert len(h.sent) == 1
+
+    async def test_no_fallback_logs_only(self, tmp_path, caplog):
+        h = Harness(tmp_path)
+        h.write("broken", ["cron: [unclosed"])
+        with caplog.at_level(logging.INFO):
+            await h.poll_at(NOW)
+        assert h.sent == []
+        errs = [
+            r for r in caplog.records
+            if r.levelno == logging.ERROR
+            and r.name == "spctr.schedules.engine"
+            and "file=broken.md" in r.getMessage()
+        ]
+        assert len(errs) == 1
+
+    async def test_failed_notice_post_does_not_stop_poll(self, tmp_path, caplog):
+        h = Harness(tmp_path)
+        h.write("bad", [
+            "cron: \"61 * * * *\"", "type: command", "command: \"x\"",
+            "platform: discord", "channel: \"48\"",
+        ])
+        h.command_file("sibling", PAST, cron="* * * * *")
+
+        notice_attempts = 0
+
+        async def failing(row, content):
+            nonlocal notice_attempts
+            if row.dest_channel_id == "48":
+                notice_attempts += 1
+                raise RuntimeError("post failed")
+            h.sent.append((row.dest_channel_id, content))
+            h.topics.append(row.topic)
+
+        h.engine._send = failing
+        with caplog.at_level(logging.INFO):
+            await h.poll_at(NOW)
+        assert h.fired("sibling") == 1
+        assert notice_attempts == 1
+        assert any(
+            r.levelno == logging.ERROR and "post failed" in (r.exc_info[1].args[0] if r.exc_info else "")
+            for r in caplog.records
+        )
+        # Deduped despite the failure: a second poll does not retry the post.
+        await h.poll_at(NOW + timedelta(seconds=30))
+        assert notice_attempts == 1
+
+    async def test_overridden_notice_text(self, tmp_path):
+        texts = ScheduleTextsConfig(invalid_file_notice="BAD {filename}: {reason}")
+        h = Harness(tmp_path, texts=texts)
+        h.write("bad", [
+            "cron: \"61 * * * *\"", "type: command", "command: \"x\"",
+            "platform: discord", "channel: \"48\"",
+        ])
+        await h.poll_at(NOW)
+        assert h.sent == [("48", "BAD bad.md: invalid cron expression '61 * * * *'")]
 
 
 # ---------------------------------------------------------------------------

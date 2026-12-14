@@ -425,6 +425,8 @@ class Runtime:
             tz=tz,
             command_timeout=block.command_timeout_seconds,
             agent_timeout=block.agent_timeout_seconds,
+            invalid_notice_channel_id=block.invalid_notice_channel_id,
+            texts=block.texts,
         )
         self._schedules_seq += 1
 

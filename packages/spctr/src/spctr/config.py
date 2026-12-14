@@ -194,6 +194,7 @@ class ScheduleTextsConfig(BaseModel):
         cancelled_schedule_error    {id}
         cancelled_message           {id}
         executed_message            {id}
+        invalid_file_notice         {filename} {reason}
     """
 
     # --- Tool schema (model-facing) --------------------------------------
@@ -223,6 +224,9 @@ class ScheduleTextsConfig(BaseModel):
     never_run_label: str = "never run"
     cancelled_message: str = "Cancelled schedule {id}"
     executed_message: str = "Schedule {id} executed. Next run remains as scheduled."
+    invalid_file_notice: str = (
+        "⚠️ Schedule file {filename} is invalid and will not run: {reason}"
+    )
 
     # --- Errors and refusals ----------------------------------------------
     need_interface_error: str = "Error: Schedules need the Discord interface"
@@ -275,6 +279,10 @@ class SchedulesConfig(BaseModel):
         agent_timeout_seconds: Default timeout for agent payloads (spc-187).
         zulip_topic: Default post topic for schedules created from Zulip,
             and for a Zulip schedule file without a ``topic`` key (FR47).
+        invalid_notice_channel_id: Fallback channel for the engine's
+            invalid-file notice when the file carries no usable
+            destination (platform-native channel ID); empty means log
+            only.
         texts: Every model-/user-facing string of the ``schedule`` tool
             (spc-1097, YAML-parameter mandate); defaults are the
             spec-pinned strings. See :class:`ScheduleTextsConfig`.
@@ -287,6 +295,7 @@ class SchedulesConfig(BaseModel):
     command_timeout_seconds: float = Field(default=600.0, gt=0)
     agent_timeout_seconds: float = Field(default=600.0, gt=0)
     zulip_topic: str = "schedules"
+    invalid_notice_channel_id: str = ""
     texts: ScheduleTextsConfig = Field(default_factory=ScheduleTextsConfig)
 
     def resolved_store_path(self, agent_name: str) -> str:

@@ -435,6 +435,8 @@ class DiscordInterface:
       command_timeout=schedules.command_timeout,
       agent_timeout=schedules.agent_timeout,
       platform="discord",
+      invalid_notice_channel_id=schedules.invalid_notice_channel_id,
+      texts=schedules.texts,
     )
     # Wire the engine into the tool so run_now works.
     if hasattr(schedules, "tool") and schedules.tool is not None:

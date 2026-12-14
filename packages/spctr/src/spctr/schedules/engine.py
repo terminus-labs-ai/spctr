@@ -13,8 +13,10 @@ Payloads run serially (one at a time per process). A payload failure
 never stops the engine (FR29).
 
 Each poll scans the store directory (spc-995, FR39–FR44): leftover temp
-files are swept; invalid files are skipped and logged at ERROR once per
-content hash; a file first seen without ``next_run_at`` is scheduled for
+files are swept; invalid files are skipped, logged at ERROR once per
+content hash, and posted once to the file's destination channel (or
+``schedules.invalid_notice_channel_id``) so a bad file never fails
+silently; a file first seen without ``next_run_at`` is scheduled for
 its next occurrence (never retro-fires); a file first seen with a past
 ``next_run_at`` follows the FR30 ``on_miss`` policy; a cron edit
 reschedules; ``enabled: false`` files are never due or advanced, and a
@@ -30,13 +32,23 @@ import contextlib
 import json
 import logging
 from datetime import datetime, timedelta
-from typing import Awaitable, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable
 from zoneinfo import ZoneInfo
 
 from spctr.schedules.agent import AgentResult, run_agent_dispatch, split_message
 from spctr.schedules.command import CommandResult, run_command
 from spctr.schedules.cron import CronSpec, parse_cron
-from spctr.schedules.store import CLAIM_SENTINEL, InvalidEntry, Schedule, ScheduleStore
+from spctr.schedules.store import (
+    CLAIM_SENTINEL,
+    ChannelDestination,
+    Destination,
+    InvalidEntry,
+    Schedule,
+    ScheduleStore,
+)
+
+if TYPE_CHECKING:
+    from spctr.config import ScheduleTextsConfig
 
 logger = logging.getLogger(__name__)
 
@@ -49,23 +61,31 @@ class ScheduleEngine:
 
     Args:
         store: The agent's persistent schedule store.
-        send: ``async (row, content) -> None``. *row* is the firing
-            :class:`Schedule`; the callable posts to
-            ``row.dest_channel_id`` and reads ``row.topic`` for
-            platform-specific destination detail (a Zulip stream topic;
-            empty for Discord rows). Must raise on failure.
+        send: ``async (row, content) -> None``. *row* is a
+            :class:`~spctr.schedules.store.Destination` (the firing
+            :class:`Schedule`, or an :class:`InvalidEntry` /
+            :class:`ChannelDestination` for an invalid-file notice); the
+            callable posts to ``row.dest_channel_id`` and reads
+            ``row.topic`` for platform-specific destination detail (a
+            Zulip stream topic; empty for Discord rows). Must raise on
+            failure.
         poll_seconds: Seconds between polls.
         tz: IANA zone for cron interpretation.
         agent_name: Agent name for log lines.
         command_timeout: Default timeout for command payloads.
         platform: The platform this engine serves (spc-176 scoping).
         clock: Callable returning the current UTC datetime.
+        invalid_notice_channel_id: Fallback channel for an invalid-file
+            notice whose file carries no destination (``schedules.
+            invalid_notice_channel_id``); empty means log only.
+        texts: ``agent.schedules.texts``; the invalid-file notice text
+            lives there per the YAML-parameter mandate.
     """
 
     def __init__(
         self,
         store: ScheduleStore,
-        send: Callable[[Schedule, str], Awaitable[None]],
+        send: Callable[[Destination, str], Awaitable[None]],
         *,
         poll_seconds: float,
         tz: ZoneInfo,
@@ -76,9 +96,19 @@ class ScheduleEngine:
         clock: Callable[[], datetime] | None = None,
         agent_runner: Callable | None = None,
         on_runs_changed: Callable[[int], None] | None = None,
+        invalid_notice_channel_id: str = "",
+        texts: ScheduleTextsConfig | None = None,
     ) -> None:
         self._schedule_store = store
         self._send = send
+        self._invalid_notice_channel_id = invalid_notice_channel_id
+        if texts is None:
+            # Deferred: spctr.config imports the interfaces, which import
+            # this module (same reason as schedule_tool._default_texts).
+            from spctr.tools.schedule_tool import _default_texts
+
+            texts = _default_texts()
+        self._texts = texts
         self._poll_seconds = poll_seconds
         self._timezone = tz
         self._name = agent_name
@@ -211,8 +241,28 @@ class ScheduleEngine:
             await self._poll_once()
             await asyncio.sleep(self._poll_seconds)
 
-    def _report_invalid(self, invalid: list[InvalidEntry]) -> None:
-        """FR40: one ERROR line per invalid file per content hash."""
+    def _notice_dest(self, entry: InvalidEntry) -> Destination | None:
+        """Where this engine posts the invalid-file notice, or None.
+
+        A file naming this engine's platform posts to its own
+        ``channel`` when it has one, else to the fallback; a file naming
+        another platform is none of this engine's business; a file whose
+        destination hint is empty posts to the fallback (platform-less
+        engines in tests follow the platform-named path). An empty
+        ``invalid_notice_channel_id`` means log only.
+        """
+        if entry.platform:
+            if self._platform is not None and entry.platform != self._platform:
+                return None
+            if entry.dest_channel_id:
+                return entry
+        if not self._invalid_notice_channel_id:
+            return None
+        return ChannelDestination(dest_channel_id=self._invalid_notice_channel_id)
+
+    async def _report_invalid(self, invalid: list[InvalidEntry]) -> None:
+        """FR40: one ERROR line and one channel notice per invalid file
+        per content hash; a failed post never stops the poll."""
         for entry in invalid:
             key = (entry.filename, entry.content_hash)
             if key in self._invalid_logged:
@@ -222,6 +272,21 @@ class ScheduleEngine:
                 "schedule file invalid: agent=%s file=%s reason=%s",
                 self._name, entry.filename, entry.reason,
             )
+            dest = self._notice_dest(entry)
+            if dest is None:
+                continue
+            try:
+                await self._send(
+                    dest,
+                    self._texts.invalid_file_notice.format(
+                        filename=entry.filename, reason=entry.reason
+                    ),
+                )
+            except Exception:
+                logger.exception(
+                    "schedule invalid notice post failed: agent=%s file=%s",
+                    self._name, entry.filename,
+                )
 
     async def _reschedule(self, sched: Schedule, now: datetime, what: str) -> bool:
         """Silently set ``next_run_at`` to the next occurrence after *now*."""
@@ -281,7 +346,7 @@ class ScheduleEngine:
         except OSError:
             logger.exception("schedule temp sweep error: agent=%s", self._name)
         rows, invalid = await asyncio.to_thread(self._schedule_store.scan)
-        self._report_invalid(invalid)
+        await self._report_invalid(invalid)
         present = {row.id for row in rows}
         for gone in set(self._seen) - present:
             del self._seen[gone]

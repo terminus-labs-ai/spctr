@@ -34,7 +34,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Protocol
 
 import yaml
 
@@ -112,17 +112,40 @@ class Schedule:
     topic: str = ""
 
 
+class Destination(Protocol):
+    """What an interface ``send`` needs to route a post: a platform-native
+    channel id and a Zulip topic (empty for Discord rows)."""
+
+    dest_channel_id: str
+    topic: str
+
+
+@dataclass(frozen=True)
+class ChannelDestination:
+    """A bare send destination: channel id plus optional Zulip topic."""
+
+    dest_channel_id: str
+    topic: str = ""
+
+
 @dataclass(frozen=True)
 class InvalidEntry:
     """A file the scan could not parse as a Schedule (FR40).
 
     ``content_hash`` is the SHA-256 of the file's content, so the engine
-    logs an invalid file at most once per content hash.
+    logs an invalid file at most once per content hash.  ``platform``,
+    ``dest_channel_id`` and ``topic`` carry the file's frontmatter
+    destination hint when its head still parses as a mapping (empty
+    otherwise), so the engine's invalid-file notice can reach the
+    channel the file was meant to post in.
     """
 
     filename: str
     reason: str
     content_hash: str = ""
+    platform: str = ""
+    dest_channel_id: str = ""
+    topic: str = ""
 
 
 def _ts(value: datetime) -> str:
@@ -282,6 +305,34 @@ def _content_hash(path: Path, text: str | None) -> str:
         return hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:
         return ""
+
+
+def _dest_fields(data: dict) -> tuple[str, str, str]:
+    """Frontmatter ``platform``/``channel``/``topic`` as a row's
+    ``platform``/``dest_channel_id``/``topic`` (FR9/FR38/FR47)."""
+    return (
+        str(data.get("platform", "") or ""),
+        str(data.get("channel", "") or ""),
+        str(data.get("topic", "") or ""),
+    )
+
+
+def _invalid_dest(text: str | None) -> tuple[str, str, str]:
+    """Destination hint for an invalid file: its frontmatter
+    ``platform``/``channel``/``topic`` when the head still parses as a
+    mapping, empty strings otherwise."""
+    if text is None:
+        return "", "", ""
+    doc = _split_document(text)
+    if doc is None:
+        return "", "", ""
+    try:
+        data = yaml.safe_load(doc["head"]) or {}
+    except yaml.YAMLError:
+        return "", "", ""
+    if not isinstance(data, dict):
+        return "", "", ""
+    return _dest_fields(data)
 
 
 def _runtime_list(row: Schedule) -> list[tuple[str, str]]:
@@ -461,6 +512,7 @@ class ScheduleStore:
             return None, "platform required", None
         if platform not in ("discord", "zulip"):
             return None, f"invalid platform {platform!r}", None
+        _, dest_channel_id, topic = _dest_fields(data)
         raw_next = data.get("next_run_at")
         if raw_next is None or raw_next in ("", "null"):
             next_run_at = None
@@ -487,7 +539,7 @@ class ScheduleStore:
             platform=str(platform),
             requester_id=str(data.get("requester_id", "")),
             requester_mention=str(data.get("requester_mention", "")),
-            dest_channel_id=str(data.get("channel", "") or ""),
+            dest_channel_id=dest_channel_id,
             dest_channel_name="",
             label=str(data.get("label", "")),
             cron=str(data["cron"]),
@@ -500,7 +552,7 @@ class ScheduleStore:
             status="paused" if not enabled else "active",
             last_status=(str(data["last_status"]) if data.get("last_status") else None),
             last_error=(str(data["last_error"]) if data.get("last_error") else None),
-            topic=str(data.get("topic", "") or ""),
+            topic=topic,
         )
         return row, None, {
             "user": ordered,
@@ -827,11 +879,15 @@ class ScheduleStore:
                 text = self._read_file(path.name)
                 row, reason, _extra = self._parse_file(path.name, text)
                 if row is None:
+                    platform, dest_channel_id, topic = _invalid_dest(text)
                     invalid.append(
                         InvalidEntry(
                             filename=path.name,
                             reason=reason,
                             content_hash=_content_hash(path, text),
+                            platform=platform,
+                            dest_channel_id=dest_channel_id,
+                            topic=topic,
                         )
                     )
                 else:
