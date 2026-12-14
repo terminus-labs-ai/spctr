@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sr2.config.models import PipelineConfig
 
 from spctr.config_merge import merge_configs
@@ -152,6 +152,21 @@ class RemindersConfig(BaseModel):
                 Path(self.store_path.replace("{agent}", agent_name)).expanduser()
             )
         return str(resolve_sr2_home() / "reminders" / agent_name)
+
+
+class HookConfig(BaseModel):
+    """One lifecycle hook: a shell command plus an optional interface filter.
+
+    Attributes:
+        command: Shell command to run for the hook event. It receives the
+            event payload as JSON on stdin (spc-1180, FR 3/FR 4).
+        interfaces: Optional interface-name filter. When set, the hook runs
+            only for sessions whose interface is in this list; when None,
+            it runs on every interface (FR 2).
+    """
+
+    command: str
+    interfaces: list[str] | None = None
 
 
 class ScheduleTextsConfig(BaseModel):
@@ -407,6 +422,30 @@ class SpctrConfig(BaseModel):
             "is set."
         ),
     )
+    hooks: dict[str, list[HookConfig]] = Field(
+        default_factory=dict,
+        description=(
+            "Lifecycle hooks: event name -> ordered hook list. "
+            "Events: SessionStart, UserPromptSubmit, Stop; "
+            "AskUserQuestion is reserved and not emitted."
+        ),
+    )
+
+    @field_validator("hooks")
+    @classmethod
+    def _hooks_keys_are_known_events(cls, value: dict[str, Any]) -> dict[str, Any]:
+        # Lazy: hooks.py types itself against HookConfig, so importing it
+        # at module scope would make config <-> hooks circular.
+        from spctr.hooks import EVENTS
+
+        unknown = sorted(key for key in value if key not in EVENTS)
+        if unknown:
+            raise ValueError(
+                "unknown hook event name "
+                + ", ".join(repr(name) for name in unknown)
+                + f"; known events are {', '.join(sorted(EVENTS))}."
+            )
+        return value
 
     @property
     def active_model_config(self) -> ModelConfig:

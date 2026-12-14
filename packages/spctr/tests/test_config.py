@@ -5,6 +5,7 @@ import pytest
 from pydantic import ValidationError
 from spctr.config import (
     AgentConfig,
+    HookConfig,
     ModelConfig,
     SpctrConfig,
     ToolConfig,
@@ -153,3 +154,86 @@ class TestLoadConfig:
             assert cfg.agent is not None
             assert cfg.models is not None
             assert cfg.pipeline is not None
+
+
+# ----------------------------------------------------------------------
+# hooks — lifecycle hook config validation (spc-1180, AC 1 / FR 1)
+# The runner side (AC 2, AC 3) lives in test_hooks.py.
+# ----------------------------------------------------------------------
+
+
+def _pipeline_dict() -> dict:
+    return {
+        "layers": [
+            {
+                "name": "system",
+                "target": "system",
+                "resolvers": [{"type": "static", "config": {"text": "Hello"}}],
+            }
+        ]
+    }
+
+
+def _config(**overrides) -> SpctrConfig:
+    base = {
+        "agent": {},
+        "models": {"default": {"model": "openai/gpt-4o"}},
+        "pipeline": _pipeline_dict(),
+    }
+    base.update(overrides)
+    return SpctrConfig(**base)
+
+
+class TestSpctrConfigHooksValidation:
+    def test_ac1_r1_unknown_key_fails_load_naming_key(self):
+        """AC1-r1: SpctrConfig fixture with hooks={"Bogus": [{"command":
+        "true"}]} raises on load, and the error text contains `Bogus`."""
+        with pytest.raises(ValidationError) as excinfo:
+            _config(hooks={"Bogus": [{"command": "true"}]})
+        assert "Bogus" in str(excinfo.value)
+        # The offending key is named as the problem, not buried in a
+        # generic message.
+        assert "hooks" in str(excinfo.value)
+
+    def test_ac1_r2_askuserquestion_reserved_accepted(self):
+        """AC1-r2: hooks={"AskUserQuestion": [{"command": "true"}]} loads
+        successfully; AskUserQuestion is accepted as reserved (in
+        hooks.EVENTS). No-emission assertion lives in test_hooks.py
+        (test_ac1_r2_..._and_not_emitted)."""
+        cfg = _config(hooks={"AskUserQuestion": [{"command": "true"}]})
+        assert cfg.hooks["AskUserQuestion"] == [HookConfig(command="true")]
+
+    def test_mixed_valid_and_invalid_key_names_invalid(self):
+        """A valid key alongside an invalid one still fails, naming the
+        invalid key."""
+        with pytest.raises(ValidationError) as excinfo:
+            _config(hooks={
+                "Stop": [{"command": "true"}],
+                "Stopped": [{"command": "true"}],
+            })
+        message = str(excinfo.value)
+        assert "Stopped" in message
+        # The offending key is named in the "unknown hook event name" part
+        # of the message; the known-events list that follows is not the
+        # offender.
+        offending = message.split("unknown hook event name", 1)[1]
+        offending = offending.split(";", 1)[0].strip()
+        assert offending == "'Stopped'"
+
+    def test_known_event_keys_load(self):
+        """All emitted events plus the reserved one load without error."""
+        cfg = _config(hooks={
+            "SessionStart": [{"command": "true"}],
+            "UserPromptSubmit": [{"command": "true"}],
+            "Stop": [{"command": "true"}],
+            "AskUserQuestion": [{"command": "true", "interfaces": ["repl"]}],
+        })
+        assert set(cfg.hooks) == {
+            "SessionStart", "UserPromptSubmit", "Stop", "AskUserQuestion"
+        }
+        assert cfg.hooks["AskUserQuestion"][0].interfaces == ["repl"]
+
+    def test_hooks_default_empty(self):
+        """FR 1: the hooks field defaults to an empty mapping."""
+        cfg = _config()
+        assert cfg.hooks == {}
