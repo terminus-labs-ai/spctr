@@ -965,6 +965,61 @@ created on its platform.
 
 ---
 
+## Hooks
+
+Top-level `hooks` maps a lifecycle event name to an ordered list of hook
+entries (spc-1180, spec `autohooks`). Each entry runs a shell command when
+the event fires; the chain for one event runs sequentially in config order.
+Default is empty: with no hooks configured no subprocess is spawned anywhere.
+
+```yaml
+hooks:
+  SessionStart:
+    - command: gmap hook SessionStart
+  UserPromptSubmit:
+    - command: gmap hook UserPromptSubmit
+  Stop:
+    - command: gmap hook Stop
+      interfaces: [zulip]   # optional: run only on these interfaces
+```
+
+### Event keys
+
+Only the four names in `hooks.EVENTS` are accepted as mapping keys; any
+other key fails config load with an error naming the offending key.
+
+| Event | Emitted | Fires when |
+|---|---|---|
+| `SessionStart` | yes | A session is created (`Runtime.new_session`) |
+| `UserPromptSubmit` | yes | At the top of `Session.stream_message`, before the turn runs |
+| `Stop` | yes | At the `turn.complete` point of a turn |
+| `AskUserQuestion` | no — reserved | Never emitted in this increment; accepted as a key only |
+
+### Hook entry fields
+
+| Field | Type | Default | Behavior |
+|---|---|---|---|
+| `command` | `str` | required | Shell command run for the event. It receives the event payload as JSON on stdin. |
+| `interfaces` | `list[str]` | `null` | Interface-name filter. When set, the entry runs only for sessions whose interface is in the list; when omitted/null, it runs on every interface. |
+
+The payload is Claude-compatible:
+`{"session_id": "<frame_id>", "hook_event_name": "<Event>", "interface": "<interface name or null>"}`.
+`Stop` additionally carries `"background_tasks": []` (shape-only until real
+background tasks exist) and `"last_assistant_message": <final assistant text
+or null>`.
+
+### Fire-and-forget semantics
+
+Hooks are fire-and-forget: the turn never waits for the chain, never blocks,
+and is never affected by it. A hook that exits non-zero, times out or cannot
+be spawned is logged (logger `spctr.hooks`) and neither the turn, the
+session, nor later entries in the chain are affected — hook failures never
+raise. Each entry has a fixed 10 s timeout (`HOOK_TIMEOUT_S`), not
+configurable in increment 1. Hook output is never fed back into the
+conversation: a hook cannot block, rewrite or inject anything.
+
+---
+
 ## Live reload
 
 A long-running interface re-reads the **whole resolved config on every inbound

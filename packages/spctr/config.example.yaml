@@ -188,6 +188,22 @@ pipeline:
             summarization_prompt: "Summarize the earlier conversation and tool work concisely, keeping file paths, decisions and open problems."
             summary_header: "[Summary of {count} earlier messages]"
 
+# Lifecycle hooks (spc-1180): event name -> ordered list of hook entries.
+# Each entry runs a shell command; the event payload is passed as JSON on
+# stdin. Chains are fire-and-forget: the turn never waits for them and
+# hook output is never fed back into the conversation. Per-entry timeout is
+# a fixed 10 s (HOOK_TIMEOUT_S). Keys must be SessionStart,
+# UserPromptSubmit, Stop, or the reserved (never-emitted) AskUserQuestion.
+# See docs/CONFIG-REFERENCE.md § Hooks.
+# hooks:
+#   SessionStart:
+#     - command: gmap hook SessionStart
+#   UserPromptSubmit:
+#     - command: gmap hook UserPromptSubmit
+#   Stop:
+#     - command: gmap hook Stop
+#       interfaces: [zulip]   # optional: run only on these interfaces
+
 # Zulip interface (--interface zulip) — see docs/CONFIG-REFERENCE.md
 # zulip:
 #   zuliprc: ~/.sr2/secrets/zulip/miranda.zuliprc   # bot credentials; never inline
