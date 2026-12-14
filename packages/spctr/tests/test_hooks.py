@@ -68,22 +68,24 @@ class TestHookConfigSchema:
         assert cfg.hooks == {"AskUserQuestion": [HookConfig(command="true")]}
         assert "AskUserQuestion" in EVENTS
 
-        # No emitter exists in this slice: run_hooks is never called from
-        # anywhere in src (scan the installed spctr package source tree).
+        # Emission points exist since spc-1181 (SessionStart,
+        # UserPromptSubmit, Stop), but AskUserQuestion stays reserved: no
+        # emitter references it outside config/hooks (src scan).
         import pathlib
 
         import spctr
 
         src_root = pathlib.Path(spctr.__file__).parent
-        pattern = re.compile(r"\brun_hooks\b")
+        pattern = re.compile(r"\bAskUserQuestion\b")
         offenders = []
         for path in src_root.rglob("*.py"):
-            if path.name == "hooks.py":
-                continue  # the definition itself
+            if path.name in {"hooks.py", "config.py"}:
+                continue  # the EVENTS set and the schema validator
             if pattern.search(path.read_text()):
                 offenders.append(str(path))
         assert offenders == [], (
-            f"run_hooks is called from src outside this slice: {offenders}"
+            f"AskUserQuestion is emitted in src, but must stay reserved "
+            f"this increment: {offenders}"
         )
 
     def test_known_events_accepted(self):
