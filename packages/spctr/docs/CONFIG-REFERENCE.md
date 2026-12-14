@@ -896,7 +896,6 @@ Template fields and their placeholders:
 | `unknown_action_error` | `{action}` |
 | `invalid_cron_error` | `{reason}` (parser message) |
 | `unknown_payload_type_error` | `{type}` |
-| `command_too_long_error`, `instruction_too_long_error` | `{max}` (FR25 size limits) |
 | `channel_not_found_error`, `channel_ambiguous_error` | `{channel}` |
 | `schedule_not_found_error`, `already_cancelled_error`, `cancel_failed_error`, `cancelled_schedule_error` | `{id}` |
 
@@ -953,9 +952,7 @@ result to the destination channel.
 - **Any other status** (`failed`, `needs-input`, `escalation`, `timeout`,
   `error`): posts one `⚠️` line naming the status. The schedule stays active.
 
-The `agent` field defaults to the creating agent. The `instruction` field
-is required (max 4000 characters, validated at create time). Prompt and
-envelope are logged under `~/.sr2/logs/schedules/<agent>/<YYYY-MM-DD>/`.
+The `agent` field defaults to the creating agent. The `instruction` field is required. Prompt and envelope are logged under `~/.sr2/logs/schedules/<agent>/<YYYY-MM-DD>/`.
 
 ### Platform scoping
 

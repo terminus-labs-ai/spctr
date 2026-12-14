@@ -186,8 +186,6 @@ class ScheduleTextsConfig(BaseModel):
         unknown_action_error        {action}
         invalid_cron_error          {reason}
         unknown_payload_type_error  {type}
-        command_too_long_error      {max}
-        instruction_too_long_error  {max}
         channel_not_found_error     {channel}
         channel_ambiguous_error     {channel}
         schedule_not_found_error    {id}
@@ -241,11 +239,9 @@ class ScheduleTextsConfig(BaseModel):
     command_required_error: str = (
         "Error: 'command' is required for a command payload"
     )
-    command_too_long_error: str = "Error: 'command' exceeds {max} characters"
     instruction_required_error: str = (
         "Error: 'instruction' is required for an agent payload"
     )
-    instruction_too_long_error: str = "Error: 'instruction' exceeds {max} characters"
     channel_not_found_error: str = (
         "Error: channel '{channel}' not found on this platform"
     )

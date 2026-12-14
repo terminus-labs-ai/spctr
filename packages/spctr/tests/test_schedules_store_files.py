@@ -1091,15 +1091,10 @@ class TestScanPrimitive:
         (base / "big.md").write_text(
             fence.format(keys=good_keys) + "x" * (64 * 1024), encoding="utf-8"
         )
-        (base / "bigbody.md").write_text(
-            "---\ncron: 0 7 * * *\ntype: agent\nplatform: discord\n---\n\n"
-            + "x" * 4001,
-            encoding="utf-8",
-        )
         valid, invalid = store.scan()
         assert valid == []
         reasons = {e.filename: e.reason for e in invalid}
-        assert set(reasons) == set(bad) | {"big.md", "bigbody.md"}
+        assert set(reasons) == set(bad) | {"big.md"}
         assert reasons["BAD.md"] == "invalid id stem"
         assert reasons["noplatform.md"] == "platform required"
         assert "cron" in reasons["nocron.md"]
@@ -1108,7 +1103,17 @@ class TestScanPrimitive:
         assert "enabled" in reasons["badenabled.md"]
         assert "platform" in reasons["badplatform.md"]
         assert "64 KiB" in reasons["big.md"]
-        assert "4000" in reasons["bigbody.md"]
+
+    def test_agent_body_over_4000_loads(self, tmp_path):
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        (tmp_path / "schedules" / "bigbody.md").write_text(
+            "---\ncron: 0 7 * * *\ntype: agent\nplatform: discord\n---\n\n"
+            + "x" * 5000,
+            encoding="utf-8",
+        )
+        valid, invalid = store.scan()
+        assert invalid == []
+        assert [s.id for s in valid] == ["bigbody"]
 
     def test_invalid_file_does_not_block_valid_sibling(self, tmp_path):
         """FR40: an invalid file is skipped entirely; siblings unaffected."""
