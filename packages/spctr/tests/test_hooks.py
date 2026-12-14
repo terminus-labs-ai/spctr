@@ -7,6 +7,7 @@ stdin, config order, failure isolation, per-session chain independence
 """
 from __future__ import annotations
 
+import datetime
 import json
 import re
 import shlex
@@ -281,3 +282,96 @@ class TestExecution:
         assert EVENTS == frozenset(
             {"SessionStart", "UserPromptSubmit", "Stop", "AskUserQuestion"}
         )
+
+    async def test_d1_r1_unserialisable_payload_logged_never_raises(
+        self, caplog, tmp_path
+    ):
+        """D1-r1: a payload containing a value json.dumps cannot serialise
+        (TypeError-shaped, e.g. object()) is logged to spctr.hooks and
+        run_hooks returns without raising; no entry is spawned."""
+        caplog.set_level("INFO", logger="spctr.hooks")
+        marker = tmp_path / "f"
+        hooks = [HookConfig(command=f"touch {shlex.quote(str(marker))}")]
+        payload = {"session_id": "f1", "meta": object()}
+        await run_hooks(hooks, "Stop", payload, interface=None)
+        # FR 3 / NFR: the failure is logged, never raised.
+        assert not marker.exists(), "no hook command may be spawned"
+        records = [r for r in caplog.records if r.name == "spctr.hooks"]
+        assert len(records) == 1
+        assert records[0].levelno == 20  # INFO
+        assert "Stop" in records[0].getMessage()
+
+    async def test_d1_r2_other_unserialisable_shapes_logged_never_raises(
+        self, caplog, tmp_path
+    ):
+        """D1-r2: the other non-serialisable shapes in the table — a
+        second TypeError-shaped payload (datetime, then pathlib.Path) and
+        a ValueError-shaped payload (a circular reference, which
+        json.dumps rejects with ValueError, not TypeError) — are each
+        logged to spctr.hooks, never raised, nothing spawned."""
+        import pathlib
+
+        caplog.set_level("INFO", logger="spctr.hooks")
+
+        # Each shape gets its own single-entry chain and marker: the
+        # marker proves nothing spawned, and clearing caplog per shape
+        # pins exactly one INFO record per failure.
+        shapes = [
+            ("datetime", {"session_id": "f1", "meta": datetime.datetime.now()}),
+            ("Path", {"session_id": "f1", "meta": pathlib.Path("/tmp/x")}),
+        ]
+        # ValueError-shaped payload: a circular reference built naturally,
+        # so the plain json.dumps inside run_hooks raises a real ValueError.
+        circular: dict = {"session_id": "f1"}
+        circular["self"] = circular
+        shapes.append(("circular reference", circular))
+
+        for index, (label, payload) in enumerate(shapes):
+            marker = tmp_path / f"marker-{index}"
+            hooks = [HookConfig(command=f"touch {shlex.quote(str(marker))}")]
+            caplog.clear()
+            # run_hooks must swallow the failure — no raise escapes.
+            await run_hooks(hooks, "Stop", payload, interface=None)
+            assert not marker.exists(), f"{label}: no hook may be spawned"
+            records = [r for r in caplog.records if r.name == "spctr.hooks"]
+            assert len(records) == 1, f"{label}: expected exactly one log record"
+            assert records[0].levelno == 20, f"{label}: expected INFO"  # INFO
+            assert "Stop" in records[0].getMessage(), (
+                f"{label}: the log line must name the event"
+            )
+
+    async def test_d2_r1_non_serialisable_payload_skips_whole_chain(
+        self, caplog, tmp_path
+    ):
+        """D2-r1: with a non-serialisable payload, a two-entry chain
+        spawns NOTHING — the skip precedes every entry, not just the
+        first."""
+        caplog.set_level("INFO", logger="spctr.hooks")
+        fa, fb = tmp_path / "a", tmp_path / "b"
+        hooks = [
+            HookConfig(command=f"touch {shlex.quote(str(fa))}"),
+            HookConfig(command=f"touch {shlex.quote(str(fb))}"),
+        ]
+        payload = {"session_id": "f1", "meta": object()}
+        await run_hooks(hooks, "Stop", payload, interface=None)
+        assert not fa.exists()
+        assert not fb.exists()
+        assert "Stop" in caplog.text
+
+    async def test_d3_r1_serialisable_payload_reaches_stdin_unchanged(
+        self, tmp_path
+    ):
+        """D3-r1: with the guard in place, the full serialisable FR 4
+        payload still reaches the hook's stdin byte-identical — no
+        wrapper, no key reordering, no default= coercion."""
+        out_file = tmp_path / "stdin.json"
+        payload = {
+            "session_id": "f1",
+            "hook_event_name": "Stop",
+            "interface": None,
+            "background_tasks": [],
+            "last_assistant_message": "done",
+        }
+        hooks = [HookConfig(command=f"cat > {shlex.quote(str(out_file))}")]
+        await run_hooks(hooks, "Stop", payload, interface=None)
+        assert json.loads(out_file.read_text()) == payload

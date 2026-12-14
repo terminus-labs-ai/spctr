@@ -42,7 +42,14 @@ async def run_hooks(
     `interfaces` against the passed `interface`, runs each surviving
     entry's command through the shell with the payload JSON on stdin,
     sequentially, in list order."""
-    payload_bytes = json.dumps(payload).encode("utf-8")
+    try:
+        payload_bytes = json.dumps(payload).encode("utf-8")
+    except (TypeError, ValueError) as e:  # payload not JSON-serialisable — never escape
+        logger.info(
+            "hook chain for event %s skipped: payload not JSON serialisable: %s",
+            event, e,
+        )
+        return
     for entry in hooks:
         if entry.interfaces is not None and interface not in entry.interfaces:
             continue
