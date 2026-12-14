@@ -216,9 +216,6 @@ class TestAC42Invalid:
                              cmd("bad-on-miss")], "", "unknown on_miss 'later'"),
             "bad-cron": (["cron: \"61 * * * *\"", *base, cmd("bad-cron")], "",
                          "invalid cron expression '61 * * * *'"),
-            "big-prompt": (["cron: \"* * * * *\"", "type: agent", "platform: discord",
-                            PAST], "p" * 4001,
-                           "agent instruction exceeds 4000 characters"),
             "huge": (["cron: \"* * * * *\"", *base, cmd("huge")], "n" * (65 * 1024),
                      "file exceeds 64 KiB"),
         }

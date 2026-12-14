@@ -15,7 +15,6 @@ import pytest
 from spctr.schedules import ScheduleStore, Schedule, ScheduleEngine
 from spctr.schedules.agent import AgentResult, split_message
 from spctr.tools.schedule_tool import (
-    AGENT_INSTRUCTION_MAX,
     ScheduleOrigin,
     ScheduleTool,
     ScheduleTurnScope,
@@ -137,19 +136,19 @@ class TestAC32CreateAgentPayload:
             schedule_turn_scope.set(None)
 
     @pytest.mark.asyncio
-    async def test_agent_payload_instruction_too_long(self, tool_and_store):
+    async def test_agent_payload_long_instruction_accepted(self, tool_and_store):
         tool, store = tool_and_store
         schedule_turn_scope.set(ScheduleTurnScope(
             origin=ScheduleOrigin("miranda", "discord", "42", "<@42>", "100", "general")
         ))
         try:
-            long_instruction = "x" * (AGENT_INSTRUCTION_MAX + 1)
+            long_instruction = "x" * 5000
             result = await tool(
                 action="create", cron="0 7 * * *", type="agent", instruction=long_instruction
             )
-            assert "exceeds" in result.lower()
+            assert "Error" not in result
             rows = store.list_for_agent("miranda")
-            assert len(rows) == 0
+            assert len(rows) == 1
         finally:
             schedule_turn_scope.set(None)
 

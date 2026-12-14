@@ -30,8 +30,6 @@ from spctr.config import (
 from spctr.reminders.tool import ChannelMatch
 from spctr.schedules import ScheduleStore
 from spctr.tools.schedule_tool import (
-    AGENT_INSTRUCTION_MAX,
-    COMMAND_MAX,
     ScheduleOrigin,
     ScheduleTool,
     ScheduleTurnScope,
@@ -201,14 +199,14 @@ class TestDefaultsAreSpecStrings:
             assert await _create(empty, type="command", command="  ") == (
                 "Error: 'command' is required for a command payload"
             )
-            assert await _create(empty, type="command", command="x" * 4001) == (
-                "Error: 'command' exceeds 4000 characters"
+            assert (await _create(empty, type="command", command="x" * 5000)).startswith(
+                "Schedule "
             )
             assert await _create(empty, type="agent", instruction="") == (
                 "Error: 'instruction' is required for an agent payload"
             )
-            assert await _create(empty, type="agent", instruction="y" * 4001) == (
-                "Error: 'instruction' exceeds 4000 characters"
+            assert (await _create(empty, type="agent", instruction="y" * 5000)).startswith(
+                "Schedule "
             )
             assert await empty(action="cancel", id=None) == (
                 "Error: 'id' is required for cancel"
@@ -338,8 +336,6 @@ class TestOverrides:
             unknown_action_error="what is {action}?",
             invalid_cron_error="bad cron {reason}",
             unknown_payload_type_error="no type {type}",
-            command_too_long_error="max {max}",
-            instruction_too_long_error="max {max}",
             channel_not_found_error="no channel {channel}",
             channel_ambiguous_error="many {channel}",
             cross_platform_error="wrong platform",
@@ -374,11 +370,12 @@ class TestOverrides:
             assert await _create(bare, type=None) == "need type"
             assert await _create(bare, type="zz") == "no type zz"
             assert await _create(bare, type="command", command="") == "need command"
-            assert await _create(bare, type="command", command="x" * 4001) == f"max {COMMAND_MAX}"
+            assert (await _create(bare, type="command", command="x" * 5000)).startswith(
+                "Schedule "
+            )
             assert await _create(bare, type="agent", instruction="") == "need instruction"
-            assert (
-                await _create(bare, type="agent", instruction="y" * 4001)
-                == f"max {AGENT_INSTRUCTION_MAX}"
+            assert (await _create(bare, type="agent", instruction="y" * 5000)).startswith(
+                "Schedule "
             )
             assert await bare(action="cancel", id=None) == "need id for cancel"
             assert await bare(action="run_now", id=None) == "need id for run_now"
