@@ -288,10 +288,9 @@ def _assert_fresh_no_work(run: ZulipCliRun, channel: int, topic: str,
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.baseline_debt("spc-965")
 def test_chat_routing_and_filters(tmp_path):
     """AC1/16: allowed message answered in exact topic; filters; isolation; no-area."""
-    harness = Harness(workdir=tmp_path / "j1b-route")
+    harness = Harness(workdir=tmp_path / "j1b-route", resume_enabled=False)
     run, cwd, env = harness.build()
     # D5 audit: every /api/v1/messages POST must carry the bot's Basic
     # identity. Recording happens in the endpoint dispatch BEFORE the reply
@@ -531,7 +530,6 @@ def test_chat_routing_and_filters(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.baseline_debt("spc-965")
 def test_same_topic_two_configured_channels(tmp_path):
     """AC16: one exact topic title in two admitted channels stays isolated.
 
@@ -547,6 +545,7 @@ def test_same_topic_two_configured_channels(tmp_path):
     harness = Harness(
         workdir=tmp_path / "j1b-twoc",
         channels={CONFIGURED_CHANNEL: "", SECOND_CONFIGURED_CHANNEL: ""},
+        resume_enabled=False,
     )
     run, cwd, env = harness.build()
     try:
@@ -685,16 +684,11 @@ def test_same_topic_two_configured_channels(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.baseline_debt("spc-965")
 def test_existing_topic_refusal(tmp_path):
     """FR 37 (spc-1137): a populated cold topic is admitted with its prior
     messages restored — another bot's alert and a human's message as
-    attributed user turns — and the trigger answers with no refusal text.
-
-    Baseline debt (spc-965): as its predecessor was, this journey is
-    environmentally red in a worktree checkout; it runs in the live
-    environment only."""
-    harness = Harness(workdir=tmp_path / "j1b-restore")
+    attributed user turns — and the trigger answers with no refusal text."""
+    harness = Harness(workdir=tmp_path / "j1b-restore", resume_enabled=False)
     run, cwd, env = harness.build()
     # FR 37: this module's fake answers topic reads with each author's
     # display name, as the Zulip protocol does.
@@ -744,13 +738,13 @@ def test_existing_topic_refusal(tmp_path):
         # oldest first, before the trigger.
         request = _non_system_turns(run.model_messages()[0])
         restored = [turn for turn in request
-                    if turn[1].startswith(("ALERT: disk full",
-                                            "please investigate",
+                    if turn[1].startswith((f"{OTHER_BOT_NAME}: ALERT: disk full",
+                                            f"{HUMAN_NAME}: please investigate",
                                             "what about this?"))]
         assert restored[:3] == [
             ("user", f"{OTHER_BOT_NAME}: ALERT: disk full"),
             ("user", f"{HUMAN_NAME}: please investigate"),
-            ("user", f"{HUMAN_NAME}: what about this?")], (
+            ("user", "what about this?")], (
             f"restored history is not the attributed chronological turns "
             f"FR 37 promises: {request!r}")
 
@@ -769,7 +763,7 @@ def test_existing_topic_refusal(tmp_path):
         assert REPLY_MARKER in bot_only_replies[0]["content"], (
             f"bot-only topic was refused instead of answered: "
             f"{bot_only_replies[0]!r}")
-        bot_only_request = _non_system_turns(run.model_messages()[-1:])
+        bot_only_request = _non_system_turns(run.model_messages()[-1])
         assert ("user", f"{OTHER_BOT_NAME}: ALERT: only bot messages here") \
             in bot_only_request, (
             f"the other bot's message was not restored as an attributed "
@@ -796,10 +790,9 @@ def test_existing_topic_refusal(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.baseline_debt("spc-965")
 def test_existing_topic_probe_failure_blocks_turn(tmp_path):
     """AC14: a failed history probe blocks the model turn with an explicit reply."""
-    harness = Harness(workdir=tmp_path / "j1b-probe")
+    harness = Harness(workdir=tmp_path / "j1b-probe", resume_enabled=False)
     run, cwd, env = harness.build()
     try:
         harness.launch(run, cwd, env)
@@ -853,14 +846,14 @@ def test_existing_topic_probe_failure_blocks_turn(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.baseline_debt("spc-965")
 def test_supported_area_starts_and_routes(tmp_path):
     """AC2/16: a mapped nonempty area is valid configuration.  The CLI that
     the pre-routing cut refused to start now starts, answers in the topic,
     and compiles its mapped area's documents — while the cwd-area and other
     areas' documents stay out (no fallback, no duplication) and the
     channel's own history stays isolated."""
-    harness = Harness(workdir=tmp_path / "j1b-area", nonempty_area=True)
+    harness = Harness(workdir=tmp_path / "j1b-area", nonempty_area=True,
+                      resume_enabled=False)
     run, cwd, env = harness.build()
     try:
         harness.launch(run, cwd, env)
@@ -914,8 +907,9 @@ def test_supported_area_starts_and_routes(tmp_path):
 # failure, which every cold-topic turn of this harness hit once
 # ``provenance_store_path`` went empty — the probe, i.e. the FR 9a path,
 # would never run.  Disabling restore reproduces the cold-topic state the
-# probe was built for; every existing journey keeps its own config bytes and
-# its own tracked outcome (spc-965).  The fixture's own registration id is
+# probe was built for; every existing journey keeps its own config bytes
+# and its own tracked outcome (spc-965, closed 2026-12-14: all cold-topic
+# journeys now opt out of resume).  The fixture's own registration id is
 # OWN_ID, distinct from BOT_ID, the author the fake records for the bot's
 # sends — see the constant's comment in ``zulip_e2e_support``.
 # ---------------------------------------------------------------------------
