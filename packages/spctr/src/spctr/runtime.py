@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 from sr2.memory import InMemoryMemoryStore, PostgresMemoryStore
 from sr2.pipeline.token_counting import CharacterTokenCounter
 from spctr.config import SpctrConfig
+from spctr.hooks import run_hooks
 from spctr.live_llm import LiveLLM
 from spctr.mcp.client import MCPClient, MCPConnectionError
 from spctr.path_resolution import ConfigPathError
@@ -181,6 +182,9 @@ class Runtime:
         # Live sessions, weakly held so a closed frame is not kept alive just
         # to be told about config reloads.
         self._sessions: "weakref.WeakSet[Session]" = weakref.WeakSet()
+        # Fire-and-forget hook tasks (spc-1181); strong refs so the scheduled
+        # run_hooks tasks are not garbage-collected mid-flight.
+        self._hook_tasks: set[asyncio.Task] = set()
         self._session_logs = SessionLogManager()
 
         self._active_frame_provider: Callable[[str], str | None] | None = None
@@ -998,6 +1002,25 @@ class Runtime:
             skill_catalog_provider=self.skill_registry.catalog,
         )
         self._sessions.add(session)
+        # SessionStart hook (spc-1181, FR 4/FR 5): fire-and-forget. Guarded so
+        # with no hooks configured no event-loop call happens at all, and
+        # sync callers outside a running loop are unaffected.
+        session_start_hooks = self.config.hooks.get("SessionStart")
+        if session_start_hooks:
+            task = asyncio.create_task(
+                run_hooks(
+                    session_start_hooks,
+                    "SessionStart",
+                    {
+                        "session_id": frame_id,
+                        "hook_event_name": "SessionStart",
+                        "interface": None,
+                    },
+                    None,
+                )
+            )
+            self._hook_tasks.add(task)
+            task.add_done_callback(self._hook_tasks.discard)
         return session
 
     @property

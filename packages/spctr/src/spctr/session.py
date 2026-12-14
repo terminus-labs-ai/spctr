@@ -30,6 +30,7 @@ from sr2.pipeline.token_counting import CharacterTokenCounter
 
 from spctr.config import SpctrConfig
 from spctr.core import RunContext, TurnResult
+from spctr.hooks import run_hooks
 from spctr.events import (
     AgentDone,
     AgentEvent,
@@ -133,6 +134,10 @@ class Session:
 
         # Run context — set by the Interface at start(); None until then.
         self._run_context: RunContext | None = None
+
+        # Fire-and-forget hook tasks (spc-1181); strong refs so the scheduled
+        # run_hooks tasks are not garbage-collected mid-flight.
+        self._hook_tasks: set[asyncio.Task] = set()
 
         # Build the run_context_provider callback that reads self._run_context
         # at resolve time (not at construction time).  SR2 stores the callable
@@ -455,6 +460,27 @@ class Session:
         """
         self._log_event("turn.start", {"input": text})
         self._turns_in_flight += 1
+        # UserPromptSubmit hook (spc-1181, FR 4/FR 5): fire-and-forget at turn
+        # start. Guarded so with no hooks configured no event-loop call
+        # happens at all (FR 6).
+        prompt_hooks = self.config.hooks.get("UserPromptSubmit")
+        if prompt_hooks:
+            interface = self._run_context.interface if self._run_context else None
+            task = asyncio.create_task(
+                run_hooks(
+                    prompt_hooks,
+                    "UserPromptSubmit",
+                    {
+                        "session_id": self.frame_id,
+                        "hook_event_name": "UserPromptSubmit",
+                        "interface": interface,
+                        "input": text,
+                    },
+                    interface,
+                )
+            )
+            self._hook_tasks.add(task)
+            task.add_done_callback(self._hook_tasks.discard)
         # spc-137: name this session for tools launched during the turn (the
         # terminal tool exports it to subprocesses). Set in this async
         # generator, whose context attaches to the consuming task (PEP 550),
@@ -469,10 +495,15 @@ class Session:
         try:
             started = time.monotonic()
             tool_calls = 0
+            # spc-1181 (AC5): accumulate the turn's AgentTextDelta fragments so
+            # the Stop hook at turn.complete can report last_assistant_message.
+            self._stop_text_acc: list[str] = []
             try:
                 async for ev in self._stream_turn(text, images=images):
                     if isinstance(ev, AgentDone):
                         tool_calls = ev.tool_calls_executed
+                    elif isinstance(ev, AgentTextDelta):
+                        self._stop_text_acc.append(ev.text)
                     yield ev
             except asyncio.CancelledError:
                 self._log_event("turn.cancel", {"duration_ms": _ms_since(started)})
@@ -491,6 +522,29 @@ class Session:
                 "turn.complete",
                 {"duration_ms": _ms_since(started), "tool_calls": tool_calls},
             )
+            # Stop hook (spc-1181, FR 4/FR 5): fire-and-forget at the
+            # turn.complete anchor only — error and cancel paths re-raise
+            # before reaching it, so a failed turn schedules no Stop chain.
+            stop_hooks = self.config.hooks.get("Stop")
+            if stop_hooks:
+                interface = self._run_context.interface if self._run_context else None
+                last_text = "".join(self._stop_text_acc)
+                task = asyncio.create_task(
+                    run_hooks(
+                        stop_hooks,
+                        "Stop",
+                        {
+                            "session_id": self.frame_id,
+                            "hook_event_name": "Stop",
+                            "interface": interface,
+                            "last_assistant_message": last_text or None,
+                            "background_tasks": [],
+                        },
+                        interface,
+                    )
+                )
+                self._hook_tasks.add(task)
+                task.add_done_callback(self._hook_tasks.discard)
         finally:
             current_session_id.set(previous_session_id)
             self._turns_in_flight -= 1
