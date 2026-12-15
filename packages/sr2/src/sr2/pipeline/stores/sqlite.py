@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from sr2.models import ContentBlock, Message, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock
 from sr2.pipeline.provenance import (
+    CONVERSATION_LAYERS,
     ContextAuthority,
     ContextLifecycle,
     ContextReason,
@@ -27,6 +28,7 @@ from sr2.pipeline.provenance import (
     Entry,
     EntryOrigin,
     SessionSummary,
+    _remapped_copies,
 )
 
 # ---------------------------------------------------------------------------
@@ -61,6 +63,7 @@ CREATE TABLE IF NOT EXISTS entry_sources (
 );
 
 CREATE INDEX IF NOT EXISTS idx_entries_session ON entries(session_id);
+CREATE INDEX IF NOT EXISTS idx_entries_session_layer ON entries(session_id, layer);
 CREATE INDEX IF NOT EXISTS idx_entries_created ON entries(created_at);
 CREATE INDEX IF NOT EXISTS idx_entries_hash    ON entries(content_hash);
 CREATE INDEX IF NOT EXISTS idx_sources_source  ON entry_sources(source_id);
@@ -274,6 +277,10 @@ class SQLiteProvenanceStore:
         with Entry defaults.
         """
         self._db = await aiosqlite.connect(self._path)
+        # FR 12 (spctr-47): WAL + busy timeout so several processes can append
+        # to one shared conversation DB without serializing errors.
+        await self._db.execute("PRAGMA journal_mode = WAL")
+        await self._db.execute("PRAGMA busy_timeout = 5000")
         await self._db.execute("PRAGMA foreign_keys = ON")
         for statement in _DDL.strip().split(";\n"):
             stmt = statement.strip()
@@ -509,6 +516,37 @@ class SQLiteProvenanceStore:
             results.append(_row_to_entry(row, sources))
 
         return results
+
+    async def conversation_head(self, session_id: str) -> str | None:
+        """Id of the newest conversation-layer entry for the session (FR 12).
+
+        One indexed read over ``(session_id, layer)`` — the per-turn
+        freshness check must never grow into a full session scan.
+        """
+        db = self._assert_connected()
+        placeholders = ",".join("?" * len(CONVERSATION_LAYERS))
+        cursor = await db.execute(
+            f"SELECT id FROM entries WHERE session_id = ? AND layer IN ({placeholders}) "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (session_id, *CONVERSATION_LAYERS),
+        )
+        row = await cursor.fetchone()
+        return row[0] if row is not None else None
+
+    async def copy_session(self, from_id: str, to_id: str) -> int:
+        """Copy every entry of ``from_id`` under ``to_id`` (FR 19).
+
+        Idempotent: a destination session that already holds entries
+        receives nothing. Fresh ids are minted for the copies and
+        sources are remapped onto them; references outside the copied
+        set keep their original ids.
+        """
+        entries = await self.get_session(from_id)
+        if not entries or await self.get_session(to_id):
+            return 0
+        copies = _remapped_copies(entries, to_id)
+        await self.write_batch(copies)
+        return len(copies)
 
     async def list_sessions(self, layer: str, limit: int) -> list[SessionSummary]:
         """One summary per session holding ``layer`` entries (FR 10).

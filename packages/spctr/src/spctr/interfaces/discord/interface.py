@@ -57,7 +57,6 @@ from spctr.interfaces.discord.handler import (
   render_model_command,
   resolve_area,
   should_respond,
-  split_for_retry,
 )
 from spctr.interfaces.discord.session_map import SessionMap
 from spctr.interfaces.media import (
@@ -943,7 +942,7 @@ class DiscordInterface:
     active-model pointer, so /status can show what the agent is talking
     to. Other paths (tests, embedders) leave those fields None.
     """
-    session = self._session_map.get_or_create(channel_id)
+    session = self._channel_session(channel_id)
     active_model: str | None = None
     model_label: str | None = None
     if isinstance(self._config_source, DiscordConfigView):
@@ -956,7 +955,9 @@ class DiscordInterface:
     return CommandContext(
       channel_id=channel_id,
       session_id=session.session_id,
-      message_count=len(session.history),
+      message_count=(
+        len(session.session.history) if session.session is not None else 0
+      ),
       active_model=active_model,
       model_label=model_label,
       area=area,
@@ -995,9 +996,8 @@ class DiscordInterface:
   async def _finalize_cancelled(self, channel_id: int) -> None:
     """Render a stopped turn: partial streamed text + a stop marker.
 
-    Keeps channel history paired (the user turn was already appended) by
-    recording the partial text as the assistant turn, so the next message
-    does not see two user turns in a row.
+    History needs no pairing fix here (spctr-47): SR2 closed the
+    cancelled turn in the shared archive with its cancelled marker.
     """
     self._cancel_pending_stream_edit()
     session = self._session_map.get_or_create(channel_id)
@@ -1007,12 +1007,6 @@ class DiscordInterface:
     display = f"{partial}\n\n{note}" if partial.strip() else note
     if thinking_id is not None and self._adapter:
       await self._adapter.edit_message(channel_id, thinking_id, display)
-    session.history.append(
-      {
-        "role": "assistant",
-        "content": [{"type": "text", "text": partial or "(stopped)"}],
-      }
-    )
     session.pending_message_id = None
 
   async def _stop_command(self, channel_id: int) -> str:
@@ -1097,8 +1091,8 @@ class DiscordInterface:
             "Nothing to retry — no earlier message in this channel.",
           )
         else:
-          text, _ = recalled
-          await self._run_agent(text, channel_id)
+          text, images = recalled
+          await self._run_agent(text, channel_id, images)
       return
 
     ctx = self._command_context(channel_id)
@@ -1226,9 +1220,9 @@ class DiscordInterface:
           "Nothing to retry — no earlier message in this channel.",
         )
         return
-      text, _ = recalled
+      text, images = recalled
       await self._adapter.interaction_send(interaction, f"🔁 {text}")
-      await self._run_agent(text, channel_id)
+      await self._run_agent(text, channel_id, images)
       return
 
     # /ask — run the agent loop. Acknowledge with the prompt as a visible
@@ -1278,22 +1272,7 @@ class DiscordInterface:
     if self._adapter is None or self._agent is None:
       return
 
-    session = self._session_map.get_or_create(channel_id)
-
-    # Build this turn's user blocks. Image blocks are stored on the turn
-    # so later restores replay them into the model request (spc-1149);
-    # the increment itself is text-only. The user turn joins history
-    # inside the turn lock below, after the archive restore (spc-1026) —
-    # appending it here would have it restored twice.
-    turn_blocks: list[dict[str, Any]] = [{"type": "text", "text": content}]
-    for image in images or []:
-      turn_blocks.append(
-        {
-          "type": "image",
-          "media_type": image.media_type,
-          "data": image.data,
-        }
-      )
+    session = self._channel_session(channel_id)
 
     # Send initial placeholder message for streaming
     thinking_msg = await self._adapter.send_message(
@@ -1308,25 +1287,14 @@ class DiscordInterface:
     self._stream_text[channel_id] = ""
 
     async with self._agent_turn_lock:
-      # First turn of this channel in this process: read its archive
-      # into history and take its archive bounds (spc-1026, FR 6).
-      await self._resume_channel(session)
-      # Restore channel history into the agent
-      self._restore_history(session)
-      session.history.append({"role": "user", "content": turn_blocks})
-
       # Show typing indicator while calling the agent (per-message, visible to Discord users).
       # The typing context manager auto-clears when the first message edit/send happens.
       async with self._adapter.channel_typing(channel_id):
-        # Drive the agent and render stream events to Discord
-        try:
-          response_parts, stream_error = await self._drive_agent_stream(
-            content, channel_id, thinking_id, images
-          )
-        finally:
-          # The facade switches to another channel as soon as the lock
-          # exits; carry this turn's archive number back to the channel.
-          session.turn_seq = self._agent.turn_seq
+        # Drive this channel's Session and render stream events to
+        # Discord (spctr-47: SR2 loads the channel's history itself).
+        response_parts, stream_error = await self._drive_agent_stream(
+          session.session, content, channel_id, thinking_id, images
+        )
 
     if stream_error is not None:
       session.pending_message_id = None
@@ -1336,15 +1304,6 @@ class DiscordInterface:
     final_text = "".join(response_parts)
     if not final_text:
       final_text = "(No response generated)"
-
-    # Append assistant response to channel history
-    session.history.append(
-      {"role": "assistant", "content": [{"type": "text", "text": final_text}]}
-    )
-    if session.restore_failed_notice is not None:
-      # FR 7: the notice leads the first reply once, outside history.
-      final_text = session.restore_failed_notice + "\n\n" + final_text
-      session.restore_failed_notice = None
 
     # Cancel any pending streaming edit — it would overwrite our
     # finalized message with the "..." version (race condition).
@@ -1371,6 +1330,7 @@ class DiscordInterface:
 
   async def _drive_agent_stream(
     self,
+    session: Any,
     content: str,
     channel_id: int,
     thinking_id: int | None,
@@ -1399,7 +1359,7 @@ class DiscordInterface:
     loop = asyncio.get_event_loop()
 
     try:
-      async for event in self._agent.stream_message(content, images):
+      async for event in session.stream_message(content, images):
         if isinstance(event, AgentTextDelta):
           response_parts.append(event.text)
           self._maybe_edit_stream(
@@ -1654,105 +1614,58 @@ class DiscordInterface:
       # single tracked future.
       self._render_progress(channel_id, message_id)
 
-  async def _resume_channel(self, session: ChannelSession) -> None:
-    """Read one channel's archive into its history once, under the turn lock.
+  def _channel_session(self, channel_id: int) -> ChannelSession:
+    """The channel's ChannelSession, its spctr Session created lazily.
 
-    FR 6 (spec session-resume): the first turn of a channel in a process
-    starts with the resumable history for ``discord-<channel_id>``. The
-    read runs on a throwaway Session created through the shared Runtime
-    (the Zulip topic/DM pattern) so the facade's conversation is not
-    touched; ``continue_archive`` then makes this channel's next turn
-    number one above the highest archived turn (FR 1). A failed read
-    parks the restore-failed notice on the session (FR 7).
+    spctr-47 (AC 19): every channel holds its own Session on the shared
+    Runtime — SR2 loads that channel's history from the shared store.
+    The new Session gets this interface's run context with the channel
+    as its source.
     """
-    if session.restored:
-      return
-    agent = self._agent
-    if agent is None:
-      return
-    restored = agent.create_session(session.session_id)
-    try:
-      result = await restored.restore_history()
-      session.history[:] = [message.model_dump() for message in result.history]
-      if result.restore_failed:
-        session.restore_failed_notice = (
-          agent.config.agent.resume.restore_failed_notice
+    session = self._session_map.get_or_create(channel_id)
+    if session.session is None and self._agent is not None:
+      from spctr.core import RunContext, RunMode
+
+      session.session = self._agent.create_session(session.session_id)
+      rc = self._agent.run_context
+      if rc is not None:
+        session.session.set_run_context(
+          RunContext(
+            interface="discord",
+            mode=RunMode.INTERACTIVE,
+            source=f"discord:{channel_id}",
+            area=rc.area if isinstance(rc.area, str) else "",
+          )
         )
-      await restored.sr2.continue_archive()
-      session.turn_seq = restored.turn_seq
-      session.restored = True
-    finally:
-      restored.close()
+    return session
 
   async def _rewind_channel(
     self, channel_id: int, *, retry: bool = False
-  ) -> tuple[str, list[dict[str, Any]]] | None:
-    """Persist a reset/retry range before changing the channel's live history.
+  ) -> tuple[str, list[Any]] | None:
+    """Persist a reset/retry through SR2's rewind API (spctr-47, FR 8).
 
-    FR 4 (spec session-resume): the rewind record goes to the provenance
-    store first, so a restart does not bring back the dropped turns. The
-    bound is this channel's own ``turn_seq``, not the shared facade's.
-    A retry keeps everything below the recalled turn
-    (``keep_through_turn_seq = turn_seq - 1``); a reset keeps nothing
-    (``-1``). Returns the recalled text and trimmed history for a retry,
-    or None when there is no user turn to retry (nothing is written).
+    The rewind entry goes to the shared store first, so a restart does
+    not bring back the dropped turns — the channel's next request is
+    empty (reset) or replays the recalled user input (retry). A retry
+    returns ``(text, images)`` — the recalled turn's user blocks — or
+    None when there is no turn to retry (nothing is written).
     """
-    from spctr.resume import write_rewind
+    from sr2.models import ImageBlock, TextBlock
 
     agent = self._agent
     if agent is None:
       return None
-    store = agent.provenance_store
     async with self._agent_turn_lock:
-      session = self._session_map.get_or_create(channel_id)
-      await self._resume_channel(session)
-      recalled = split_for_retry(session.history) if retry else None
-      if retry and recalled is None:
+      session = self._channel_session(channel_id)
+      if session.session is None:
         return None
-      await write_rewind(
-        store,
-        session.session_id,
-        session.turn_seq - 1 if retry else -1,
-        session.turn_seq,
-      )
       if retry:
-        session.history[:] = recalled[1]
-      else:
-        self._session_map.reset(channel_id)
-      return recalled
-
-  def _restore_history(self, session: ChannelSession) -> None:
-    """Restore channel history into the agent's history list.
-
-    Replaces the agent's current history with the channel's
-    conversation history, so the agent has context for this
-    specific channel's conversation.
-
-    Args:
-        session: The ChannelSession containing serialized history.
-    """
-    from sr2.models import ImageBlock, Message, TextBlock
-
-    # Agent.history is a getter-only property (delegates to Session) — never
-    # assign to it. Setting session_id rebuilds a fresh Session (empty
-    # history) under the shared Runtime, which both resets history and
-    # points the agent at this channel's frame. The setter carries the run
-    # context over to the replacement Session.
-    self._agent.session_id = session.session_id
-
-    for entry in session.history:
-      role = entry.get("role", "user")
-      blocks = []
-      for block in entry.get("content", []):
-        if block.get("type") == "text":
-          blocks.append(TextBlock(text=block.get("text", "")))
-        elif block.get("type") == "image":
-          # spc-1149: stored image attachments replay as vision content.
-          blocks.append(
-            ImageBlock(
-              media_type=block.get("media_type", "image/png"),
-              data=block.get("data", ""),
-            )
-          )
-      if blocks:
-        self._agent.history.append(Message(role=role, content=blocks))
+        blocks = await session.session.sr2.retract_last_turn()
+        if not blocks:
+          return None
+        text = "".join(b.text for b in blocks if isinstance(b, TextBlock))
+        images = [b for b in blocks if isinstance(b, ImageBlock)]
+        return text, images or None
+      await session.session.sr2.reset()
+      self._session_map.reset(channel_id)
+      return None

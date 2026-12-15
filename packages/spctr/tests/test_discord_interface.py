@@ -52,13 +52,9 @@ def _make_mock_agent(events: list | None = None) -> MagicMock:
     if events is None:
         events = [AgentTextDelta(text="Hello!"), AgentDone(tool_calls_executed=0)]
 
-    # spctr-22: the interface passes this turn's image blocks to
-    # stream_message; the double accepts them and ignores them.
-    async def _stream(text: str, images: list[Any] | None = None) -> Any:
-        for ev in events:
-            yield ev
-
-    agent.stream_message = _stream
+    # spctr-47: the interface drives each channel's Session; the double's
+    # per-channel stream replays these events and grows its own history.
+    agent._turn_events = events
     return agent
 
 
@@ -265,20 +261,17 @@ async def test_slash_resets_channel_session() -> None:
 
         await interface.start(agent)
 
-        # First populate history
-        session = interface._session_map.get_or_create(12345)
-        # spc-1026: already-live conversation — declare the initialized
-        # state (restore done, turn 0 written) and retry the rewind
-        # without an archive read.
-        session.restored = True
-        session.turn_seq = 0
-        session.history.append({"role": "user", "content": []})
-        assert len(session.history) == 1
+        # First populate history on the channel's own Session (spctr-47)
+        session = interface._channel_session(12345)
+        session.session.history.append(
+            Message(role="user", content=[TextBlock(text="hi")])
+        )
+        assert len(session.session.history) == 1
 
         msg = _make_mock_message(content="/new", channel_id=12345)
         await interface._process_message(msg)
 
-        assert session.history == []
+        assert session.session.history == []
 
 
 @pytest.mark.asyncio
@@ -379,16 +372,16 @@ async def test_history_isolated_per_channel() -> None:
         # Message in channel 1
         await interface._process_message(_make_mock_message(content="msg1", channel_id=1))
         s1 = interface._session_map.get_or_create(1)
-        assert len(s1.history) == 2  # user + assistant
+        assert len(s1.session.history) == 2  # user + assistant
 
         # Message in channel 2
         await interface._process_message(_make_mock_message(content="msg2", channel_id=2))
         s2 = interface._session_map.get_or_create(2)
-        assert len(s2.history) == 2
+        assert len(s2.session.history) == 2
 
         # Channel 1 should still have its own history
-        assert s1.history[0]["content"][0]["text"] == "msg1"
-        assert s2.history[0]["content"][0]["text"] == "msg2"
+        assert s1.session.history[0].content[0].text == "msg1"
+        assert s2.session.history[0].content[0].text == "msg2"
 
 
 @pytest.mark.asyncio
@@ -422,7 +415,7 @@ async def test_agent_error_handled_gracefully() -> None:
     agent = _seed_resume_doubles(MagicMock())
     agent.history = []
     agent.session_id = "test"
-    agent.stream_message = _failing_stream
+    agent._turn_events = _failing_stream
 
     interface = DiscordInterface(DiscordConfig())
 
@@ -802,10 +795,13 @@ async def test_slash_status_renders_session_info() -> None:
 
         await interface.start(agent)
 
-        # Pre-populate the session with some history
-        session = interface._session_map.get_or_create(channel_id)
-        session.history.append({"role": "user", "content": [{"type": "text", "text": "hello"}]})
-        session.history.append({"role": "assistant", "content": [{"type": "text", "text": "hi"}]})
+        # Pre-populate the channel Session's history (spctr-47: Message
+        # objects on the Session, not dicts on the map entry)
+        session = interface._channel_session(channel_id)
+        session.session.history.append(
+            Message(role="user", content=[TextBlock(text="hello")]))
+        session.session.history.append(
+            Message(role="assistant", content=[TextBlock(text="hi")]))
 
         msg = _make_mock_message(content="/status", channel_id=channel_id)
         await interface._process_message(msg)
@@ -910,14 +906,13 @@ async def test_slash_help_responds_via_interaction() -> None:
 async def test_slash_reset_clears_session_via_interaction() -> None:
     """/new slash command clears channel history and confirms via interaction."""
     interface, mock_adapter = await _started_interface(DiscordConfig(), _make_mock_agent())
-    session = interface._session_map.get_or_create(12345)
-    session.restored = True  # spc-1026: already-live conversation
-    session.turn_seq = 0
-    session.history.append({"role": "user", "content": []})
+    session = interface._channel_session(12345)
+    session.session.history.append(
+        Message(role="user", content=[TextBlock(text="hi")]))
 
     await interface._handle_slash("reset", "", _make_mock_interaction(12345))
 
-    assert session.history == []
+    assert session.session.history == []
     mock_adapter.interaction_send.assert_awaited()
 
 
@@ -926,8 +921,9 @@ async def test_slash_status_reports_session_via_interaction() -> None:
     """/status slash command renders real session info through the interaction."""
     agent = _make_mock_agent()
     interface, mock_adapter = await _started_interface(DiscordConfig(), agent)
-    session = interface._session_map.get_or_create(555)
-    session.history.append({"role": "user", "content": []})
+    session = interface._channel_session(555)
+    session.session.history.append(
+        Message(role="user", content=[TextBlock(text="hi")]))
 
     await interface._handle_slash("status", "", _make_mock_interaction(555))
 
@@ -1181,7 +1177,7 @@ async def test_stop_cancels_active_run_and_finalizes_partial() -> None:
 
     interface = DiscordInterface(DiscordConfig(mention_only=False))
     agent = _make_mock_agent()
-    agent.stream_message = _blocking_stream
+    agent._turn_events = _blocking_stream
 
     with patch("spctr.interfaces.discord.interface.DiscordBotAdapter") as MockAdapter:
         mock_adapter = _make_mock_adapter()
@@ -1204,7 +1200,7 @@ async def test_stop_cancels_active_run_and_finalizes_partial() -> None:
         assert any("Stopped" in a[2] for a in edits)
         # History stays paired: user turn + an assistant turn.
         session = interface._session_map.get_or_create(channel)
-        roles = [m["role"] for m in session.history]
+        roles = [m.role for m in session.session.history]
         assert roles[-2:] == ["user", "assistant"]
 
 
@@ -1267,20 +1263,20 @@ async def test_retry_reruns_last_user_message() -> None:
         MockAdapter.return_value = _make_mock_adapter()
         await interface.start(agent)
 
-        session = interface._session_map.get_or_create(channel_id)
-        session.restored = True  # spc-1026: already-live conversation
-        session.turn_seq = 0
-        session.history.append({"role": "user", "content": [{"type": "text", "text": "hello"}]})
-        session.history.append({"role": "assistant", "content": [{"type": "text", "text": "hi"}]})
+        session = interface._channel_session(channel_id)
+        session.session.history.append(
+            Message(role="user", content=[TextBlock(text="hello")]))
+        session.session.history.append(
+            Message(role="assistant", content=[TextBlock(text="hi")]))
 
         with patch.object(interface, "_run_agent", new=AsyncMock()) as run:
             msg = _make_mock_message(content="/retry", channel_id=channel_id)
             await interface._process_message(msg)
 
-        run.assert_awaited_once_with("hello", channel_id)
+        run.assert_awaited_once_with("hello", channel_id, None)
         # The recalled turn (user + its reply) is dropped so the rerun does not
         # duplicate it; _run_agent (patched here) would re-append the user turn.
-        assert session.history == []
+        assert session.session.history == []
 
 
 @pytest.mark.asyncio
@@ -1311,19 +1307,19 @@ async def test_slash_retry_reruns_last_user_message() -> None:
     agent = _make_mock_agent()
     interface, mock_adapter = await _started_interface(DiscordConfig(), agent)
 
-    session = interface._session_map.get_or_create(channel_id)
-    session.restored = True  # spc-1026: already-live conversation
-    session.turn_seq = 0
-    session.history.append({"role": "user", "content": [{"type": "text", "text": "again?"}]})
-    session.history.append({"role": "assistant", "content": [{"type": "text", "text": "sure"}]})
+    session = interface._channel_session(channel_id)
+    session.session.history.append(
+        Message(role="user", content=[TextBlock(text="again?")]))
+    session.session.history.append(
+        Message(role="assistant", content=[TextBlock(text="sure")]))
 
     with patch.object(interface, "_run_agent", new=AsyncMock()) as run:
         await interface._handle_slash("retry", "", _make_mock_interaction(channel_id))
 
-    run.assert_awaited_once_with("again?", channel_id)
+    run.assert_awaited_once_with("again?", channel_id, None)
     anchor = mock_adapter.interaction_send.call_args[0][1]
     assert "again?" in anchor
-    assert session.history == []
+    assert session.session.history == []
 
 
 @pytest.mark.asyncio
@@ -1356,7 +1352,7 @@ def _make_capturing_agent() -> tuple[MagicMock, list[str]]:
         yield AgentTextDelta(text="ok")
         yield AgentDone(tool_calls_executed=0)
 
-    agent.stream_message = _stream
+    agent._turn_events = _stream
     return agent, captured
 
 
@@ -2028,7 +2024,7 @@ import base64 as _b64  # noqa: E402
 from spctr.config import AgentConfig, ModelConfig, SpctrConfig  # noqa: E402
 from spctr.config_source import SpctrConfigSource  # noqa: E402
 from spctr.interfaces.discord.config_source import DiscordConfigView  # noqa: E402
-from sr2.models import ImageBlock, TextBlock  # noqa: E402
+from sr2.models import ImageBlock, Message, TextBlock  # noqa: E402
 
 
 def _spctr_vision(active_vision: bool, inbox: str = "/tmp/spc-1149-inbox") -> SpctrConfig:
@@ -2085,12 +2081,12 @@ async def test_vision_model_stores_image_blocks_on_the_turn(tmp_path) -> None:
         await interface._process_message(msg)
 
     session = interface._session_map.get_or_create(12345)
-    turn = session.history[0]
-    kinds = [b["type"] for b in turn["content"]]
-    assert "image" in kinds
-    image_block = next(b for b in turn["content"] if b["type"] == "image")
-    assert image_block["media_type"] == "image/png"
-    assert _b64.b64decode(image_block["data"]) == b"attachment-bytes"
+    turn = session.session.history[0]
+    image_block = next(
+        b for b in turn.content if isinstance(b, ImageBlock)
+    )
+    assert image_block.media_type == "image/png"
+    assert _b64.b64decode(image_block.data) == b"attachment-bytes"
     # The prompt still names the saved path for the file tools.
     assert "pose0.85_00065_.png" in captured[0]
     # And the capability note says the pixels are visible.
@@ -2112,8 +2108,8 @@ async def test_non_vision_model_stores_no_image_blocks(tmp_path) -> None:
         await interface._process_message(msg)
 
     session = interface._session_map.get_or_create(12345)
-    turn = session.history[0]
-    assert all(b["type"] == "text" for b in turn["content"])
+    turn = session.session.history[0]
+    assert all(isinstance(b, TextBlock) for b in turn.content)
     assert "cannot see their pixels" in captured[0]
 
 
@@ -2129,32 +2125,26 @@ async def test_vision_off_by_default_on_plain_config(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_restore_history_rebuilds_image_blocks(tmp_path) -> None:
-    """Stored image blocks come back as ImageBlocks on the agent's history."""
-    agent = MagicMock()
-    agent.history = []
-    agent.session_id = "discord-vision-restore"
+async def test_channel_history_holds_image_blocks(tmp_path) -> None:
+    """spctr-47: a vision turn's stored image lands on the channel Session's
+    history as an ImageBlock (SR2-owned Message shape, not a dict)."""
+    agent, _ = _make_capturing_agent()
+    interface = _view_interface_with_vision(True, agent, str(tmp_path / "inbox"))
 
-    interface = _view_interface_with_vision(True, agent)
-    session = interface._session_map.get_or_create(12345)
-    session.history.append(
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "what is this?"},
-                {"type": "image", "media_type": "image/png", "data": "aGVsbG8="},
-            ],
-        }
+    msg = _make_message_with_attachments(
+        "what is this?", [_image_attachment()]
     )
+    with patch(
+        "spctr.interfaces.discord.interface.aiohttp.ClientSession", FakeSession
+    ):
+        await interface._process_message(msg)
 
-    interface._restore_history(session)
-
-    assert len(agent.history) == 1
-    msg = agent.history[0]
+    session = interface._session_map.get_or_create(12345)
+    assert len(session.session.history) >= 1
+    msg = session.session.history[0]
     assert msg.role == "user"
     assert isinstance(msg.content[0], TextBlock)
     assert isinstance(msg.content[1], ImageBlock)
-    assert msg.content[1].data == "aGVsbG8="
 
 
 # ---------------------------------------------------------------------------

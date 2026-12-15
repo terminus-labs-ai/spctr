@@ -48,7 +48,7 @@ from spctr.interfaces.zulip.config import (
     mentions_other_bot,
 )
 from spctr.interfaces.zulip.interface import TopicOwner
-from spctr.resume import ResumeResult
+from sr2 import LoadResult
 
 EDI_ID = 101
 EDI_NAME = "EDI"
@@ -65,8 +65,15 @@ TOPIC = "status"
 
 
 class _FakeSession:
-    async def restore_history(self) -> ResumeResult:
-        return ResumeResult([], interrupted=False, restore_failed=False)
+    async def restore_history(self) -> LoadResult:
+        return LoadResult(0, interrupted=False, failed=False)
+
+    async def _import_history(self, messages):
+        self.history = getattr(self, "history", []) + list(messages)
+
+    @property
+    def sr2(self):
+        return SimpleNamespace(import_history=self._import_history)
 
     def __init__(self) -> None:
         self.context: Any = None

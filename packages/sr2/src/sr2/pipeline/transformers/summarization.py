@@ -93,6 +93,10 @@ class SummarizationTransformer:
         self.execution_count: int = 0
         # Counted content size at the last failed Message summary (FR 11).
         self._failed_at_tokens: int | None = None
+        # spctr-47 (FR 7): set by the orchestrator on session-layer
+        # transformers; invoked after a real summary with
+        # (summarized span, summary text, resulting content).
+        self._checkpoint_sink = None
 
         self.subscriptions: list[EventSubscription] = build_subscriptions(
             config.subscriptions, PHASE_MAP, []
@@ -372,10 +376,17 @@ class SummarizationTransformer:
 
         self._failed_at_tokens = None
         prompt = [] if prompt_idx is None else [content[prompt_idx]]
+        new_content = prompt + [summary_msg] + list(content[keep_from:])
+        if self._checkpoint_sink is not None:
+            # FR 7 (spctr-47): record a checkpoint covering the summarized
+            # span and shrink the owning resolver's in-memory history.
+            await self._checkpoint_sink(
+                span, summary_msg.content[0].text, new_content
+            )
         return TransformationResult(
             transformer_name=self.name,
             source_layer="summarization",
-            content=prompt + [summary_msg] + list(content[keep_from:]),
+            content=new_content,
             events=[
                 Event(
                     name="summarization_complete",

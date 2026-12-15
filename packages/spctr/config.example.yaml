@@ -7,11 +7,10 @@
 agent:
   name: my-agent
 
-  # Restore Zulip topic/DM history from the provenance archive at Session creation.
-  # agent.resume.enabled: false starts empty and suppresses restore notices.
+  # SR2 owns conversation history: it loads each frame's conversation from
+  # the provenance store. The restore switch and the marker/template texts
+  # moved to pipeline.history; what stays here is the interface notice.
   resume:
-    enabled: true
-    interrupted_marker: "[This turn was interrupted by a restart before it finished.]"
     restore_failed_notice: "Earlier context for this conversation could not be restored."
 
   # Recurring scheduled jobs: one switch enables BOTH the schedule tool
@@ -143,6 +142,18 @@ models:
 pipeline:
   token_budget: 200000
   max_tool_iterations: 40   # max LLM → tool → LLM cycles per turn (SR2 enforces this)
+
+  # Shared-conversation history (SR2 owns it): load each frame's
+  # conversation from the provenance store, markers for cancelled and
+  # crashed turns, and how another agent's turns render into this context.
+  # history:
+  #   restore: true                    # false: start empty, seat numbering only
+  #   cancelled_marker: "[This turn was cancelled before it finished.]"
+  #   interrupted_marker: "[This turn was interrupted by a restart before it finished.]"
+  #   other_agent_text: "{author}: {text}"
+  #   other_agent_tool: "{author} ran {tool}({input}) -> {result}"
+  #   other_agent_tool_input_chars: 200
+  #   other_agent_tool_result_chars: 400
 
   layers:
     # System prompt layer

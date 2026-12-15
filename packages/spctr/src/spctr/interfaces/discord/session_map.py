@@ -1,19 +1,16 @@
 """Session-per-channel management for the Discord interface.
 
-DiscordInterface needs to maintain separate conversation histories per
-channel (and optionally per thread). This module provides a SessionMap
-that maps Discord channel IDs to Agent session IDs and tracks active
-sessions.
+DiscordInterface needs to maintain separate conversations per channel
+(and optionally per thread). This module provides a SessionMap that maps
+Discord channel IDs to their spctr Sessions.
 
-The design mirrors the Agent's new_session() pattern: each channel gets
-its own session_id, which the Agent uses to isolate history. Since the
-Agent currently owns a single history list, the Discord interface
-maintains a mapping from channel_id -> history snapshot, and restores
-the correct history before calling stream_message().
+spctr-47: SR2 owns history. A ChannelSession holds the channel's Session
+(created lazily through the Agent's shared Runtime), never a copied
+history list — reset and retry go through SR2's rewind API.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -24,35 +21,15 @@ class ChannelSession:
     Attributes:
         channel_id: Discord channel ID.
         session_id: spctr session ID (derived from channel_id).
-        history: List of serialized Message dicts representing the
-                 conversation history for this channel.
-        pending_message: Discord message ID being edited for streaming
-                         (None when not in an active turn).
-        restored: True once the channel's archive has been read into
-                  ``history`` this process (spc-1026, FR 6) — the
-                  once-per-process latch for the resume restore.
-        turn_seq: Highest archived turn number held by this channel's
-                  live history, -1 before the first turn. The rewind
-                  record's bounds come from it, not from whichever
-                  channel the shared facade last ran (spc-1026).
-        restore_failed_notice: The configured restore-failed notice
-                  (FR 7), parked here when the archive read failed and
-                  prepended to the next reply, once, outside history.
+        session: The channel's spctr Session — SR2 loads its history from
+                 the shared store; None until the interface creates it.
+        pending_message_id: Discord message ID being edited for streaming
+                            (None when not in an active turn).
     """
     channel_id: int
     session_id: str
-    history: list[dict[str, Any]] = field(default_factory=list)
+    session: Any = None
     pending_message_id: int | None = None
-    restored: bool = False
-    turn_seq: int = -1
-    restore_failed_notice: str | None = None
-
-    def __post_init__(self) -> None:
-        # A freshly built snapshot already holds its in-process
-        # conversation (spc-88, pre-archive resume), so the archive read
-        # must not prepend it a second time.
-        if self.history:
-          self.restored = True
 
     @staticmethod
     def session_id_for(channel_id: int) -> str:
@@ -85,9 +62,8 @@ class SessionMap:
         return self._sessions[channel_id]
 
     def reset(self, channel_id: int) -> None:
-        """Reset conversation history for a channel (keep the session alive)."""
+        """Clear the channel's streaming placeholder (history lives in SR2)."""
         session = self.get_or_create(channel_id)
-        session.history = []
         session.pending_message_id = None
 
     def active(self) -> list[int]:

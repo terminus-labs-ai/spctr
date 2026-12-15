@@ -1,4 +1,8 @@
-"""Tests for SR2.seed_session() — pre-populate conversation history.
+"""Tests for SR2.import_history()/reset() — seed conversation history (spctr-47).
+
+Renamed from test_seed_session.py: seed_session() was removed when SR2 took
+ownership of history; import_history() is the seeding path and reset() the
+clearing path.
 
 Covers:
   1. After seed_session(messages), turn() includes those messages in context
@@ -167,7 +171,7 @@ class TestSeedSessionAppearsInTurn:
         )
 
         seed = [make_user_message("seeded prior message")]
-        sr2.seed_session(seed)
+        await sr2.import_history(seed)
 
         async for _ in sr2.turn(make_user_input("current input")):
             pass
@@ -196,7 +200,7 @@ class TestSeedSessionAppearsInTurn:
             make_user_message("second user"),
             make_assistant_message("second assistant"),
         ]
-        sr2.seed_session(seed)
+        await sr2.import_history(seed)
 
         async for _ in sr2.turn(make_user_input("now what?")):
             pass
@@ -233,7 +237,7 @@ class TestSeedSessionAppearsInTurn:
         )
 
         seed = [make_user_message("history msg")]
-        sr2.seed_session(seed)
+        await sr2.import_history(seed)
 
         async for _ in sr2.turn(make_user_input("live input")):
             pass
@@ -279,7 +283,7 @@ class TestSeedSessionAppearsInTurn:
             make_user_message("seeded prior turn"),
             make_assistant_message("seeded prior response"),
         ]
-        sr2.seed_session(seed)
+        await sr2.import_history(seed)
 
         # First turn
         async for _ in sr2.turn(make_user_input("turn one input")):
@@ -310,7 +314,8 @@ class TestSeedSessionAppearsInTurn:
 
 
 class TestSeedSessionEmpty:
-    def test_empty_seed_sets_resolver_history_to_empty(self):
+    @pytest.mark.asyncio
+    async def test_empty_seed_sets_resolver_history_to_empty(self):
         """seed_session([]) leaves all SessionResolver._history as empty list."""
         from sr2.orchestrator import SR2
 
@@ -321,7 +326,7 @@ class TestSeedSessionEmpty:
             token_counter=CharacterTokenCounter(),
         )
 
-        sr2.seed_session([])
+        await sr2.import_history([])
 
         resolvers = _find_session_resolvers(sr2)
         assert len(resolvers) > 0
@@ -354,7 +359,7 @@ class TestSeedSessionEmpty:
             llm={"default": mock_llm2},
             token_counter=CharacterTokenCounter(),
         )
-        sr2b.seed_session([])
+        await sr2b.import_history([])
         async for _ in sr2b.turn(make_user_input("baseline")):
             pass
         seeded_request = mock_llm2.stream_calls[0]
@@ -369,9 +374,10 @@ class TestSeedSessionEmpty:
 
 
 class TestSeedSessionOverwrites:
-    def test_second_seed_replaces_first(self):
-        """Calling seed_session() twice replaces history with the second call's
-        messages — does not append."""
+    @pytest.mark.asyncio
+    async def test_second_seed_replaces_first(self):
+        """reset() + import_history() replaces history — does not append
+        (spctr-47: import_history on a live conversation refuses instead)."""
         from sr2.orchestrator import SR2
 
         config = make_minimal_config()
@@ -381,8 +387,9 @@ class TestSeedSessionOverwrites:
             token_counter=CharacterTokenCounter(),
         )
 
-        sr2.seed_session([make_user_message("first seed")])
-        sr2.seed_session([make_user_message("second seed")])
+        await sr2.import_history([make_user_message("first seed")])
+        await sr2.reset()
+        await sr2.import_history([make_user_message("second seed")])
 
         resolvers = _find_session_resolvers(sr2)
         assert len(resolvers) > 0
@@ -390,7 +397,8 @@ class TestSeedSessionOverwrites:
             assert len(resolver._history) == 1
             assert resolver._history[0].content[0].text == "second seed"
 
-    def test_seed_after_real_turn_overwrites_history(self):
+    @pytest.mark.asyncio
+    async def test_seed_after_real_turn_overwrites_history(self):
         """seed_session() after a live turn replaces the accumulated
         conversation history, not appends to it."""
         from sr2.orchestrator import SR2
@@ -415,14 +423,15 @@ class TestSeedSessionOverwrites:
 
         # Now seed — should overwrite
         new_seed = [make_user_message("fresh seed")]
-        sr2.seed_session(new_seed)
+        await sr2.import_history(new_seed)
 
         for resolver in resolvers:
             assert len(resolver._history) == 1
             assert resolver._history[0].content[0].text == "fresh seed"
 
-    def test_seed_with_empty_list_clears_existing_history(self):
-        """seed_session([]) clears any history that was there previously."""
+    @pytest.mark.asyncio
+    async def test_seed_with_empty_list_clears_existing_history(self):
+        """reset() clears any history that was there previously (spctr-47)."""
         from sr2.orchestrator import SR2
 
         config = make_minimal_config()
@@ -436,7 +445,7 @@ class TestSeedSessionOverwrites:
         for resolver in resolvers:
             resolver._history = [make_user_message("existing history")]
 
-        sr2.seed_session([])
+        await sr2.reset()
 
         for resolver in resolvers:
             assert resolver._history == []
@@ -448,7 +457,8 @@ class TestSeedSessionOverwrites:
 
 
 class TestSeedSessionCopySemantics:
-    def test_mutating_input_list_does_not_affect_history(self):
+    @pytest.mark.asyncio
+    async def test_mutating_input_list_does_not_affect_history(self):
         """Mutating the list passed to seed_session() after the call
         does not change the internal history."""
         from sr2.orchestrator import SR2
@@ -461,7 +471,7 @@ class TestSeedSessionCopySemantics:
         )
 
         seed = [make_user_message("original message")]
-        sr2.seed_session(seed)
+        await sr2.import_history(seed)
 
         # Mutate the original list
         seed.append(make_user_message("injected after seed"))
@@ -472,7 +482,8 @@ class TestSeedSessionCopySemantics:
             assert len(resolver._history) == 1
             assert resolver._history[0].content[0].text == "original message"
 
-    def test_mutating_message_object_does_not_affect_history(self):
+    @pytest.mark.asyncio
+    async def test_mutating_message_object_does_not_affect_history(self):
         """The resolver stores copies of Message objects, not references.
 
         Verified by identity check: the objects in _history must not be
@@ -488,7 +499,7 @@ class TestSeedSessionCopySemantics:
         )
 
         seed = [make_user_message("msg one"), make_user_message("msg two")]
-        sr2.seed_session(seed)
+        await sr2.import_history(seed)
 
         resolvers = _find_session_resolvers(sr2)
         for resolver in resolvers:
@@ -507,7 +518,8 @@ class TestSeedSessionCopySemantics:
 
 
 class TestSeedSessionMultipleResolvers:
-    def test_all_session_resolvers_receive_seed(self):
+    @pytest.mark.asyncio
+    async def test_all_session_resolvers_receive_seed(self):
         """When multiple layers each have a SessionResolver, seed_session()
         sets _history on all of them."""
         from sr2.orchestrator import SR2
@@ -523,7 +535,7 @@ class TestSeedSessionMultipleResolvers:
             make_user_message("shared history user"),
             make_assistant_message("shared history assistant"),
         ]
-        sr2.seed_session(seed)
+        await sr2.import_history(seed)
 
         resolvers = _find_session_resolvers(sr2)
         assert len(resolvers) == 2, "Expected two SessionResolvers in this config"
@@ -533,7 +545,8 @@ class TestSeedSessionMultipleResolvers:
             assert resolver._history[0].content[0].text == "shared history user"
             assert resolver._history[1].content[0].text == "shared history assistant"
 
-    def test_multiple_resolvers_each_have_independent_copy(self):
+    @pytest.mark.asyncio
+    async def test_multiple_resolvers_each_have_independent_copy(self):
         """Each SessionResolver gets its own copy of the seeded history.
         Mutating one resolver's _history does not affect the other's."""
         from sr2.orchestrator import SR2
@@ -546,7 +559,7 @@ class TestSeedSessionMultipleResolvers:
         )
 
         seed = [make_user_message("shared")]
-        sr2.seed_session(seed)
+        await sr2.import_history(seed)
 
         resolvers = _find_session_resolvers(sr2)
         assert len(resolvers) == 2
@@ -565,7 +578,8 @@ class TestSeedSessionMultipleResolvers:
 
 
 class TestSeedSessionNoResolver:
-    def test_seed_session_with_no_session_resolver_does_not_raise(self):
+    @pytest.mark.asyncio
+    async def test_seed_session_with_no_session_resolver_does_not_raise(self):
         """seed_session() completes without error when no layer contains
         a SessionResolver."""
         from sr2.orchestrator import SR2
@@ -578,9 +592,10 @@ class TestSeedSessionNoResolver:
         )
 
         # Must not raise
-        sr2.seed_session([make_user_message("ignored")])
+        await sr2.import_history([make_user_message("ignored")])
 
-    def test_seed_session_empty_with_no_session_resolver_does_not_raise(self):
+    @pytest.mark.asyncio
+    async def test_seed_session_empty_with_no_session_resolver_does_not_raise(self):
         """seed_session([]) with no SessionResolver present also does not raise."""
         from sr2.orchestrator import SR2
 
@@ -591,7 +606,7 @@ class TestSeedSessionNoResolver:
             token_counter=CharacterTokenCounter(),
         )
 
-        sr2.seed_session([])
+        await sr2.import_history([])
 
     def test_config_with_no_session_resolver_has_zero_resolvers(self):
         """Sanity check: our no-session config genuinely has no SessionResolvers."""
@@ -609,15 +624,30 @@ class TestSeedSessionNoResolver:
 
 
 # ---------------------------------------------------------------------------
-# 7. seed_session is synchronous
+# 7. import_history guards (spctr-47)
 # ---------------------------------------------------------------------------
 
 
-class TestSeedSessionIsSynchronous:
-    def test_seed_session_is_not_a_coroutine(self):
-        """seed_session() must be a plain synchronous method, not a coroutine.
-        Callers should not need to await it."""
-        import inspect
+class TestImportHistoryGuards:
+    @pytest.mark.asyncio
+    async def test_import_on_live_conversation_raises(self):
+        """import_history() writes nothing when a live turn survives."""
+        from sr2.orchestrator import ConversationNotEmptyError, SR2
+
+        config = make_minimal_config()
+        sr2 = SR2(
+            pipeline_config=config,
+            llm={"default": MockLLM()},
+            token_counter=CharacterTokenCounter(),
+        )
+
+        await sr2.import_history([make_user_message("first")])
+        with pytest.raises(ConversationNotEmptyError):
+            await sr2.import_history([make_user_message("second")])
+
+    @pytest.mark.asyncio
+    async def test_import_history_returns_none(self):
+        """import_history() returns None (no return value needed)."""
         from sr2.orchestrator import SR2
 
         config = make_minimal_config()
@@ -627,26 +657,7 @@ class TestSeedSessionIsSynchronous:
             token_counter=CharacterTokenCounter(),
         )
 
-        result = sr2.seed_session([make_user_message("test")])
-
-        # If seed_session were async, calling it without await would return
-        # a coroutine object rather than executing. The history would be empty.
-        assert not inspect.iscoroutine(result), (
-            "seed_session() returned a coroutine — it must be synchronous"
-        )
-
-    def test_seed_session_returns_none(self):
-        """seed_session() returns None (no return value needed)."""
-        from sr2.orchestrator import SR2
-
-        config = make_minimal_config()
-        sr2 = SR2(
-            pipeline_config=config,
-            llm={"default": MockLLM()},
-            token_counter=CharacterTokenCounter(),
-        )
-
-        result = sr2.seed_session([make_user_message("test")])
+        result = await sr2.import_history([make_user_message("test")])
         assert result is None
 
 
@@ -848,7 +859,8 @@ class TestPipelineEngineSeedMethod:
 
 
 class TestSR2SeedSessionNoPrivateAccess:
-    def test_seed_session_delegates_to_engine_seed(self):
+    @pytest.mark.asyncio
+    async def test_seed_session_delegates_to_engine_seed(self):
         """SR2.seed_session() must delegate to engine.seed(), not access _layers directly."""
         from unittest.mock import patch
         from sr2.orchestrator import SR2
@@ -861,10 +873,11 @@ class TestSR2SeedSessionNoPrivateAccess:
 
         messages = [make_user_message("public path")]
         with patch.object(sr2._engine, "seed") as mock_seed:
-            sr2.seed_session(messages)
+            await sr2.import_history(messages)
             mock_seed.assert_called_once_with(messages)
 
-    def test_seed_session_does_not_directly_mutate_resolver_history(self):
+    @pytest.mark.asyncio
+    async def test_seed_session_does_not_directly_mutate_resolver_history(self):
         """SR2.seed_session() must route through the public seed() API."""
         from sr2.orchestrator import SR2
 
@@ -897,7 +910,7 @@ class TestSR2SeedSessionNoPrivateAccess:
 
         resolvers[0].seed = spy_seed
 
-        sr2.seed_session([make_user_message("via public api")])
+        await sr2.import_history([make_user_message("via public api")])
 
         assert seed_called, (
             "SR2.seed_session() did not call resolver.seed() — "
@@ -917,7 +930,7 @@ class TestSR2SeedSessionNoPrivateAccess:
         )
 
         seed = [make_user_message("refactored seed")]
-        sr2.seed_session(seed)
+        await sr2.import_history(seed)
 
         async for _ in sr2.turn(make_user_input("live input")):
             pass

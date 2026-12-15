@@ -51,7 +51,6 @@ from rich.text import Text
 from sr2.models import TextBlock
 from spctr.config import SpctrConfig
 from spctr.core import RunContext, RunMode
-from spctr.resume import load_resumable_history
 from spctr.session import HandoffHandle
 from spctr.events import (
     AgentDone,
@@ -592,16 +591,6 @@ def render_page_result(
     if page > last_page:
         page = last_page
     return render_session_listing(summaries, current_session_id, page=page, **render_kwargs)
-
-
-def _max_archived_turn(history: list) -> int:
-    """Highest turn number a reconstructed history covers (pair-count - 1).
-
-    The reconstruction emits exactly two messages per archived turn, so the
-    pair count IS the turn count; an empty history means no archived turn
-    (turn_seq -1, the engine's pre-first-turn state).
-    """
-    return max(0, len(history) // 2) - 1
 
 
 def render_replay_items(history: list) -> list[object]:
@@ -1342,59 +1331,44 @@ class REPLInterface:
             self.console.print(markup, style=style or None)
 
     async def _takeover(self, agent: "Agent", store, session_id: str) -> None:
-        """Restore one archived session's history, then adopt its key.
+        """Adopt an archived session's key, then load its conversation (spctr-47).
 
-        The restore reads the target's archive *before* the identity switch
-        through the increment-1 reconstruction, so an unknown or empty key
-        fails without touching the running conversation (FR 11).  Archive
-        continuation deliberately stays deferred: the adopted Session runs
-        its existing first-turn ``continue_archive``, which then reads the
-        adopted key and numbers the next turn above the archived maximum.
+        The head check reads the target's archive *before* the identity
+        switch, so an unknown or empty key fails without touching the
+        running conversation.  SR2 loads the adopted key's conversation
+        itself — the rebuild renders the checkpoint plus the tail, the
+        interrupted marker and rewinds included.
         """
-        from spctr.config import ResumeConfig
-
-        resume_config = getattr(
-            getattr(agent, "config", None), "agent", None
-        )
-        resume_config = getattr(resume_config, "resume", None) or ResumeConfig()
         try:
-            result = await load_resumable_history(store, session_id, resume_config)
-        except Exception:  # defensive: the loader already traps its reads
+            head = await store.conversation_head(session_id)
+        except Exception:  # defensive: surface a read failure, no switch
             self.console.print(f"[red]Could not restore {session_id}.[/red]")
             return
-        if result.restore_failed:
-            # Distinct from an empty archive so the line names the actual
-            # condition (a read failure never claims "no conversation").
-            self.console.print(
-                f"[red]Could not read the archive for {session_id}[/red] "
-                "[dim](restore failed, empty history) — no switch.[/dim]"
-            )
-            return
-        if not result.history:
+        if head is None:
             self.console.print(f"[red]No archived conversation for {session_id}.[/red]")
             return
 
         agent.session_id = session_id
-        agent.history[:] = result.history
-        # Continuation state belongs to the identity that was just replaced.
-        # The identity switch itself replaces the Session (fresh SR2, nothing
-        # seeded); re-seat the adopted key's turn number at the archived max
-        # (turns 0..N, so the next turn is N+1) — exactly what this key's
-        # first-turn ``continue_archive`` would have seeded.
-        agent.seed_turn_seq(_max_archived_turn(result.history))
+        result = await agent.restore_history()
+        if result.failed:
+            self.console.print(
+                f"[red]Could not read the archive for {session_id}[/red] "
+                "[dim](restore failed, empty history)[/dim]"
+            )
+            return
         self._listing = []
         markup, style = render_takeover_line(
             session_id,
-            len(result.history),
+            result.messages,
             interrupted=result.interrupted,
-            restore_failed=result.restore_failed,
+            restore_failed=result.failed,
         )
         self.console.print(markup, style=style or None)
         # FR 13: the transcript the terminal lost on restart, replayed below
         # the takeover line.  Presentation only — every item comes from the
-        # history already adopted above; the interrupted-turn marker needs no
+        # conversation SR2 just loaded; the interrupted-turn marker needs no
         # special case because it is that history's final assistant message.
-        for item in render_replay_items(result.history):
+        for item in render_replay_items(agent.history):
             self.console.print(item)
 
     async def _cmd_save(self, agent: "Agent", arg: str | None) -> None:
@@ -1412,7 +1386,10 @@ class REPLInterface:
             return
         try:
             messages = load_session(path)
-            agent.history = messages
+            # spctr-47: a /load starts a new conversation id and imports the
+            # transcript through SR2, so history stays store-owned.
+            agent.session_id = _mint_repl_key(agent.config.agent.name)
+            await agent.import_history(messages)
             self.console.print(f"[green]Session loaded from {path} ({len(messages)} messages)[/green]")
         except Exception as e:
             self.console.print(f"[red]Error loading session: {e}[/red]")

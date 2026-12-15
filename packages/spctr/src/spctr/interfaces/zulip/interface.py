@@ -285,15 +285,32 @@ class _ProgressView:
             logger.error("Zulip progress edit failed: %s", exc)
 
 
-def topic_frame_id(agent_name: str, origin: str, channel_id: int, topic: str) -> str:
+def topic_frame_id(origin: str, channel_id: int, topic: str) -> str:
     """Build the Session frame identity for one Zulip topic.
 
-    The identity includes the agent, the resolved canonical server origin,
-    the integer channel ID and the URL-escaped exact topic, so two topics can
-    never collide on a bare name and the server is part of the identity.
+    The identity is agent-agnostic (spctr-47): the resolved canonical
+    server origin, the integer channel ID and the URL-escaped exact topic,
+    so every agent serving one topic shares its conversation, and two
+    topics can never collide on a bare name.
     """
     escaped = urllib.parse.quote(topic, safe="")
-    return f"zulip:{agent_name}:{origin}#{channel_id}#{escaped}"
+    return f"zulip:{origin}#{channel_id}#{escaped}"
+
+
+def agent_agnostic_frame_id(frame_id: str, agent_names: set[str]) -> str | None:
+    """The spctr-47 form of a legacy per-agent Zulip frame id, or None.
+
+    Legacy ids are ``zulip:{agent}:{origin}#{channel}#{topic}``; the new
+    form drops the agent segment. Returns ``target`` when *frame_id* is a
+    legacy id naming one of *agent_names*, else None — the caller skips it.
+    """
+    if not frame_id.startswith("zulip:"):
+        return None
+    rest = frame_id[len("zulip:"):]
+    head, sep, tail = rest.partition(":")
+    if sep and head in agent_names and "#" in tail:
+        return f"zulip:{tail}"
+    return None
 
 
 class TopicOwner(enum.Enum):
@@ -959,7 +976,6 @@ class ZulipInterface:
                 asyncio.create_task(self._stop_topic(channel_id, topic))
             return
         frame_id = topic_frame_id(
-            self._agent.config.agent.name,
             self._origin,
             channel_id,
             topic,
@@ -985,7 +1001,7 @@ class ZulipInterface:
     async def _stop_topic(self, channel_id: int, topic: str) -> str:
         """Stop only the active handoff, or else this topic's turn queue."""
         frame_id = topic_frame_id(
-            self._agent.config.agent.name, self._origin, channel_id, topic
+            self._origin, channel_id, topic
         )
         entry = self._sessions.get(frame_id)
         handoff = entry[0].active_handoff if entry is not None else None
@@ -1354,7 +1370,7 @@ class ZulipInterface:
             channel_name=channel_name if isinstance(channel_name, str) else None,
         )
         frame_id = topic_frame_id(
-            self._agent.config.agent.name, self._origin, channel_id, topic
+            self._origin, channel_id, topic
         )
         # One Session per topic. The poller chains each topic's messages
         # (_dispatch), so follow-ups in one topic keep their order and
@@ -1437,8 +1453,8 @@ class ZulipInterface:
         caller with no routing read, which behaves as the explicit no-area.
         """
         session = self._agent.create_session(frame_id)
-        restored = await session.restore_history()
-        if restored.history or restored.restore_failed:
+        loaded = await session.restore_history()
+        if loaded.messages or loaded.failed:
             return session, set()
         # A cold topic is read ONCE (FR 37): the fetch bounded to the
         # topic's newest ``history_restore_limit`` messages answers both
@@ -1477,16 +1493,25 @@ class ZulipInterface:
             return own or entry["id"] not in candidate_ids | {trigger_id}
 
         restorable = sorted(filter(_restorable, messages), key=lambda entry: entry["id"])
-        history = getattr(session, "history", None)
+        history: list[Message] = []
         for entry in restorable[-self._config.history_restore_limit:]:
-            if not isinstance(history, list):
-                break
             if self._bot_user_id is not None and entry.get("sender_id") == self._bot_user_id:
                 history.append(Message(role="assistant", content=[TextBlock(text=entry["content"])]))
                 continue
             sender = entry.get("sender_full_name") or str(entry.get("sender_id"))
             history.append(Message(role="user",
                                    content=[TextBlock(text=f"{sender}: {entry['content']}")]))
+        if history:
+            # spctr-47 (FR 13): SR2 owns history — the fetched backlog is
+            # imported, never written to a session list. A frame that
+            # picked up entries between load() and here stays with its
+            # store content.
+            from sr2.orchestrator import ConversationNotEmptyError
+
+            try:
+                await session.sr2.import_history(history)
+            except ConversationNotEmptyError:
+                pass
         session.set_run_context(
             RunContext(
                 interface="zulip",

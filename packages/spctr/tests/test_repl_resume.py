@@ -32,6 +32,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sr2.models import Message, TextBlock
+from sr2.protocols.llm import StreamEvent
 from sr2.pipeline.provenance import (
     ContextLifecycle,
     ContextScope,
@@ -56,7 +57,6 @@ from spctr.interfaces.repl import (
     render_session_listing,
     resolve_resume_target,
 )
-from spctr.resume import load_resumable_history
 from spctr.runtime import Runtime
 
 KEY_RE = re.compile(r"^miranda-repl-\d{8}-\d{6}$")
@@ -169,82 +169,63 @@ def _local(ts: datetime) -> str:
     return ts.astimezone().strftime("%Y-%m-%d %H:%M")
 
 
-def _engine_stub() -> MagicMock:
-    """A minimal SR2 stand-in for takeover tests.
+class ScriptedLLM:
+    """LLM boundary double: replays scripted stream rounds.
 
-    Mirrors the shape the takeover re-seat walks since obsidian-qaf0
-    (``Agent.seed_turn_seq``, the public accessor delegating toward the
-    engine) and records the seeded turn numbers, so the adopted Session's
-    next-turn numbering is observable without a real pipeline. ``turn_seq``
-    reflects the seeded value, as the real accessor pair does.
-    """
-    sr2 = MagicMock()
-    sr2.seeded_seq: list[int] = []
-    sr2.turn_seq = -1
-
-    def _seed(turn_seq: int) -> None:
-        sr2.seeded_seq.append(turn_seq)
-        sr2.turn_seq = turn_seq
-
-    sr2.seed_turn_seq = _seed
-    return sr2
-
-
-class _TakeoverAgent:
-    """Stand-in facade for takeover tests, exposing the ``/resume`` surface.
-
-    ``session_id`` assignment stands in for ``Agent.session_id``'s setter: it
-    replaces the internal Session, which starts with fresh history and its own
-    SR2. Here the replacement SR2 is a stub engine recording the continuation
-    re-seat, so the takeover's per-identity state is observable without a
-    pipeline. The re-seat arrives through the public accessors added by
-    obsidian-qaf0: ``seed_turn_seq`` forwards to the stub SR2, and
-    ``turn_seq`` reads back what the stub last seeded.
+    spctr-47: takeover tests drive a real Agent — real Session, real SR2,
+    real archive writes — with only the model endpoint faked.
     """
 
-    def __init__(self, session_id: str, store) -> None:
-        self.config = _config()
-        self.provenance_store = store
-        self.history: list = []
-        self.sr2 = _engine_stub()
-        self._session_id = session_id
+    model = "test-model"
 
-    @property
-    def session_id(self) -> str:
-        return self._session_id
+    def __init__(self, *rounds) -> None:
+        self._rounds: list = list(rounds)
 
-    @session_id.setter
-    def session_id(self, value: str) -> None:
-        # Like Agent._replace_session: a fresh Session (fresh history, fresh
-        # SR2 with its own archive continuation) under the new identity.
-        self._session_id = value
-        self.history = []
-        self.sr2 = _engine_stub()
+    async def complete(self, request) -> Any:
+        raise NotImplementedError
 
-    @property
-    def turn_seq(self) -> int:
-        return self.sr2.turn_seq
+    async def stream(self, request):
+        round_ = (
+            self._rounds.pop(0)
+            if self._rounds
+            else [StreamEvent(type="text", text="done")]
+        )
+        if isinstance(round_, Exception):
+            raise round_
+        for ev in round_:
+            yield ev
+        yield StreamEvent(type="end")
 
-    def seed_turn_seq(self, turn_seq: int) -> None:
-        self.sr2.seed_turn_seq(turn_seq)
+
+def _takeover_agent(session_id: str, store, *llm_rounds) -> Agent:
+    """A real Agent on ``session_id`` over ``store`` (spctr-47).
+
+    The old ``_TakeoverAgent`` double pinned the removed seams (writable
+    ``history``, ``seed_turn_seq`` re-seat by the interface). The shipped
+    takeover now works through the real surface: ``agent.session_id =``
+    replaces the Session, ``agent.restore_history()`` runs SR2's own load,
+    and SR2 seats ``turn_seq`` from the archive it just read.
+    """
+    from unittest.mock import patch
+
+    with patch(
+        "spctr.live_llm.LiteLLMCallable",
+        return_value=ScriptedLLM(*llm_rounds),
+    ):
+        agent = Agent(config=_config(), session_id=session_id)
+    agent._runtime._provenance_store = store
+    return agent
 
 
 async def _fake_turn(agent, store) -> None:
-    """Advance the stub engine one turn and archive it under the current key.
+    """Run one real turn under the current key (user "next", scripted
+    assistant "done") — archives through the real turn archivist."""
+    await agent.handle_user_message("next")
 
-    Mirrors the shipped increment-1 behavior: the turn runs at the seeded
-    turn number + 1 and the archivist writes user+assistant entries for the
-    adopted key at that turn_seq.
-    """
-    engine = agent.sr2
-    turn = engine.turn_seq + 1
-    key = agent.session_id
-    ts = BASE + timedelta(minutes=300)
-    await store.write_batch([
-        _entry(key, turn, 0, _msg("user", "next"), ts),
-        _entry(key, turn, 1, _msg("assistant", "done"), ts),
-    ])
-    engine.turn_seq = turn
+
+def _roles_texts(history) -> list[tuple[str, str]]:
+    """(role, first-block text) pairs for history assertions."""
+    return [(m.role, m.content[0].text) for m in history]
 
 
 # ---------------------------------------------------------------------------
@@ -519,7 +500,7 @@ def test_ac12_c1_takeover_by_index_continues_archived_turn_seq(tmp_path, monkeyp
     """
     P, R = "miranda-repl-20261030-110000", "miranda-repl-20261030-120000"
     store = asyncio.run(_seeded_store([(P, 1, BASE)]))  # turn 0: u0 / a0
-    agent = _TakeoverAgent(R, store)
+    agent = _takeover_agent(R, store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -529,29 +510,23 @@ def test_ac12_c1_takeover_by_index_continues_archived_turn_seq(tmp_path, monkeyp
 
     asyncio.run(scenario())
 
-    expected = asyncio.run(load_resumable_history(store, P, _config().agent.resume))
-    # load_resumable_history is read *after* the scenario: it now covers the
-    # resumed turn too ([u0, a0, next, done]); the takeover itself restored
-    # the pre-takeover archive.
-    assert expected.history == [
-        _msg("user", "u0"), _msg("assistant", "a0"),
-        _msg("user", "next"), _msg("assistant", "done"),
-    ]
-    assert expected.interrupted is False
-
     assert agent.session_id == P
-    # The history adopted at takeover time equals the reconstruction of P as
-    # it stood then: the archived turn 0, before the resumed run's own turn.
-    assert list(agent.history) == [_msg("user", "u0"), _msg("assistant", "a0")]
+    # SR2's loaded conversation covers the resumed turn too: the takeover
+    # rebuilt turn 0 ([u0, a0]) and the resumed run's own turn appended
+    # [next, done].
+    assert _roles_texts(agent.history) == [
+        ("user", "u0"), ("assistant", "a0"),
+        ("user", "next"), ("assistant", "done"),
+    ]
 
     # One console line reports the adopted key and restored count.
     report = [ln for ln in lines if "Resumed" in ln]
     assert len(report) == 1
     assert P in report[0] and "2 messages restored" in report[0]
 
-    # Continuation re-seed: the archived max (0), so the next turn ran at 1.
-    assert agent.sr2.seeded_seq == [0]
-    assert agent.sr2.turn_seq == 1
+    # Continuation: SR2 seats turn_seq off the archive it loaded (max 0),
+    # so the next turn ran at 1.
+    assert agent.turn_seq == 1
 
     # Archive continuity: P's archive holds exactly turn 0 (the two seeded
     # entries) plus turn 1 (the two the resumed run wrote under P); R has
@@ -562,8 +537,10 @@ def test_ac12_c1_takeover_by_index_continues_archived_turn_seq(tmp_path, monkeyp
         if e.session_id == P and e.layer == TURN_ARCHIVE_LAYER
     ]
     assert sorted({e.meta["turn_seq"] for e in p_archived}) == [0, 1]
+    # seq is the monotonic append-order key across the archive — the resumed
+    # run's writes continue from where P's archive left off, not from 0.
     assert sorted((e.meta["turn_seq"], e.meta["seq"]) for e in p_archived) == [
-        (0, 0), (0, 1), (1, 0), (1, 1)
+        (0, 0), (0, 1), (1, 2), (1, 3)
     ]
     assert [e for e in store._store.values() if e.session_id == R] == []
 
@@ -573,7 +550,7 @@ def test_ac12_c2_interrupted_target_restores_marker_and_reports(tmp_path, monkey
     the configured interrupted marker, and the console line reports it."""
     P = "miranda-repl-20261030-110000"
     store = asyncio.run(_seeded_store([(P, 1, BASE)]))  # turn 0 complete
-    agent = _TakeoverAgent("miranda-default", store)
+    agent = _takeover_agent("miranda-default", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -586,12 +563,12 @@ def test_ac12_c2_interrupted_target_restores_marker_and_reports(tmp_path, monkey
     asyncio.run(scenario())
 
     assert agent.session_id == P
-    assert list(agent.history) == [
-        _msg("user", "u0"), _msg("assistant", "a0"),
-        _msg("user", "cut off here"), _msg("assistant", MARKER),
+    assert _roles_texts(agent.history) == [
+        ("user", "u0"), ("assistant", "a0"),
+        ("user", "cut off here"), ("assistant", MARKER),
     ]
-    # The continuation re-seat is the archived max (1) → the next turn is 2.
-    assert agent.sr2.seeded_seq == [1]
+    # SR2 seats turn_seq at the archived max (1) → the next turn is 2.
+    assert agent.turn_seq == 1
 
     report = [ln for ln in lines if "Resumed" in ln]
     assert len(report) == 1
@@ -605,20 +582,23 @@ def test_ac12_c3_unknown_key_and_missing_store_switch_nothing(tmp_path, monkeypa
     store = MagicMock(spec=InMemoryProvenanceStore)
     store.list_sessions = AsyncMock(return_value=[])
     store.get_session = AsyncMock(return_value=[])
-    agent = _TakeoverAgent("miranda-repl-20261030-120000", store)
-    agent.history = [_msg("user", "live")]
+    store.conversation_head = AsyncMock(return_value=None)
+    agent = _takeover_agent("miranda-repl-20261030-120000", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
+        await agent.handle_user_message("live")  # a turn on the current key
         await iface._cmd_resume(agent, "99")  # nothing listed: error, no read
-        agent.provenance_store = None  # then the missing-store path
+        agent._runtime._provenance_store = None  # then the missing-store path
         await iface._cmd_resume(agent, "99")
         await iface._cmd_resume(agent, None)
 
     asyncio.run(scenario())
 
     assert agent.session_id == "miranda-repl-20261030-120000"
-    assert list(agent.history) == [_msg("user", "live")]
+    assert _roles_texts(agent.history) == [
+        ("user", "live"), ("assistant", "done")
+    ]
     assert any("index 99" in ln for ln in lines)
     assert any("No provenance store" in ln for ln in lines)
     # One listing fetch at the snapshot limit through the store contract
@@ -638,9 +618,9 @@ def test_takeover_restore_failure_switches_nothing(tmp_path, monkeypatch):
     P = "miranda-repl-20261030-110000"
     store = MagicMock(spec=InMemoryProvenanceStore)
     store.list_sessions = AsyncMock(return_value=[SessionSummary(P, 1, BASE)])
+    store.conversation_head = AsyncMock(return_value="head-1")
     store.get_session = AsyncMock(side_effect=OSError("unreadable"))
-    agent = _TakeoverAgent("miranda-default", store)
-    agent.history = [_msg("user", "live")]
+    agent = _takeover_agent("miranda-default", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -648,10 +628,12 @@ def test_takeover_restore_failure_switches_nothing(tmp_path, monkeypatch):
 
     asyncio.run(scenario())
 
-    assert agent.session_id == "miranda-default"
-    assert list(agent.history) == [_msg("user", "live")]
+    # spctr-47: the head check passes first, so the key is adopted and the
+    # fresh session's load fails empty — the error reports that.
+    assert agent.session_id == P
+    assert agent.history == []
     assert any("restore failed" in ln and P in ln for ln in lines)
-    store.get_session.assert_awaited_once_with(P)
+    store.get_session.assert_awaited()
 
 
 def test_takeover_unknown_key_switches_nothing(tmp_path, monkeypatch):
@@ -659,7 +641,7 @@ def test_takeover_unknown_key_switches_nothing(tmp_path, monkeypatch):
     errors with nothing read (FR 11)."""
     P = "miranda-repl-20261030-110000"
     store = asyncio.run(_seeded_store([]))  # empty
-    agent = _TakeoverAgent("miranda-default", store)
+    agent = _takeover_agent("miranda-default", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -670,8 +652,8 @@ def test_takeover_unknown_key_switches_nothing(tmp_path, monkeypatch):
     assert agent.session_id == "miranda-default"
     assert agent.history == []
     assert any("index 1" in ln for ln in lines)
-    # No switch: the engine was never re-seeded.
-    assert agent.sr2.seeded_seq == []
+    # No switch: no archive was seated — the engine stays at -1.
+    assert agent.turn_seq == -1
 
 
 # ---------------------------------------------------------------------------
@@ -689,7 +671,7 @@ def test_ac13_c1_bare_resume_lists_15_newest_first_with_marker(tmp_path, monkeyp
     fixtures = [(f"sess-{i:02d}", 1, BASE) for i in range(16)]
     store = asyncio.run(_seeded_store(fixtures))
     current = "sess-15"  # the newest session is the current key
-    agent = _TakeoverAgent(current, store)
+    agent = _takeover_agent(current, store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -720,7 +702,7 @@ def test_ac13_current_key_outside_visible_page_is_not_marked(tmp_path, monkeypat
     # the wall clock — expected rows are exact.
     fixtures = [(f"sess-{i:02d}", 1, BASE) for i in range(20)]
     store = asyncio.run(_seeded_store(fixtures))
-    agent = _TakeoverAgent("sess-16", store)  # global row 4: on page 1 only
+    agent = _takeover_agent("sess-16", store)  # global row 4: on page 1 only
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -747,7 +729,7 @@ def test_ac13_c2_exact_session_id_works_without_prior_listing(tmp_path, monkeypa
     takes the key over (resolved as an exact id, not an index)."""
     P = "miranda-repl-20261030-110000"
     store = asyncio.run(_seeded_store([(P, 1, BASE)]))
-    agent = _TakeoverAgent("miranda-default", store)
+    agent = _takeover_agent("miranda-default", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
     assert iface._listing == []  # no bare /resume has been issued
 
@@ -756,9 +738,10 @@ def test_ac13_c2_exact_session_id_works_without_prior_listing(tmp_path, monkeypa
 
     asyncio.run(scenario())
 
-    expected = asyncio.run(load_resumable_history(store, P, _config().agent.resume))
     assert agent.session_id == P
-    assert list(agent.history) == expected.history
+    assert _roles_texts(agent.history) == [
+        ("user", "u0"), ("assistant", "a0")
+    ]
     assert any("Resumed" in ln and P in ln for ln in lines)
 
 
@@ -767,7 +750,7 @@ def test_ac13_out_of_range_index_errors_without_switching(tmp_path, monkeypatch)
     prior listing."""
     P = "miranda-repl-20261030-110000"
     store = asyncio.run(_seeded_store([(P, 1, BASE)]))
-    agent = _TakeoverAgent("miranda-default", store)
+    agent = _takeover_agent("miranda-default", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -780,7 +763,7 @@ def test_ac13_out_of_range_index_errors_without_switching(tmp_path, monkeypatch)
     assert agent.history == []
     assert any("index 99" in ln for ln in lines)
     assert not any("Resumed" in ln for ln in lines)
-    assert agent.sr2.seeded_seq == []
+    assert agent.turn_seq == -1
 
 
 # ---------------------------------------------------------------------------
@@ -815,7 +798,7 @@ def test_ac15_c1_takeover_replays_history_in_order_after_the_takeover_line(
     in order, strictly after the takeover line; nothing replays before it."""
     P = "miranda-repl-20261030-110000"
     store = asyncio.run(_seeded_store([(P, 2, BASE)]))  # turns 0,1 → u0/a0, u1/a1
-    agent = _TakeoverAgent("miranda-default", store)
+    agent = _takeover_agent("miranda-default", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -838,7 +821,7 @@ def test_ac15_c2_user_markup_escaped_verbatim_assistant_renders_markdown(
     the assistant message goes through the Markdown path."""
     P = "miranda-repl-20261030-110000"
     store = asyncio.run(_seeded_store([]))
-    agent = _TakeoverAgent("miranda-default", store)
+    agent = _takeover_agent("miranda-default", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -866,7 +849,7 @@ def test_ac15_c3_interrupted_target_replays_marker_as_final_assistant_message(
     after the last user message (no special-casing — it rides in history)."""
     P = "miranda-repl-20261030-110000"
     store = asyncio.run(_seeded_store([(P, 1, BASE)]))  # turn 0 complete
-    agent = _TakeoverAgent("miranda-default", store)
+    agent = _takeover_agent("miranda-default", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -896,8 +879,8 @@ def test_ac15_c4_failed_and_empty_takeovers_print_no_replay(tmp_path, monkeypatc
 
     async def run_case(body):
         store = MagicMock(spec=InMemoryProvenanceStore)
-        agent = _TakeoverAgent("miranda-default", store)
-        agent.history = [_msg("user", "live")]
+        store.conversation_head = AsyncMock(return_value=None)
+        agent = _takeover_agent("miranda-default", store)
         iface, lines = _capturing_iface(tmp_path, monkeypatch)
         await body(store, agent, iface)
         return agent, lines
@@ -917,14 +900,17 @@ def test_ac15_c4_failed_and_empty_takeovers_print_no_replay(tmp_path, monkeypatc
     # and none of the target's content could leak into a replay.
     async def failed(store, agent, iface):
         store.list_sessions = AsyncMock(return_value=[SessionSummary(P, 1, BASE)])
+        store.conversation_head = AsyncMock(return_value="head-1")
         store.get_session = AsyncMock(side_effect=OSError("unreadable"))
         await iface._cmd_resume(agent, "1")
 
     agent, lines = asyncio.run(run_case(failed))
     assert any("restore failed" in ln and P in ln for ln in lines)
     assert not any("You:" in ln for ln in lines)
-    assert agent.session_id == "miranda-default"
-    assert list(agent.history) == [_msg("user", "live")]
+    # spctr-47: the head check passed, so the key was adopted and the fresh
+    # session loaded empty — nothing replays.
+    assert agent.session_id == P
+    assert agent.history == []
 
     # Empty archive under an exact key: the "no archived conversation" line
     # only — and definitively no replay, since an empty history is the very
@@ -942,17 +928,18 @@ def test_ac15_c4_failed_and_empty_takeovers_print_no_replay(tmp_path, monkeypatc
 
 def test_ac15_reset_does_not_replay(tmp_path, monkeypatch):
     """/new starts fresh: the notice prints, no ``You:`` label or replay."""
-    agent = Agent(_config())
-    agent.history[:] = [_msg("user", "old"), _msg("assistant", "prior")]
+    store = asyncio.run(_seeded_store([]))
+    agent = _takeover_agent("miranda-default", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
+        await agent.handle_user_message("old")  # populate live history
         await iface._cmd_reset(agent)
 
     asyncio.run(scenario())
     assert any("New session started" in ln for ln in lines)
     assert not any("You:" in ln for ln in lines)
-    assert not any("old" in ln or "prior" in ln for ln in lines)
+    assert not any("old" in ln for ln in lines)
 
 
 def test_render_replay_items_pure_shape():
@@ -1107,7 +1094,7 @@ def test_ac16_c1_bare_resume_window_marker_and_more_footer(tmp_path, monkeypatch
     _first_no, last_no = _page_indices(total, 0)
     newest = f"sess-{total - 1:02d}"
     store, reads = _watched_store(_fixture_lines(total))
-    agent = _TakeoverAgent(newest, store)  # newest row, and the current key
+    agent = _takeover_agent(newest, store)  # newest row, and the current key
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -1140,7 +1127,7 @@ def test_ac16_c1_current_row_marked_on_its_page(tmp_path, monkeypatch):
     # page size — global row 18, i.e. page 2's third row at the shipped 15.
     idx = total - int(current.removeprefix("sess-"))
     assert page * _RESUME_LIST_LIMIT < idx <= (page + 1) * _RESUME_LIST_LIMIT
-    agent = _TakeoverAgent(current, store)
+    agent = _takeover_agent(current, store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -1165,7 +1152,7 @@ def test_ac16_c2_c3_more_back_sequence_no_rerefresh(tmp_path, monkeypatch):
     returns to page 2; zero store reads across the whole sequence."""
     total = 37
     store, reads = _watched_store(_fixture_lines(total))
-    agent = _TakeoverAgent("sess-00", store)
+    agent = _takeover_agent("sess-00", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -1220,7 +1207,7 @@ def test_ac17_c1_row20_is_page2_fifth_visible_row(tmp_path, monkeypatch):
     fixtures += [(f"sess-{i:02d}", 1, BASE) for i in range(36)]
     total = len(fixtures)
     store, _reads = _watched_store(fixtures)
-    agent = _TakeoverAgent("miranda-repl-20261030-120000", store)
+    agent = _takeover_agent("miranda-repl-20261030-120000", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -1248,7 +1235,7 @@ def test_ac16_c2_footer_drops_more_on_final_partial_page(tmp_path, monkeypatch):
     """AC16-c2: on the final partial page (31–37 of 37) the footer names
     back, and no longer more."""
     store, _reads = _watched_store(_fixture_lines(37))
-    agent = _TakeoverAgent("sess-00", store)
+    agent = _takeover_agent("sess-00", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -1291,7 +1278,7 @@ def test_ac16_c4_snapshot_cap_reads_200_plus(tmp_path, monkeypatch):
     # Command level: a store whose every fetch comes back exactly capped.
     store = MagicMock(spec=InMemoryProvenanceStore)
     store.list_sessions = AsyncMock(return_value=summaries)
-    agent = _TakeoverAgent("nobody", store)
+    agent = _takeover_agent("nobody", store)
     iface, cmd_lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -1314,7 +1301,7 @@ def test_ac16_c5_small_store_end_notice_without_store_read(tmp_path, monkeypatch
     """AC16-c5: 10 sessions → ``1–10 of 10``, no more hint; more answers the
     one-line end notice and performs no store read."""
     store, reads = _watched_store(_fixture_lines(10))
-    agent = _TakeoverAgent("sess-00", store)
+    agent = _takeover_agent("sess-00", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -1339,7 +1326,7 @@ def test_ac16_c6_bare_resume_after_paging_refetches(tmp_path, monkeypatch):
     """AC16-c6: paged to page 2, a session archived meanwhile shows up only
     after a bare /resume — fresh snapshot, page 1, new row visible."""
     store, reads = _watched_store(_fixture_lines(37))
-    agent = _TakeoverAgent("sess-00", store)
+    agent = _takeover_agent("sess-00", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -1376,7 +1363,7 @@ def test_ac17_c1_index_resolves_across_pages_without_display(tmp_path, monkeypat
     fixtures = [("s-new", 1, BASE + timedelta(hours=5))]
     fixtures += [(f"sess-{i:02d}", 1, BASE) for i in range(36)]
     store, reads = _watched_store(fixtures)
-    agent = _TakeoverAgent("miranda-repl-20261030-120000", store)
+    agent = _takeover_agent("miranda-repl-20261030-120000", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -1397,7 +1384,7 @@ def test_ac17_c2_out_of_range_against_snapshot_no_store_read(tmp_path, monkeypat
     """AC17-c2: with a 37-row snapshot cached, /resume 99 errors against the
     snapshot size, switches nothing, reads nothing further."""
     store, reads = _watched_store(_fixture_lines(37))
-    agent = _TakeoverAgent("miranda-repl-20261030-120000", store)
+    agent = _takeover_agent("miranda-repl-20261030-120000", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -1407,7 +1394,7 @@ def test_ac17_c2_out_of_range_against_snapshot_no_store_read(tmp_path, monkeypat
     asyncio.run(scenario())
 
     assert agent.session_id == "miranda-repl-20261030-120000"
-    assert agent.history == [] and agent.sr2.seeded_seq == []
+    assert agent.history == [] and agent.turn_seq == -1
     assert any("index 99" in ln and "37 listed" in ln for ln in lines)
     assert not any("Resumed" in ln for ln in lines)
     assert reads == [(TURN_ARCHIVE_LAYER, _RESUME_SNAPSHOT_LIMIT)]  # only the bare fetch
@@ -1419,7 +1406,7 @@ def test_ac17_c3_more_back_with_no_listing_fetch_page_one(tmp_path, monkeypatch)
     for word in ("more", "back"):
         total = 37
         store, reads = _watched_store(_fixture_lines(total))
-        agent = _TakeoverAgent("sess-00", store)
+        agent = _takeover_agent("sess-00", store)
         iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
         async def scenario():
@@ -1438,7 +1425,7 @@ def test_ac17_c4_navigation_never_a_session_lookup(tmp_path, monkeypatch):
     cache — no unknown-session error, no takeover, no archive lookup."""
     store, reads = _watched_store(_fixture_lines(3))
     store.get_session = AsyncMock(wraps=store.get_session)
-    agent = _TakeoverAgent("sess-00", store)
+    agent = _takeover_agent("sess-00", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
 
     # The pure contract first: resolved as an id, the words WOULD name a

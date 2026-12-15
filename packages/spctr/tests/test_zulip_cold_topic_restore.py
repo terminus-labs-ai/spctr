@@ -45,7 +45,7 @@ import pytest
 from spctr.events import AgentDone, AgentTextDelta
 from spctr.interfaces.zulip import ZulipConfig, ZulipInterface
 from spctr.interfaces.zulip.client import ZulipCredentials, ZulipTransportError
-from spctr.resume import ResumeResult
+from sr2 import LoadResult
 
 # Identities: Diego (human), Miranda-bot (this process) and EDI (another bot).
 DIEGO_ID = 5
@@ -72,16 +72,21 @@ class _FakeSession:
     """A Session with a list history and a scripted reply stream.
 
     ``history`` is captured at the moment the turn's stream starts, which is
-    what the trigger answers from.
+    what the trigger answers from. ``sr2.import_history`` mirrors the real
+    seam (spctr-47): imported messages land on the Session's history.
     """
 
     def __init__(self) -> None:
         self.history: list[Any] = []
         self.turns: list[str] = []
         self.context: Any = None
+        self.sr2 = SimpleNamespace(import_history=self._import_history)
 
-    async def restore_history(self) -> ResumeResult:
-        return ResumeResult([], interrupted=False, restore_failed=False)
+    async def _import_history(self, messages: list[Any]) -> None:
+        self.history.extend(messages)
+
+    async def restore_history(self) -> LoadResult:
+        return LoadResult(0, interrupted=False, failed=False)
 
     def set_run_context(self, context: Any) -> None:
         self.context = context
@@ -211,7 +216,7 @@ def _blocking_texts(replies: list[str]) -> list[str]:
 
 
 async def _run_topic(prior: list[dict], *, fail_fetch: bool = False,
-                     restored: ResumeResult | None = None,
+                     restored: list[Any] | None = None,
                      **config_over: Any):
     """Route one cold-topic trigger through the real interface.
 
@@ -239,9 +244,9 @@ async def _run_topic(prior: list[dict], *, fail_fetch: bool = False,
         def _create(frame_id: str) -> _FakeSession:
             session = original(frame_id)
 
-            async def _restore() -> ResumeResult:  # as Session.restore_history does
-                session.history[:] = restored.history
-                return restored
+            async def _restore() -> LoadResult:  # as Session.restore_history does
+                session.history[:] = restored
+                return LoadResult(len(restored), interrupted=False, failed=False)
 
             session.restore_history = _restore
             return session
@@ -385,10 +390,8 @@ async def test_ac19_4_archive_restore_used_and_no_topic_fetch():
         ("user", "ARCHIVED_QUESTION"),
         ("assistant", "ARCHIVED_ANSWER"),
     ]
-    restored = ResumeResult(
-        [Message(role=role, content=[TextBlock(text=text)])
-         for role, text in archived],
-        interrupted=False, restore_failed=False)
+    restored = [Message(role=role, content=[TextBlock(text=text)])
+                for role, text in archived]
 
     out = await _run_topic([_diego("NEVER_RESTORED")], restored=restored)
 

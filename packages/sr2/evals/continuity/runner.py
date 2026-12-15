@@ -958,10 +958,9 @@ def compile_turn(turn: ScenarioTurn, blocks: Sequence[Block],
         llm={"default": double},
         token_counter=CharacterTokenCounter(),
     )
-    if transcript:
-        sr2.seed_session([m.model_copy() for m in transcript])
-
     async def _drive() -> None:
+        if transcript:
+            await sr2.import_history([m.model_copy() for m in transcript])
         async for _ in sr2.turn([TextBlock(text=user_text)]):
             pass
 

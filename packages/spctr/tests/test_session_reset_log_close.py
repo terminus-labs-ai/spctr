@@ -177,7 +177,7 @@ class TestSessionIdSetterClosesPreviousLog:
         (first,) = _files(log_dir)
         _assert_live(first)
 
-        iface._restore_history(ChannelSession(channel_id=42, session_id="discord-42"))
+        iface._channel_session(42)  # spctr-47: creates the channel's Session+log
 
         _assert_released(first)
 

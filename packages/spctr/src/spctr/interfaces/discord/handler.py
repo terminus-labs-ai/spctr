@@ -347,35 +347,6 @@ SLASH_COMMANDS: set[str] = (
 
 
 # ---------------------------------------------------------------------------
-# /retry — recall the last user turn (pure; the interface runs the agent)
-# ---------------------------------------------------------------------------
-
-
-def _first_text(entry: dict) -> str | None:
-    """Return the first text block's text from a history entry, or None."""
-    for block in entry.get("content", []):
-        if block.get("type") == "text":
-            return block.get("text", "")
-    return None
-
-
-def split_for_retry(history: list[dict]) -> tuple[str, list[dict]] | None:
-    """Find the last user turn to re-run.
-
-    Returns ``(text, history_before_that_turn)`` — the text of the most recent
-    user message and the history truncated to just before it, so the caller can
-    re-run that message and regenerate a fresh reply without duplicating the
-    turn. Returns ``None`` when there is no user turn carrying text to retry.
-    """
-    for i in range(len(history) - 1, -1, -1):
-        if history[i].get("role") == "user":
-            text = _first_text(history[i])
-            if text:
-                return text, history[:i]
-    return None
-
-
-# ---------------------------------------------------------------------------
 # Slash command parsing & dispatch
 # ---------------------------------------------------------------------------
 

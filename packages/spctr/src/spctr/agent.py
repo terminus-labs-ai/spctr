@@ -14,18 +14,15 @@ This design enables future multi-frame operation (spc-13) where N Sessions
 share one Runtime. The single-frame path remains behaviorally identical.
 
 Owns (via delegation):
-- Session identity and authoritative conversation history (list[Message])
+- Session identity (the authoritative conversation history lives in the
+  provenance store; SR2 loads it — spctr-47)
 - Tool registry (execution side — provides tool_executor callback to SR2)
 - SR2 instance (context compilation, LLM call, token budgets)
 
-SR2 is invoked as a stateless context compiler + streamer.
-SR2 drives the tool execution loop internally via the tool_executor callback;
-spctr owns all conversation state and history.
-
-Design: spctr owns history; SR2 owns the tool loop.
-Each round: seed prior history → turn(increment) → SR2 loops internally
-→ SR2 yields stream events (text, tool_use_emitted, tool_result_received)
-→ spctr translates to AgentEvents → Interface renders.
+Design: SR2 owns history and the tool loop; spctr owns I/O.
+Each round: SR2 freshness-checks the store → turn(increment) → SR2 loops
+internally → SR2 yields stream events (text, tool_use_emitted,
+tool_result_received) → spctr translates to AgentEvents → Interface renders.
 The tool-loop limit is owned and enforced by SR2 (pipeline.max_tool_iterations);
 spctr catches SR2's ToolLoopLimitError and stops.
 """
@@ -101,7 +98,7 @@ class Agent:
 
     @property
     def history(self) -> list:
-        """Conversation history (delegated to Session)."""
+        """Read-only view of the conversation SR2 has loaded (spctr-47)."""
         return self._session.history
 
     @property
@@ -148,15 +145,23 @@ class Agent:
         self._session.seed_turn_seq(turn_seq)
 
     async def restore_history(self) -> Any:
-        """Restore the facade's Session from its archive (delegated to Session).
+        """Load the facade's Session conversation from the store (spctr-47).
 
-        Passthrough to ``Session.restore_history``: rebuilds this frame's
-        resumable history from the provenance archive before the first turn,
-        returning the ``ResumeResult`` (history, interrupted, restore_failed).
-        Used by an interface adopting a key mid-process — the identity switch
-        comes first, so this restores the *adopted* key's archive (spc-132).
+        Passthrough to ``Session.restore_history``: SR2 rebuilds this frame's
+        resumable history from the provenance store, returning the
+        ``LoadResult`` (messages, interrupted, failed). Used by an interface
+        adopting a key mid-process — the identity switch comes first, so
+        this loads the *adopted* key's conversation (spc-132).
         """
         return await self._session.restore_history()
+
+    async def import_history(self, messages: list) -> None:
+        """Append a transcript to an empty conversation (spctr-47, FR 9).
+
+        Used by ``/load`` and the Zulip cold-topic backlog path; raises
+        ``ConversationNotEmptyError`` when the frame already has entries.
+        """
+        await self._session.sr2.import_history(messages)
 
     @property
     def reminders(self) -> Any:

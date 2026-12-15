@@ -159,6 +159,12 @@ class Runtime:
         # Constructed here (path resolved), connected in initialize(), closed in aclose().
         self._provenance_store: "ProvenanceStore | None" = None
         self._provenance_store_path = self._resolve_provenance_path(config)
+        # spctr-47 (FR 16): even in-memory mode shares ONE store across the
+        # runtime's sessions — conversation history is shared by definition.
+        if self._provenance_store_path is None:
+            from sr2.pipeline.provenance import InMemoryProvenanceStore
+
+            self._provenance_store = InMemoryProvenanceStore()
 
         # Shared memory store — one per Runtime, threaded into every Session so
         # memory accrued in one frame is visible to the resolver in later turns.
@@ -1044,7 +1050,9 @@ class Runtime:
         """
         await self._session_logs.aclose()
         if self._provenance_store is not None:
-            await self._provenance_store.close()
+            close = getattr(self._provenance_store, "close", None)
+            if close is not None:
+                await close()
             self._provenance_store = None
         # Close the memory store if the selected backend is closeable
         # (PostgresMemoryStore.close() is synchronous; InMemoryMemoryStore has

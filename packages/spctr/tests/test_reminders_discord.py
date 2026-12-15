@@ -275,7 +275,16 @@ def _create_turn(
     )
     yield AgentTextDelta(text="ok")
 
-  agent.stream_message = _stream
+  # spctr-47: the interface drives each channel's Session, so the fake
+  # stream is installed on every Session the agent creates.
+  real_create = agent.create_session
+
+  def _create(frame_id):
+    session = real_create(frame_id)
+    session.stream_message = _stream
+    return session
+
+  agent.create_session = _create
 
 async def _drive_turn(
   interface: DiscordInterface, message: Any
@@ -589,7 +598,16 @@ class TestOriginIsolation:
       inside.put_nowait((turn_scope.get().origin, reply))
       yield AgentTextDelta(text="ok")
 
-    agent.stream_message = _stream
+    # spctr-47: the interface drives each channel's Session, so the fake
+    # stream is installed on every Session the agent creates.
+    real_create = agent.create_session
+
+    def _create(frame_id):
+      session = real_create(frame_id)
+      session.stream_message = _stream
+      return session
+
+    agent.create_session = _create
     first = asyncio.ensure_future(
       interface._process_message(
         _message(_thread(THREAD_ID, _text_channel(PARENT_ID, PARENT_NAME)))

@@ -23,7 +23,9 @@ class TestChannelSession:
 
     def test_default_values(self) -> None:
         session = ChannelSession(channel_id=123, session_id="discord-123")
-        assert session.history == []
+        # spctr-47: the channel's history lives in its spctr Session (SR2),
+        # created lazily — not on the map entry.
+        assert session.session is None
         assert session.pending_message_id is None
 
 
@@ -49,13 +51,13 @@ class TestSessionMap:
         assert s1 is not s2
         assert s1.session_id != s2.session_id
 
-    def test_reset_clears_history(self) -> None:
+    def test_reset_clears_streaming_placeholder(self) -> None:
+        """spctr-47: reset() clears the streaming placeholder only — the
+        channel's history is SR2's, dropped by ``SR2.reset()``."""
         sm = SessionMap()
         session = sm.get_or_create(123)
-        session.history = [{"role": "user", "content": []}]
         session.pending_message_id = 987
         sm.reset(123)
-        assert session.history == []
         assert session.pending_message_id is None
 
     def test_reset_nonexistent_creates_session(self) -> None:
@@ -63,7 +65,8 @@ class TestSessionMap:
         sm = SessionMap()
         sm.reset(999)
         session = sm.get_or_create(999)
-        assert session.history == []
+        assert session.session is None
+        assert session.pending_message_id is None
 
     def test_active_lists_channels(self) -> None:
         sm = SessionMap()
@@ -83,14 +86,12 @@ class TestSessionMap:
         sm.clear()
         assert sm.active() == []
 
-    def test_independent_histories(self) -> None:
-        """Each channel maintains independent history."""
+    def test_independent_session_slots(self) -> None:
+        """Each channel maintains an independent Session slot (spctr-47)."""
         sm = SessionMap()
         s1 = sm.get_or_create(1)
         s2 = sm.get_or_create(2)
-        s1.history.append({"role": "user", "text": "hello channel 1"})
-        s2.history.append({"role": "user", "text": "hello channel 2"})
-        assert len(s1.history) == 1
-        assert len(s2.history) == 1
-        assert s1.history[0]["text"] == "hello channel 1"
-        assert s2.history[0]["text"] == "hello channel 2"
+        s1.session = object()
+        s2.session = object()
+        assert s1.session is not s2.session
+        assert s1.session_id != s2.session_id

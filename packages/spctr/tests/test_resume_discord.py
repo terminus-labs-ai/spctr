@@ -58,10 +58,13 @@ async def start(monkeypatch, path, enabled=True):
     llm = FakeLLM()
     monkeypatch.setattr("spctr.live_llm.LiteLLMCallable", lambda **kw: llm)
     config = SpctrConfig(
-        agent={"name": "edi", "resume": {"enabled": enabled}},
+        agent={"name": "edi"},
         models={"default": {"model": "test-model"}},
-        pipeline={"layers": [{"name": "conversation", "target": "messages",
-                              "resolvers": [{"type": "session"}, {"type": "input"}]}]},
+        pipeline={
+            "history": {"restore": enabled},
+            "layers": [{"name": "conversation", "target": "messages",
+                        "resolvers": [{"type": "session"}, {"type": "input"}]}],
+        },
         memory_store_dsn="", provenance_store_path=str(path),
     )
     agent = Agent(config)
@@ -129,15 +132,18 @@ async def test_rewind_survives_restart(monkeypatch, tmp_path, native, action, co
         await command(interface, action, native)
         entries = await a._runtime._provenance_store.get_session("discord-10", layer="session_rewind")
         assert len(entries) == 1
-        assert entries[0].meta == {"keep_through_turn_seq": -1 if action == "reset" else 0,
-                                   "through_turn_seq": 1}
+        # spctr-47 pins the rewind span; the entry also carries the author.
+        assert entries[0].meta["keep_through_turn_seq"] == (
+            -1 if action == "reset" else 0
+        )
+        assert entries[0].meta["through_turn_seq"] == 1
         if action == "reset":
-            assert interface._session_map.get_or_create(10).history == []
+            assert interface._session_map.get_or_create(10).session.history == []
         else:
             # The rerun becomes turn 2, preserving the archive's monotonic sequence.
             archive = await a._runtime._provenance_store.get_session("discord-10", layer="turn_archive")
             assert sorted((e.meta["turn_seq"], e.meta["seq"]) for e in archive) == [
-                (0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]
+                (0, 0), (0, 1), (1, 2), (1, 3), (2, 4), (2, 5)]
     finally:
         await a.aclose()
     b, interface, llm = await start(monkeypatch, path)
@@ -162,7 +168,8 @@ async def test_channel_switch_continues_unique_archive(monkeypatch, tmp_path):
         assert texts(llm.requests[2].messages) == ["C-first", "answer-1", "C-second"]
         archive = await agent._runtime._provenance_store.get_session("discord-10", layer="turn_archive")
         archive.sort(key=lambda entry: (entry.meta["turn_seq"], entry.meta["seq"]))
-        assert [(e.meta["turn_seq"], e.meta["seq"]) for e in archive] == [(0, 0), (0, 1), (1, 0), (1, 1)]
+        # seq is monotonic across the archive — C's second turn continues.
+        assert [(e.meta["turn_seq"], e.meta["seq"]) for e in archive] == [(0, 0), (0, 1), (1, 2), (1, 3)]
         assert archive[2].sources == (archive[1].id,)
     finally:
         await agent.aclose()
@@ -170,10 +177,17 @@ async def test_channel_switch_continues_unique_archive(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("failure", ["absent", "raises"])
 async def test_restore_notice_once_and_outside_history(monkeypatch, tmp_path, failure, caplog):
-    agent, interface, llm = await start(monkeypatch, "" if failure == "absent" else tmp_path / "provenance.db")
+    agent, interface, llm = await start(monkeypatch, tmp_path / "provenance.db")
     agent.config.agent.resume.restore_failed_notice = "custom restore notice"
-    if failure == "raises":
-        agent._runtime._provenance_store.get_session = AsyncMock(side_effect=OSError("unreadable"))
+    if failure == "absent":
+        # spctr-47: "no store configured" — "" now selects the shared
+        # in-memory store, which is a working store, so absence is
+        # simulated on the channel's SR2 engine itself.
+        interface._channel_session(10).session.sr2._engine._provenance_store = None
+    else:
+        agent._runtime._provenance_store.conversation_head = AsyncMock(
+            side_effect=OSError("unreadable")
+        )
     try:
         await interface._run_agent("first", 10)
         assert interface._adapter.messages[1] == "custom restore notice\n\nanswer-1"
@@ -182,8 +196,8 @@ async def test_restore_notice_once_and_outside_history(monkeypatch, tmp_path, fa
         await interface._run_agent("second", 10)
         assert interface._adapter.messages[3] == "answer-3"
         assert texts(llm.requests[-1].messages) == ["first", "answer-1", "second"]
-        history = interface._session_map.get_or_create(10).history
-        assert [b["text"] for m in history for b in m["content"]] == ["first", "answer-1", "second", "answer-3"]
+        history = interface._session_map.get_or_create(10).session.history
+        assert texts(history) == ["first", "answer-1", "second", "answer-3"]
     finally:
         await agent.aclose()
 
@@ -202,6 +216,8 @@ async def test_disabled_restore_does_not_read_rewinds(monkeypatch, tmp_path):
         await interface._run_agent("fresh", 10)
         assert texts(llm.requests[0].messages) == ["fresh"]
         assert interface._adapter.messages[1] == "answer-1"
-        assert all(call.kwargs == {"layer": "turn_archive"} for call in store.get_session.await_args_list)
+        # spctr-47: restore disabled renders nothing back but still seats
+        # turn numbering — exactly one archive read, no rewind records used.
+        assert [c.args for c in store.get_session.await_args_list] == [("discord-10",)]
     finally:
         await b.aclose()

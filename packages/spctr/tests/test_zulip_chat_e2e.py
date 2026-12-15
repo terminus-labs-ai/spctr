@@ -1314,8 +1314,8 @@ async def test_own_account_classifier_at_probe_seam_ac16e(tmp_path, monkeypatch)
                 self.history = []
 
             async def restore_history(self):
-                from spctr.resume import ResumeResult
-                return ResumeResult([], interrupted=False, restore_failed=False)
+                from sr2 import LoadResult
+                return LoadResult(0, interrupted=False, failed=False)
 
             def set_run_context(self, ctx) -> None:
                 pass

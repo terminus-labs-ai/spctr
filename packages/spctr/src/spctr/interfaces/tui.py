@@ -455,7 +455,10 @@ class SpctrTUI(App):
         try:
             data = json.loads(path.read_text())
             messages = _deserialize_history(data)
-            self.agent.history = messages
+            # spctr-47: a /load starts a new conversation id and imports the
+            # transcript through SR2, so history stays store-owned.
+            self.agent.new_session()
+            await self.agent.import_history(messages)
             log.write(f"[green]Session loaded from {path} ({len(messages)} messages)[/green]")
         except Exception as e:
             log.write(f"[red]Error loading session: {e}[/red]")

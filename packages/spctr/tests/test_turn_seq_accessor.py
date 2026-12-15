@@ -279,73 +279,33 @@ def test_interfaces_no_longer_reach_through_sr2_engine():
     ], findings
 
 
-def _agent_double_with_takeover_surface(store) -> Any:
-    """A stand-in facade shaped like the new public surface, for the
-    takeover path's happy case.
-
-    ``repl._cmd_resume`` takes the facade's ``session_id`` setter, history
-    slice, config, provenance store and (since obsidian-qaf0) the public
-    ``seed_turn_seq`` — no ``sr2._engine`` walk. This double carries the new
-    surface only, so the takeover code is exercised through it. The
-    repo's older ``_TakeoverAgent`` double in ``test_repl_resume.py`` predates
-    the accessor and still teaches the private shape; that test module is
-    outside this bead's scope.
-    """
-
-    class _TakeoverFacade:
-        def __init__(self, session_id: str) -> None:
-            self.config = _config()
-            self.provenance_store = store
-            self.history: list = []
-            self.seeded: list[int] = []
-            self._session_id = session_id
-
-        @property
-        def session_id(self) -> str:
-            return self._session_id
-
-        @session_id.setter
-        def session_id(self, value: str) -> None:
-            self._session_id = value
-            self.history = []
-
-        @property
-        def turn_seq(self) -> int:
-            return self.seeded[-1] if self.seeded else -1
-
-        def seed_turn_seq(self, turn_seq: int) -> None:
-            self.seeded.append(turn_seq)
-
-    return _TakeoverFacade
-
-
 def test_interfaces_call_sites_use_the_public_surface():
-    """The three ex-private call sites now drive the public accessor names.
-
-    (The takeover through the new surface is covered behaviourally in
-    ``test_repl_takeover_reseats_through_the_public_accessor``.)
-    """
+    """spctr-47: the ex-private carries are gone — SR2 seats numbering off
+    the archive it loads, so interfaces only reach the facade surface."""
     discord = (SRC_ROOT / "interfaces" / "discord" / "interface.py").read_text(
         encoding="utf-8"
     )
-    assert "session.turn_seq = self._agent.turn_seq" in discord
-    assert "session.turn_seq = restored.turn_seq" in discord
+    # Per-channel Sessions: the interface hands SR2 the frame id; the old
+    # turn_seq assignment lines are removed.
+    assert "create_session(session.session_id)" in discord
+    assert "session.turn_seq =" not in discord
     repl = (SRC_ROOT / "interfaces" / "repl.py").read_text(encoding="utf-8")
-    assert "agent.seed_turn_seq(_max_archived_turn(result.history))" in repl
+    # Takeover adopts the key, then SR2's own load does the restore.
+    assert "agent.session_id = session_id" in repl
+    assert "agent.restore_history()" in repl
+    assert "seed_turn_seq" not in repl
 
 
 def test_repl_takeover_reseats_through_the_public_accessor(tmp_path, monkeypatch):
-    """The REPL takeover call site seeds the archived max through
-    ``Agent.seed_turn_seq`` and never touches the private engine path."""
+    """The REPL takeover seats numbering off the loaded archive through the
+    real Agent — SR2's rebuild, not an interface re-seed (spctr-47)."""
     import asyncio
 
-    from sr2.models import Message, TextBlock  # noqa: F401  (parity with sibling suite)
-    from test_repl_resume import BASE, _capturing_iface, _seeded_store
+    from test_repl_resume import BASE, _capturing_iface, _seeded_store, _takeover_agent
 
     P = "miranda-repl-20261030-110000"
     store = asyncio.run(_seeded_store([(P, 1, BASE)]))  # archived turn 0
-    make = _agent_double_with_takeover_surface(store)
-    agent = make("miranda-repl-20261030-120000")
+    agent = _takeover_agent("miranda-repl-20261030-120000", store)
     iface, _lines = _capturing_iface(tmp_path, monkeypatch)
 
     async def scenario():
@@ -355,18 +315,20 @@ def test_repl_takeover_reseats_through_the_public_accessor(tmp_path, monkeypatch
     asyncio.run(scenario())
 
     assert agent.session_id == P
-    assert agent.turn_seq == 0  # seeded exactly once, at the archived max
+    assert agent.turn_seq == 0  # seated by SR2 at the archived max
     assert len(agent.history) == 2
 
 
 def test_repl_takeover_code_holds_no_private_engine_walk():
     """Source-level pin next to the behaviour test: the takeover path
-    (``_cmd_resume`` dispatching to ``_takeover``) contains the public call
-    and no ``_engine`` reference."""
+    (``_cmd_resume`` dispatching to ``_takeover``) works the facade surface
+    (session_id + restore_history) and holds no ``_engine`` reference."""
     src = inspect.getsource(REPLInterface._cmd_resume)
     src += inspect.getsource(REPLInterface._takeover)
-    assert "agent.seed_turn_seq(" in src
+    assert "agent.restore_history()" in src
+    assert "agent.session_id =" in src
     assert "_engine" not in src
+    assert "seed_turn_seq" not in src
 
 
 def test_public_surface_shapes():
@@ -422,7 +384,7 @@ def test_shared_discord_resume_double_pins_the_turn_seq_pair():
     int, so an unset store fails the assertion.
     """
     agent = _seed_resume_doubles(MagicMock())
-    restored = agent.create_session.return_value
+    restored = agent.create_session("discord-1")
 
     # AC3: the initial values are pinned before any seed call (kills M2).
     assert agent.turn_seq == 0
@@ -438,79 +400,34 @@ def test_shared_discord_resume_double_pins_the_turn_seq_pair():
 
 
 # ---------------------------------------------------------------------------
-# 6. The Discord interface READS the pair at its two carry sites (spctr-17)
+# 6. Discord per-channel Sessions track numbering themselves (spctr-47)
 # ---------------------------------------------------------------------------
 
-# Behavioural replacement for the source-string grep spc-1162's G pass left
-# behind: ``test_interfaces_call_sites_use_the_public_surface`` pins the
-# literal text of the two carry assignments, so ``pass`` in either spot
-# survives every assertion-level test in the documented suite (mutants M3
-# and M4). The two tests below read the assignment *semantics*: each fails
-# deterministically when its carry line is replaced by ``pass``.
+# spctr-47 removed the carry sites these tests pinned: the interface no
+# longer copies ``turn_seq`` between the facade and the channel — each
+# channel holds its own Session whose SR2 seats numbering off the shared
+# archive at load. ``test_resume_channel_carries_the_restored_sessions_turn_seq``
+# (which pinned the removed ``_resume_channel`` seam) is deleted; the load
+# semantics it guarded are covered by test_resume_discord's AC7 cases.
 
 
-async def test_resume_channel_carries_the_restored_sessions_turn_seq():
-    """AC1 (kills M4): ``_resume_channel`` copies the restored session's
-    ``turn_seq`` — read through the public accessor — onto the channel.
-
-    A fresh ``ChannelSession`` starts at the dataclass default -1. The
-    created-session double, seeded through its public pair to a sentinel
-    no default could coincide with, is what the real
-    ``DiscordInterface._resume_channel`` reads under the carry line. Under
-    mutant M4 (``session.turn_seq = restored.turn_seq`` replaced by
-    ``pass``) the first assertion fails: the field stays at -1. The second
-    clause pins the default-side carry (PROBE2): an unseeded pair double
-    reads -1, so a fresh channel ends at -1.
-    """
-    from spctr.interfaces.discord.config import DiscordConfig
-    from spctr.interfaces.discord.interface import DiscordInterface
-    from spctr.interfaces.discord.session_map import ChannelSession
-
-    agent = _seed_resume_doubles(MagicMock())
-    restored = agent.create_session.return_value
-    restored.seed_turn_seq(41)  # sentinel through the double's public pair
-
-    iface = DiscordInterface(DiscordConfig(edit_stream_interval=0))
-    iface._agent = agent
-
-    session = ChannelSession(channel_id=10, session_id="discord-10")
-    await iface._resume_channel(session)
-    assert session.turn_seq == 41
-    assert session.restored is True
-
-    # Default clause: the freshly seeded pair double reads -1.
-    agent2 = _seed_resume_doubles(MagicMock())
-    iface._agent = agent2
-    default_session = ChannelSession(channel_id=20, session_id="discord-20")
-    await iface._resume_channel(default_session)
-    assert default_session.turn_seq == -1
-    assert default_session.restored is True
-
-
-async def test_run_agent_carries_the_turn_seq_onto_the_channel(monkeypatch, tmp_path):
-    """AC2 (kills M3): each real turn's end-of-turn carry lands the facade
-    agent's ``turn_seq`` on the channel's ``ChannelSession``.
+async def test_run_agent_turn_seq_lives_on_the_channel_session(monkeypatch, tmp_path):
+    """Each real turn advances the CHANNEL Session's archive numbering.
 
     Two turns through ``interface._run_agent`` against the real
     Agent + SQLite provenance harness (reused ``test_resume_discord.start``:
-    real facade, FakeLLM, FakeAdapter). The expected numbers are stated
-    independently of the interface: a fresh archive numbers its first turn
-    0 and its second 1. The ``== 0`` clause pins the first turn; the
-    ``== 1`` clause is what kills M3 (the ``finally:`` carry in
-    ``_process_through_agent`` replaced by ``pass``): the session number
-    then never leaves whatever the resume carried, so it fails
-    deterministically no matter what a fresh child frame reads.
+    real facade, FakeLLM, FakeAdapter). The channel's own Session (not the
+    facade's) numbers its turns: first 0, second 1 — the read goes through
+    the public ``Session.turn_seq`` accessor on the channel's Session.
     """
     from test_resume_discord import start
 
     agent, interface, _llm = await start(monkeypatch, tmp_path / "provenance.db")
     try:
-        session = interface._session_map.get_or_create(10)
         await interface._run_agent("first", 10)
-        assert agent.turn_seq == 0
-        assert session.turn_seq == 0
+        session = interface._session_map.get_or_create(10)
+        assert session.session.turn_seq == 0
         await interface._run_agent("second", 10)
-        assert agent.turn_seq == 1
-        assert session.turn_seq == 1  # the M3 discriminator
+        assert session.session.turn_seq == 1
     finally:
         await agent.aclose()

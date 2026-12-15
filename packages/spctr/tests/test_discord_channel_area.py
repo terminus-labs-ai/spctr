@@ -218,7 +218,7 @@ def _make_recording_agent() -> MagicMock:
         for ev in (AgentTextDelta(text="ok"), AgentDone(tool_calls_executed=0)):
             yield ev
 
-    agent.stream_message = _stream
+    agent._turn_events = _stream
     agent.contexts_at_run = seen
     return agent
 
@@ -506,13 +506,6 @@ def _real_agent_config():
     )
 
 
-def _channel_session(session_id: str = "discord-parent-555") -> MagicMock:
-    session = MagicMock()
-    session.session_id = session_id
-    session.history = []
-    return session
-
-
 class TestRunContextSurvivesSessionRebuild:
     def test_named_area_survives_session_rebuild(self) -> None:
         from spctr.agent import Agent
@@ -531,7 +524,7 @@ class TestRunContextSurvivesSessionRebuild:
             interface = DiscordInterface(config=DiscordConfig())
             interface._agent = agent
 
-            interface._restore_history(_channel_session())
+            interface._channel_session(555)  # spctr-47: creates the channel Session
 
             assert agent.run_context is not None
             assert agent.run_context.area == FRACTURED
@@ -555,7 +548,7 @@ class TestRunContextSurvivesSessionRebuild:
             interface = DiscordInterface(config=DiscordConfig())
             interface._agent = agent
 
-            interface._restore_history(_channel_session())
+            interface._channel_session(555)  # spctr-47: creates the channel Session
 
             assert agent.run_context is not None
             assert agent.run_context.area == ""
@@ -571,7 +564,7 @@ class TestRunContextSurvivesSessionRebuild:
             interface = DiscordInterface(config=DiscordConfig())
             interface._agent = agent
 
-            interface._restore_history(_channel_session())
+            interface._channel_session(555)  # spctr-47: creates the channel Session
 
             assert agent.run_context is None
             provider = mock_sr2.call_args.kwargs["run_context_provider"]

@@ -355,11 +355,16 @@ class DispatchConfig(BaseModel):
 
 
 class ResumeConfig(BaseModel):
-    """Restore conversation history from the session's turn archive."""
+    """Restore-failed reply notice (spctr-47).
 
-    enabled: bool = True
-    interrupted_marker: str = "[This turn was interrupted by a restart before it finished.]"
+    The restore switch and the markers moved to SR2's
+    ``PipelineConfig.history`` block (spec sr2-owns-history FR 11, FR 5-6);
+    history itself is loaded by SR2 from the shared provenance store.
+    What stays here is the interface-facing notice text.
+    """
+
     restore_failed_notice: str = "Earlier context for this conversation could not be restored."
+    """One-shot notice prepended to the next reply when a load fails."""
 
 
 class AgentConfig(BaseModel):

@@ -98,7 +98,7 @@ def _make_mock_agent(events: list | None = None) -> MagicMock:
         for ev in events:
             yield ev
 
-    agent.stream_message = _stream
+    agent._turn_events = _stream
     return agent
 
 

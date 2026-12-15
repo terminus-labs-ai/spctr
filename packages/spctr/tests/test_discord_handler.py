@@ -31,7 +31,6 @@ from spctr.interfaces.discord.handler import (
     register_command,
     tail_for_stream,
     should_respond,
-    split_for_retry,
 )
 
 
@@ -305,51 +304,10 @@ class TestRetryRegistration:
         assert "/retry" in response
 
 
-def _user(text: str) -> dict:
-    return {"role": "user", "content": [{"type": "text", "text": text}]}
-
-
-def _assistant(text: str) -> dict:
-    return {"role": "assistant", "content": [{"type": "text", "text": text}]}
-
-
-class TestSplitForRetry:
-    def test_empty_history_returns_none(self) -> None:
-        assert split_for_retry([]) is None
-
-    def test_no_user_turn_returns_none(self) -> None:
-        assert split_for_retry([_assistant("hi")]) is None
-
-    def test_recalls_last_user_and_trims_from_it(self) -> None:
-        history = [_user("first"), _assistant("a1"), _user("second"), _assistant("a2")]
-        result = split_for_retry(history)
-        assert result is not None
-        text, trimmed = result
-        assert text == "second"
-        # Everything from the recalled user turn onward is dropped.
-        assert trimmed == [_user("first"), _assistant("a1")]
-
-    def test_trailing_user_turn_is_recalled(self) -> None:
-        history = [_user("only")]
-        result = split_for_retry(history)
-        assert result is not None
-        text, trimmed = result
-        assert text == "only"
-        assert trimmed == []
-
-    def test_skips_empty_text_user_turn(self) -> None:
-        history = [_user("real"), _assistant("a1"), _user("")]
-        result = split_for_retry(history)
-        assert result is not None
-        text, trimmed = result
-        assert text == "real"
-        assert trimmed == []
-
-    def test_does_not_mutate_input(self) -> None:
-        history = [_user("first"), _assistant("a1"), _user("second")]
-        original = list(history)
-        split_for_retry(history)
-        assert history == original
+# spctr-47: TestSplitForRetry deleted — split_for_retry is gone; the retry
+# path recalls the last user turn through SR2.retract_last_turn(), which is
+# covered at the SR2 seam (AC9) and end-to-end by test_resume_discord's
+# AC7-c3 rewind-survives-restart cases.
 
 
 # ---------------------------------------------------------------------------

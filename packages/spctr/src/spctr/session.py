@@ -1,8 +1,10 @@
 """Session — per-frame conversation state.
 
-Each Session owns an SR2 instance (session_id = frame_id), its own history,
-and a per-frame asyncio.Lock serializing turns. The SR2 shares the Runtime's
-tool registry and LLM callable but maintains independent conversation state.
+Each Session owns an SR2 instance (session_id = frame_id) and a per-frame
+asyncio.Lock serializing turns. SR2 owns the conversation history: it
+archives every turn to the provenance store and loads it back from there.
+The SR2 shares the Runtime's tool registry and LLM callable but maintains
+independent conversation state.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ if TYPE_CHECKING:
 
 from sr2.config.models import ToolLoopLimitError
 from sr2.models import ContentBlock, Message, TextBlock, ToolResultBlock, ToolUseBlock
-from sr2.orchestrator import SR2
+from sr2.orchestrator import LoadResult, SR2
 from sr2.pipeline.events import Event, EventPhase
 from sr2.pipeline.token_counting import CharacterTokenCounter
 
@@ -40,7 +42,6 @@ from spctr.events import (
     AgentToolStart,
 )
 from spctr.live_llm import LoggedLLM, RetryingLLM
-from spctr.resume import ResumeResult, load_resumable_history
 from spctr.run_log import SessionLog, SessionLogManager, SessionTracer
 from spctr.session_identity import current_session_id
 from spctr.tools.output import ToolOutput
@@ -79,8 +80,10 @@ class Session:
     Owns:
     - frame_id: stable identity (= SR2 session_id)
     - SR2 instance: constructed per-frame with shared provenance injected
-    - history: list[Message] — only this frame's transcript
     - _lock: asyncio.Lock — serializes turns within this frame
+
+    spctr-47: SR2 owns the frame's conversation history — the session
+    reads it through ``sr2.conversation()`` and never writes it itself.
     """
 
     def __init__(
@@ -99,15 +102,15 @@ class Session:
         self.frame_id = frame_id
         self.config = config
         self._registry = registry
-        self.history: list[Message] = []
         self._lock = asyncio.Lock()
         # spc-1187: the CURRENT turn's assistant text fragments for the Stop
         # hook payload (spec FR 4). Declared before any turn runs; each
         # stream_message call rebinds it to its own fresh list at turn start
         # (see the invariant comment at the accumulation site).
         self._stop_text_acc: list[str] = []
-        self._resume_result: ResumeResult | None = None
+        self._resume_result: LoadResult | None = None
         self._restore_failed_notice: str | None = None
+        self._restore_notice_shown = False
 
         # Kept so the SR2 can be rebuilt when a config reload changes the
         # pipeline. Everything here is either shared process-wide (stores, the
@@ -172,11 +175,10 @@ class Session:
         memory_store (when provided) backs the memory resolver/transformer so
         agents accrue cross-session memory within the process.
 
-        Safe to call more than once: spctr owns the authoritative history in
-        ``self.history`` and re-seeds SR2 from it at the top of every turn, so
-        a fresh SR2 loses no conversation state.
+        Safe to call more than once (spctr-47): the store holds the
+        authoritative history and a rebuilt SR2 loads it from there, so a
+        fresh SR2 loses no conversation state.
         """
-        self._archive_ready = False
         llm = self._llm
         tracer = self._tracer
         if self._log_manager is not None:
@@ -193,6 +195,7 @@ class Session:
             llm={"default": llm},
             token_counter=CharacterTokenCounter(),
             session_id=self.frame_id,
+            agent_name=self.config.agent.name,
             tool_source=self._registry,
             tracer=tracer,
             tool_executor=self._execute_tool,
@@ -207,6 +210,15 @@ class Session:
         """Attach the Runtime's store when initialization finishes."""
         self._provenance_store = store
         self._sr2_stale = True
+
+    @property
+    def history(self) -> list[Message]:
+        """Read-only view of the conversation SR2 has loaded (spctr-47).
+
+        Mutating this list does not reach the model; SR2's own copy is
+        rebuilt from the store.
+        """
+        return self.sr2.conversation()
 
     @property
     def turn_seq(self) -> int:
@@ -225,22 +237,29 @@ class Session:
 
         Public wrapper over the engine's ``seed_turn_seq``: restores the last
         archived turn number before the frame's next turn, so that number is
-        one above the highest archived turn — exactly what a fresh frame's
-        first-turn ``continue_archive`` would have seeded.
+        one above the highest archived turn — the same number a fresh
+        frame's first-turn load seats from the archive.
         """
         self.sr2._engine.seed_turn_seq(turn_seq)
 
-    async def restore_history(self) -> ResumeResult:
-        """Restore this frame once, before the interface admits its first turn."""
+    async def restore_history(self) -> LoadResult:
+        """Load this frame's conversation from the store (spctr-47, FR 10).
+
+        Returns SR2's LoadResult. A failed read leaves the session usable
+        with empty history and parks a one-shot notice that leads the next
+        reply.
+        """
         async with self._lock:
             if self._resume_result is None:
-                self._resume_result = await load_resumable_history(
-                    self._provenance_store, self.frame_id, self.config.agent.resume
-                )
-                self.history[:] = self._resume_result.history
-                if self._resume_result.restore_failed:
-                    self._restore_failed_notice = self.config.agent.resume.restore_failed_notice
+                self._resume_result = await self.sr2.load()
+                self._park_restore_notice(self._resume_result)
             return self._resume_result
+
+    def _park_restore_notice(self, result: LoadResult) -> None:
+        """Park the one-shot restore-failed notice for the next reply (once)."""
+        if result.failed and not self._restore_notice_shown:
+            self._restore_failed_notice = self.config.agent.resume.restore_failed_notice
+            self._restore_notice_shown = True
 
     def apply_config(
         self,
@@ -581,9 +600,13 @@ class Session:
         """Stream agent events for a user message, serialized by _lock."""
         async with self._lock:
             self._refresh_sr2_if_stale()
-            if not self._archive_ready:
-                await self.sr2.continue_archive()
-                self._archive_ready = True
+            # spctr-47: run the freshness check here so a failed load can
+            # lead the reply with the restore notice; SR2's turn repeats
+            # the same head check (no-op when nothing changed).
+            loaded = await self.sr2.load()
+            self._park_restore_notice(loaded)
+            for record in self.sr2.drain_load_records():
+                self._log_event("session.rebuild", record)
             if self._restore_failed_notice is not None:
                 notice = self._restore_failed_notice
                 self._restore_failed_notice = None
@@ -594,11 +617,7 @@ class Session:
             user_content: list[ContentBlock] = [TextBlock(text=text)]
             if images:
                 user_content.extend(images)
-            self.history.append(Message(role="user", content=user_content))
-
-            prior = self.history[:-1]
-            increment = self.history[-1].content
-            self.sr2.seed_session(prior)
+            increment = user_content
 
             text_acc: list[str] = []
             thinking_acc: list[str] = []
@@ -651,10 +670,6 @@ class Session:
                 notice = self.config.agent.tool_limit_notice
                 text_acc.append(notice)
                 yield AgentTextDelta(text=notice)
-
-            last_text = "".join(text_acc)
-            assistant_content = [TextBlock(text=last_text)] if last_text else []
-            self.history.append(Message(role="assistant", content=assistant_content))
 
             logger.debug(
                 "Turn complete, %d tool calls",
