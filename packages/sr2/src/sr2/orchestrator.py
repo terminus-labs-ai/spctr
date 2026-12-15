@@ -99,7 +99,7 @@ FinalAnswerReason = Literal["limit", "repeat"]
 
 @dataclass(frozen=True)
 class LoadResult:
-    """Outcome of ``SR2.load()`` (spctr-47, spec FR 10)."""
+    """Outcome of ``SR2.load()`` (shared-history spec, spec FR 10)."""
 
     messages: int
     """Rendered messages in the loaded conversation (0 on empty/failed)."""
@@ -115,10 +115,10 @@ class ConversationNotEmptyError(Exception):
     """``import_history()`` refused: the conversation already has entries."""
 
 
-#: The shared-conversation layer holding checkpoint entries (spctr-47, FR 7).
+#: The shared-conversation layer holding checkpoint entries (shared-history spec, FR 7).
 CONVERSATION_CHECKPOINT_LAYER = "conversation_checkpoint"
 
-#: The shared-conversation layer holding rewind entries (spctr-47, FR 8).
+#: The shared-conversation layer holding rewind entries (shared-history spec, FR 8).
 SESSION_REWIND_LAYER = "session_rewind"
 
 
@@ -449,7 +449,7 @@ class _TurnArchivist:
         self.last_position: tuple[int, int] | None = None
         """(turn_seq, seq) of the most recently archived entry, or None."""
         self.on_write: Callable[[str], None] | None = None
-        """Optional hook invoked with each stored entry's id (spctr-47)."""
+        """Optional hook invoked with each stored entry's id (shared-history spec)."""
 
     async def archive(
         self,
@@ -461,7 +461,7 @@ class _TurnArchivist:
     ) -> str | None:
         """Append one SR2-visible payload item, stamped with turn/seq order.
 
-        ``meta["author"]`` (spctr-47, FR 1) is ``author`` when given (``"user"``
+        ``meta["author"]`` (shared-history spec, FR 1) is ``author`` when given (``"user"``
         for user input) else this archivist's agent name. Returns the stored
         entry's id, or None when the write failed (logged and swallowed, as
         before — the archive must never crash a turn).
@@ -568,7 +568,7 @@ class SR2:
         self._repeat_guard: RepeatGuardConfig = pipeline_config.repeat_guard
         # spc-1062: same-failure tripwire (state itself is per turn).
         self._tripwire: TripwireConfig = pipeline_config.tripwire
-        # spctr-47 (FR 1): conversation history is shared — every appended
+        # shared-history spec (FR 1): conversation history is shared — every appended
         # entry is attributed to this agent's name.
         self._agent_name = agent_name
         self._history = pipeline_config.history
@@ -628,7 +628,7 @@ class SR2:
             resolved_provenance_store, self.session_id, author=self._agent_name
         )
 
-        # spctr-47 (FR 2): shared-conversation load state. ``_loaded_head``
+        # shared-history spec (FR 2): shared-conversation load state. ``_loaded_head``
         # is the conversation-head id this instance last loaded or wrote;
         # its own appends move it forward so they never trigger a rebuild.
         self._loaded = False
@@ -719,7 +719,7 @@ class SR2:
     def _install_checkpoint_sinks(self) -> None:
         """Wire checkpoint writes into summarize transformers on session layers.
 
-        FR 7 (spctr-47): a summarize firing on a layer holding a session
+        FR 7 (shared-history spec): a summarize firing on a layer holding a session
         resolver appends a ``conversation_checkpoint`` and shrinks that
         resolver's in-memory history to the checkpoint plus the kept tail.
         The sink is installed here — the one place holding the store, the
@@ -772,7 +772,7 @@ class SR2:
         return self._engine.bus
 
     # ------------------------------------------------------------------
-    # Conversation history (spctr-47 — SR2 owns history)
+    # Conversation history (shared-history spec — SR2 owns history)
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -1925,7 +1925,7 @@ class SR2:
         """Async generator: runs the pipeline and streams LLM events.
 
         Wraps ``_turn_impl``: a cancelled turn is closed in history and
-        archive with the configured cancelled marker (spctr-47, FR 5).
+        archive with the configured cancelled marker (shared-history spec, FR 5).
         """
         try:
             async for event in self._turn_impl(user_input, origin=origin):
@@ -1978,7 +1978,7 @@ class SR2:
         for transformer in self._episode_transformers:
             transformer.consume_observed_events()
 
-        # spctr-47 (FR 2): load the shared conversation — one
+        # shared-history spec (FR 2): load the shared conversation — one
         # conversation_head check per turn; rebuild only on a head change.
         await self.load()
 
