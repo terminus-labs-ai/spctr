@@ -502,6 +502,17 @@ class _TurnArchivist:
         self._prev_id = entry.id
         self.last_position = (self.turn_seq, self._seq)
         self._seq += 1
+        # shared-history spec (FR 7): stamp the stored payload's blocks with
+        # their exact archive position. Live history shares these block
+        # objects, so a later summarize can map each message to its position
+        # without a rebuild.
+        blocks = (
+            list(content.content)
+            if isinstance(content, Message)
+            else [content]
+        )
+        for block in blocks:
+            block.meta["history_pos"] = list(self.last_position)
         if self.on_write is not None:
             self.on_write(entry.id)
         return entry.id
@@ -744,6 +755,20 @@ class SR2:
     # Block stamping
     # ------------------------------------------------------------------
 
+    def _stamp_history_pos(self, content) -> None:
+        """Stamp blocks with the position of the most recent archive write.
+
+        Text messages are re-wrapped by the archivist, so the blocks the
+        session resolver keeps are not the objects the archive holds;
+        stamping them here gives live history the same ``history_pos``
+        metadata a rebuilt history carries (FR 7).
+        """
+        pos = self._turn_archivist.last_position
+        if pos is None:
+            return
+        for block in content or []:
+            block.meta["history_pos"] = list(pos)
+
     def _stamp_block(self, block: Any, origin: str | None = None) -> None:
         """Stamp ``meta["frame"]`` on *block* when an active-frame provider is set.
 
@@ -914,46 +939,15 @@ class SR2:
         """Append messages to an empty conversation as one imported turn (FR 9).
 
         Assistant-role messages are authored by this agent, user-role
-        messages ``"user"``. A conversation whose turns are all rewound is
-        empty again and accepts an import. Raises
-        :class:`ConversationNotEmptyError` and writes nothing when a live
-        turn survives.
+        messages ``"user"``. Raises :class:`ConversationNotEmptyError`
+        and writes nothing whenever the conversation already has a head,
+        including one whose turns are all rewound.
         """
         head = await self.provenance_store.conversation_head(self.session_id)
         if head is not None:
-            entries = await self.provenance_store.get_session(self.session_id)
-            ranges = self._rewind_ranges(entries)
-            surviving = any(
-                entry.layer == TURN_ARCHIVE_LAYER
-                and self._is_int(entry.meta.get("turn_seq"))
-                and not self._is_rewound(entry.meta["turn_seq"], ranges)
-                for entry in entries
+            raise ConversationNotEmptyError(
+                f"conversation {self.session_id!r} already has entries"
             )
-            if surviving:
-                raise ConversationNotEmptyError(
-                    f"conversation {self.session_id!r} already has entries"
-                )
-            if self._engine.turn_seq < 0:
-                # Cold instance importing onto a fully rewound conversation:
-                # continue the archive's numbering instead of restarting
-                # at turn 0.
-                archive0 = [
-                    e
-                    for e in entries
-                    if e.layer == TURN_ARCHIVE_LAYER
-                    and self._is_int(e.meta.get("turn_seq"))
-                ]
-                if archive0:
-                    last0 = max(
-                        archive0,
-                        key=lambda e: (e.meta["turn_seq"], e.meta.get("seq", -1)),
-                    )
-                    self._engine.seed_turn_seq(last0.meta["turn_seq"])
-                    self._turn_archivist._prev_id = last0.id
-                    if self._is_int(last0.meta.get("seq")):
-                        self._turn_archivist._seq = max(
-                            self._turn_archivist._seq, last0.meta["seq"] + 1
-                        )
         turn_seq = self._engine.turn_seq + 1
         self._turn_archivist.turn_seq = turn_seq
         self._engine.seed_turn_seq(turn_seq)
@@ -1376,9 +1370,11 @@ class SR2:
     def _last_history_pos(self, span: list) -> tuple[int, int] | None:
         """The archive position absorbed by a summarized span (FR 7).
 
-        Rebuilt messages carry ``meta["history_pos"]``; messages appended by
-        live turns do not, and they are always the newest suffix — a span
-        ending in unmarked messages absorbed through the archive's tail.
+        Every resolver-visible block — rebuilt or appended by a live
+        turn — carries ``meta["history_pos"]`` with the entry it came
+        from, so the position of the LAST message in the span is the
+        answer. The archive-tail fallback only covers a span of entirely
+        unstamped messages (no archive position to name).
         """
         pos: tuple[int, int] | None = None
         for item in span:
@@ -1420,7 +1416,18 @@ class SR2:
         bus events are drained first so the completed rounds reach the
         session resolver before ``start_turn`` resets the bus; every write
         is shielded so it completes under cancellation.
+
+        If the cancel lands before this turn's user input reached the
+        archive, there is no open turn to close: appending the marker
+        would corrupt the previous turn (two assistant messages in a
+        row). In that case nothing is written or queued.
         """
+        last = self._turn_archivist.last_position
+        if (
+            last is None
+            or last[0] != self._turn_archivist.turn_seq
+        ):
+            return
         marker = self._history.cancelled_marker
         await self._complete_under_cancel(self._engine.run_loop())
         block = TextBlock(text=marker)
@@ -1440,6 +1447,7 @@ class SR2:
         )
         await self._complete_under_cancel(self._engine.end_turn())
         await self._complete_under_cancel(self._turn_archivist.archive_text(marker))
+        self._stamp_history_pos([block])
         if self._turn_archivist._prev_id is not None:
             self._loaded_head = self._turn_archivist._prev_id
 
@@ -2084,6 +2092,7 @@ class SR2:
                     # sr2-93 (AC2): the placeholder is the turn's final
                     # SR2-visible assistant output.
                     await self._turn_archivist.archive_text(EMPTY_RESPONSE_PLACEHOLDER)
+                    self._stamp_history_pos([placeholder_block])
                     final_response = CompletionResponse(
                         id="turn-response",
                         content=[placeholder_block],
@@ -2119,6 +2128,7 @@ class SR2:
                 # any final assistant output; control telemetry is not
                 # archived.
                 await self._turn_archivist.archive_text(iteration.text)
+                self._stamp_history_pos(content)
                 final_response = CompletionResponse(
                     id="turn-response",
                     content=content,
@@ -2163,6 +2173,7 @@ class SR2:
                 # sr2-93 (FR3/AC2): archive the final SR2-visible assistant
                 # output before finalization.
                 await self._turn_archivist.archive_text(iteration.text)
+                self._stamp_history_pos(content)
                 final_response = CompletionResponse(
                     id="turn-response",
                     content=content,
@@ -2252,6 +2263,7 @@ class SR2:
             # then each tool call, then each result exactly as received
             # (post-stamp, post-guard blocks; truncation markers included).
             await self._turn_archivist.archive_text(iteration.text)
+            self._stamp_history_pos(intermediate_response.content)
             for block in tool_use_blocks_for_bus:
                 await self._turn_archivist.archive(
                     block,
@@ -2309,6 +2321,7 @@ class SR2:
                 escalation = tripwire.message(self._tripwire.escalation)
                 await self._turn_archivist.archive_text(escalation)
                 escalation_block = TextBlock(text=escalation)
+                self._stamp_history_pos([escalation_block])
                 self._stamp_block(escalation_block, origin)
                 final_response = CompletionResponse(
                     id="turn-response",
@@ -2363,6 +2376,7 @@ class SR2:
                 # sr2-93 (AC2): the forced final output is archived at its
                 # own seq, after the executed iteration's calls/results.
                 await self._turn_archivist.archive_text(forced.text)
+                self._stamp_history_pos(forced.assistant_content)
                 final_response = CompletionResponse(
                     id="turn-response",
                     content=list(forced.assistant_content),

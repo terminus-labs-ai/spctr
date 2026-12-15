@@ -29,9 +29,10 @@ from test_zulip_session_api import ScriptedLLM, _text, _tool_call  # noqa: E402
 SYSTEM_MARKER = "SYSMARK"
 
 
-def _config(provenance_store_path: str = "", **kw) -> SpctrConfig:
+def _config(provenance_store_path: str = "", name: str = "miranda",
+            **kw) -> SpctrConfig:
     return SpctrConfig(
-        agent=AgentConfig(name="miranda"),
+        agent=AgentConfig(name=name),
         models={
             "default": ModelConfig(
                 model="test-model", base_url="http://localhost:9999"
@@ -245,3 +246,178 @@ async def test_ac21_migration_copies_to_agent_agnostic_ids_once(tmp_path):
     copied_again = await store.get_session(target, layer="turn_archive")
     assert len(copied_again) == 3, "a re-run must not duplicate entries"
     await store.close()
+
+
+# ---------------------------------------------------------------------------
+# AC17 — a Zulip topic is one shared conversation (real producer)
+# ---------------------------------------------------------------------------
+
+
+async def test_ac17_zulip_topic_shared_conversation_renders_for_the_other_agent(tmp_path):
+    """AC17 (real SR2 + real store): miranda runs a turn with a tool round
+    in a Zulip topic; edi computes the same ``topic_frame_id`` and its
+    FIRST request carries ``miranda: …`` text and the compact tool line."""
+    from spctr.interfaces.zulip.interface import topic_frame_id
+
+    db = str(tmp_path / "prov.db")
+    frame = topic_frame_id("https://zulip.test", 42, "shared-topic")
+
+    miranda_llm = ScriptedLLM(
+        [_tool_call("tu1", "echo", text="ping")],
+        _text("miranda answer"),
+    )
+    miranda = _agent(miranda_llm, config=_config(provenance_store_path=db))
+    await miranda._runtime.initialize()
+    miranda.registry.register(
+        "echo", "echoes", {"type": "object"}, lambda text="": f"echoed:{text}"
+    )
+    session_m = miranda.create_session(frame)
+    await session_m.handle_user_message("diego: ping me")
+    await miranda.aclose()
+
+    edi_llm = ScriptedLLM(_text("edi answer"))
+    edi = _agent(edi_llm, config=_config(provenance_store_path=db, name="edi"))
+    await edi._runtime.initialize()
+    session_e = edi.create_session(frame)
+    await session_e.handle_user_message("diego: next")
+
+    first_request = edi_llm.requests[0]
+    flat = _flat_text(first_request)
+    assert "miranda: miranda answer" in flat, (
+        "edi's first request must render miranda's answer attributed: "
+        f"{flat!r}")
+    assert "miranda ran echo(" in flat, (
+        "edi's first request must carry miranda's compact tool line: "
+        f"{flat!r}")
+    await edi.aclose()
+
+
+# ---------------------------------------------------------------------------
+# AC19 — Discord channels are separate conversations (real producer)
+# ---------------------------------------------------------------------------
+
+
+async def test_ac19_discord_channels_stay_separate_across_restart_retry_cancel(tmp_path):
+    """AC19 (real SR2 + real store): two Discord-channel sessions with
+    interleaved tool rounds stay separate; a fresh Runtime on the same
+    store (restart) restores each; /retry re-runs the retracted input
+    including an ImageBlock; a cancel leaves the marker."""
+    import asyncio
+    from sr2.models import ImageBlock
+
+    db = str(tmp_path / "prov.db")
+
+    llm = ScriptedLLM(
+        [_tool_call("t1", "echo", text="chan-1")],
+        _text("chan-1 answer"),
+        [_tool_call("t2", "echo", text="chan-2")],
+        _text("chan-2 answer"),
+        _text("chan-1 again"),
+        _text("chan-2 again"),
+    )
+    agent = _agent(llm, config=_config(provenance_store_path=db))
+    await agent._runtime.initialize()
+    agent.registry.register(
+        "echo", "echoes", {"type": "object"}, lambda text="": f"echoed:{text}"
+    )
+    s1 = agent.create_session("discord:chan-1")
+    s2 = agent.create_session("discord:chan-2")
+
+    # Interleaved turns, one tool round per channel.
+    await s1.handle_user_message("chan-1 input")
+    await s2.handle_user_message("chan-2 input")
+
+    flat1 = "\n".join(
+        getattr(b, "text", "")
+        for m in s1.history for b in m.content
+    )
+    flat2 = "\n".join(
+        getattr(b, "text", "")
+        for m in s2.history for b in m.content
+    )
+    assert "chan-1 answer" in flat1 and "chan-2" not in flat1
+    assert "chan-2 answer" in flat2 and "chan-1" not in flat2
+
+    # Restart: a fresh Agent on the same store restores each channel.
+    llm2 = ScriptedLLM(_text("after restart"))
+    agent2 = _agent(llm2, config=_config(provenance_store_path=db))
+    await agent2._runtime.initialize()
+    r1 = agent2.create_session("discord:chan-1")
+    r2 = agent2.create_session("discord:chan-2")
+    await r1.handle_user_message("chan-1 next")
+    await r2.handle_user_message("chan-2 next")
+    req1 = _flat_text(llm2.requests[-2])
+    req2 = _flat_text(llm2.requests[-1])
+    assert "chan-1 answer" in req1 and "chan-2" not in req1
+    assert "chan-2 answer" in req2 and "chan-1" not in req2
+
+    # /retry: retracting the last turn returns the user's blocks —
+    # ImageBlock included — and re-running lands the turn again.
+    img = ImageBlock(data="aGk=", media_type="image/png")
+    session_r = agent2.create_session("discord:chan-3")
+    async for _ in session_r.stream_message("look at this", images=[img]):
+        pass
+    returned = await session_r.sr2.retract_last_turn()
+    assert returned is not None
+    assert any(isinstance(b, ImageBlock) for b in returned), (
+        "/retry must re-run the retracted input including its ImageBlock")
+    flat3 = "\n".join(
+        getattr(b, "text", "")
+        for m in session_r.history for b in m.content
+    )
+    assert "look at this" not in flat3
+
+    # A cancel leaves the cancelled marker in the channel's conversation:
+    # a turn cancelled mid tool-loop closes with the configured marker.
+    class _HangingLLM:
+        model = "test-model"
+
+        def __init__(self):
+            self.stream_calls: list = []
+
+        async def complete(self, request):
+            raise NotImplementedError
+
+        async def stream(self, request):
+            self.stream_calls.append(request)
+            if len(self.stream_calls) == 1:
+                yield StreamEvent(
+                    type="tool_use", tool_use_id="tc",
+                    tool_name="echo", tool_input={"text": "x"})
+                yield StreamEvent(type="end")
+            else:
+                await asyncio.Event().wait()
+                yield  # pragma: no cover
+
+    hang = _HangingLLM()
+    agent3 = _agent(hang, config=_config(provenance_store_path=db))
+    await agent3._runtime.initialize()
+    agent3.registry.register(
+        "echo", "echoes", {"type": "object"}, lambda text="": f"echoed:{text}"
+    )
+    session_c = agent3.create_session("discord:chan-4")
+
+    async def _consume():
+        async for _ in session_c.stream_message("cancel me"):
+            pass
+
+    task = asyncio.create_task(_consume())
+    for _ in range(200):
+        if len(hang.stream_calls) >= 2:
+            break
+        await asyncio.sleep(0.005)
+    assert len(hang.stream_calls) == 2, "the second round never started"
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    flat4 = "\n".join(
+        getattr(b, "text", "")
+        for m in session_c.history for b in m.content
+    )
+    assert "[This turn was cancelled before it finished.]" in flat4, (
+        "the cancelled marker must close the interrupted turn")
+    await agent.aclose()
+    await agent2.aclose()
+    await agent3.aclose()

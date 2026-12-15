@@ -1471,3 +1471,79 @@ def test_reset_clears_snapshot_and_page(tmp_path, monkeypatch):
     assert iface._listing_page == 0
     assert any("New session started" in ln for ln in lines)
 
+
+
+# ---------------------------------------------------------------------------
+# AC20 (spctr-47) — REPL takeover/save/load through the real SR2 surface
+# ---------------------------------------------------------------------------
+
+
+def test_ac20_takeover_save_and_load_through_sr2(tmp_path, monkeypatch):
+    """AC20 (real producer): a REPL takeover loads tool rounds through
+    SR2's rebuild; /save writes ``conversation()`` in today's JSON shape;
+    /load mints a fresh conversation id and imports the transcript."""
+    import json
+
+    OLD = "miranda-repl-20261201-090000"
+    NEW = "miranda-repl-20261201-100000"
+    store = InMemoryProvenanceStore()
+
+    def _tool_round(tu_id: str, text: str) -> list:
+        return [StreamEvent(
+            type="tool_use", tool_use_id=tu_id,
+            tool_name="echo", tool_input={"text": text})]
+
+    def _text_round(text: str) -> list:
+        return [StreamEvent(type="text", text=text)]
+
+    old = _takeover_agent(
+        OLD, store, _tool_round("tu1", "hi"), _text_round("echo answer"))
+    old.registry.register(
+        "echo", "echoes", {"type": "object"}, lambda text="": f"echoed:{text}")
+    iface, _lines = _capturing_iface(tmp_path, monkeypatch)
+
+    async def scenario():
+        # The Agent's first session predates the injected store; re-seating
+        # the same key builds one that archives into it.
+        old.session_id = OLD
+        await old.handle_user_message("run echo")
+
+        agent = _takeover_agent(NEW, store, _text_round("back"))
+        await iface._takeover(agent, store, OLD)
+        assert agent.session_id == OLD, "the takeover adopts the old key"
+        # The tool round reaches history through SR2's rebuild.
+        kinds = {
+            type(b).__name__ for m in agent.history for b in m.content
+        }
+        assert {"ToolUseBlock", "ToolResultBlock"} <= kinds, (
+            f"the takeover's rebuild must replay the tool round: {kinds!r}")
+
+        # /save writes today's JSON shape: a list of role/content dicts.
+        path = tmp_path / "saved.json"
+        await iface._cmd_save(agent, str(path))
+        data = json.loads(path.read_text())
+        assert isinstance(data, list) and data
+        assert all(
+            set(m) == {"role", "content"} for m in data
+        ), f"save shape must be role/content dicts: {data!r}"
+        texts = [
+            b.get("text", "")
+            for m in data for b in m["content"]
+            if b.get("type") == "text"
+        ]
+        assert "run echo" in texts and "echo answer" in texts
+
+        # /load mints a fresh conversation id and imports the transcript.
+        before = agent.session_id
+        await iface._cmd_load(agent, str(path))
+        assert agent.session_id != before, (
+            "/load must mint a fresh key, not reuse the current identity")
+        assert agent.session_id.startswith("miranda-repl-")
+        loaded_texts = [
+            getattr(b, "text", "")
+            for m in agent.history for b in m.content
+        ]
+        assert "run echo" in loaded_texts
+        assert "echo answer" in loaded_texts
+
+    asyncio.run(scenario())

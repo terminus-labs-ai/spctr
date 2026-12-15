@@ -195,6 +195,7 @@ async def test_load_command_loads_session(tmp_path: Path) -> None:
     save_path.write_text(json.dumps(save_data))
 
     agent = _make_mock_agent(history=[])
+    agent.config.agent.name = "edi"
     app = SpctrTUI(agent)
 
     async with app.run_test(headless=True) as pilot:
@@ -203,6 +204,10 @@ async def test_load_command_loads_session(tmp_path: Path) -> None:
         assert_log_contains(app, "Session loaded")
         # Verify history was restored
         assert len(app.agent.history) == 1
+        # spctr-47 (AC20): /load mints a fresh conversation id and switches
+        # to it — never reuses the current (possibly non-empty) identity.
+        assert app.agent.session_id.startswith("edi-repl-")
+        assert app.agent.session_id != "test-session"
 
 
 @pytest.mark.asyncio

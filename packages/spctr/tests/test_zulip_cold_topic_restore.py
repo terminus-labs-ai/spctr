@@ -100,10 +100,21 @@ class _FakeSession:
         pass
 
 
+class _FakeStore:
+    """Provenance-store fake: records which frames have a conversation head."""
+
+    def __init__(self) -> None:
+        self.heads: set[str] = set()
+
+    async def conversation_head(self, frame_id: str) -> str | None:
+        return f"head:{frame_id}" if frame_id in self.heads else None
+
+
 class _FakeAgent:
     def __init__(self) -> None:
         self.config = SimpleNamespace(agent=SimpleNamespace(name=MIRANDA_NAME))
         self.sessions: list[_FakeSession] = []
+        self.provenance_store = _FakeStore()
 
     def create_session(self, frame_id: str) -> _FakeSession:
         session = _FakeSession()
@@ -243,6 +254,7 @@ async def _run_topic(prior: list[dict], *, fail_fetch: bool = False,
 
         def _create(frame_id: str) -> _FakeSession:
             session = original(frame_id)
+            agent.provenance_store.heads.add(frame_id)
 
             async def _restore() -> LoadResult:  # as Session.restore_history does
                 session.history[:] = restored
@@ -401,7 +413,16 @@ async def test_ac19_4_archive_restore_used_and_no_topic_fetch():
         "ARCHIVED_QUESTION", "ARCHIVED_ANSWER", "TRIGGER"]
     assert "NEVER_RESTORED" not in " ".join(t for _, t in out["turns"])
     assert out["replies"] == ["reply to TRIGGER"]
-    assert _blocking_texts(out["replies"]) == []
+
+    # spctr-47 (FR 15): a RESET topic has a conversation head (its turns are
+    # rewound) but renders no messages — the cold-topic trigger is "no head",
+    # not "no messages", so no platform fetch runs either.
+    out = await _run_topic([_diego("NEVER_RESTORED")], restored=[])
+
+    assert out["fetches"] == [], (
+        f"a reset frame (head set, no messages) must not fetch: {out['fetches']!r}")
+    assert "NEVER_RESTORED" not in " ".join(t for _, t in out["turns"])
+    assert out["replies"] == ["reply to TRIGGER"]
 
 
 # ---------------------------------------------------------------------------
