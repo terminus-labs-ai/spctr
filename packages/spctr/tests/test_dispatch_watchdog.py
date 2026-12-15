@@ -47,23 +47,29 @@ HANG_DUMP_INTERVAL_ENV = "SPCTR_DISPATCH_HANG_DUMP_INTERVAL"
 
 
 # ---------------------------------------------------------------------------
-# Unit: the env seam keeps its default and degrades on bad input
+# Unit: the config value is the default; the env seam overrides it
 # ---------------------------------------------------------------------------
 
 
-def test_hang_dump_interval_defaults_to_600s(monkeypatch):
+def test_hang_dump_interval_config_default_flips_with_env(monkeypatch):
+    """spc-1175 AC1/AC2 seam: no env -> the config value; env set and
+    parseable-positive -> the env value."""
     monkeypatch.delenv(HANG_DUMP_INTERVAL_ENV, raising=False)
-    assert _hang_dump_interval() == 600.0
-
-
-def test_hang_dump_interval_env_overrides(monkeypatch):
+    assert _hang_dump_interval(600.0) == 600.0
     monkeypatch.setenv(HANG_DUMP_INTERVAL_ENV, "2.5")
-    assert _hang_dump_interval() == 2.5
-    # Non-numeric or non-positive values fall back rather than crash.
-    monkeypatch.setenv(HANG_DUMP_INTERVAL_ENV, "not-a-number")
-    assert _hang_dump_interval() == 600.0
-    monkeypatch.setenv(HANG_DUMP_INTERVAL_ENV, "0")
-    assert _hang_dump_interval() == 600.0
+    assert _hang_dump_interval(600.0) == 2.5
+    # A different config value flows when env is absent.
+    monkeypatch.delenv(HANG_DUMP_INTERVAL_ENV, raising=False)
+    assert _hang_dump_interval(12.5) == 12.5
+
+
+def test_hang_dump_interval_bad_env_falls_back_to_config(monkeypatch):
+    """Non-numeric or non-positive env values fall back to the CONFIG
+    value (not a module constant — AC4) rather than crash the dispatch."""
+    for bad in ("not-a-number", "0", "-3"):
+        monkeypatch.setenv(HANG_DUMP_INTERVAL_ENV, bad)
+        assert _hang_dump_interval(33.0) == 33.0
+        assert _hang_dump_interval(600.0) == 600.0
 
 
 def test_hang_dump_file_sits_next_to_the_dispatch_log(tmp_path, monkeypatch):
@@ -107,7 +113,7 @@ turn = threading.Thread(target=_fake_turn, name="ac1turn", daemon=True)
 turn.start()
 time.sleep(0.2)
 
-assert arm_hang_dump() is True, "arm_hang_dump failed"
+assert arm_hang_dump(1.0) is True, "arm_hang_dump failed"
 time.sleep(2.6)
 cancel_hang_dump()
 
@@ -175,7 +181,7 @@ def test_arm_then_cancel_is_quiet_noop(tmp_path, monkeypatch):
     finally-path cancel must tolerate a second call)."""
     monkeypatch.setenv("SPCTR_DISPATCH_LOG", str(tmp_path / "d.log"))
     cancel_hang_dump()  # never armed: must be a quiet no-op
-    arm_hang_dump()
+    arm_hang_dump(1.0)  # 1 s interval; the point of the test is cancel silence
     cancel_hang_dump()  # armed then cancelled: also quiet
     cancel_hang_dump()  # cancelled twice: still quiet
 
@@ -647,7 +653,7 @@ def test_watchdog_degrades_when_dump_file_unwritable(tmp_path):
     monkey_log.write_text("")  # a FILE where the log dir would be
     os.environ["SPCTR_DISPATCH_LOG"] = str(monkey_log / "sub" / "d.log")
     try:
-        assert arm_hang_dump() is False
+        assert arm_hang_dump(600.0) is False
         cancel_hang_dump()
     finally:
         del os.environ["SPCTR_DISPATCH_LOG"]

@@ -967,6 +967,29 @@ created on its platform.
 
 ---
 
+## Dispatch section
+
+Settings for the `spctr dispatch` subcommand (headless single-shot runs).
+Top-level section; defaults change nothing.
+
+```yaml
+dispatch:
+  hang_dump_interval_s: 600.0   # default, seconds
+```
+
+### `dispatch.hang_dump_interval_s` (float, default: `600.0`)
+
+Repeating interval, in seconds, of the dispatch hang-dump watchdog
+(spc-1140): while a turn runs, a SIGALRM-driven `faulthandler` dump of
+every Python thread's stack appends to a file next to the dispatch log
+(`<log stem>.hang-dumps`) every this many seconds, so a CPU-bound hang is
+self-diagnosing. Must be greater than 0. The
+`SPCTR_DISPATCH_HANG_DUMP_INTERVAL` environment variable overrides the
+config value when it holds a positive number (test seam, spc-1175); a
+non-numeric or non-positive env value falls back to this field.
+
+---
+
 ## Hooks
 
 Top-level `hooks` maps a lifecycle event name to an ordered list of hook
