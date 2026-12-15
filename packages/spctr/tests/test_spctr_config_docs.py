@@ -107,3 +107,79 @@ def test_spctr_top_level_fields_in_example_yaml():
         "or add an ALLOWLIST entry naming where the field is documented "
         "instead."
     )
+
+
+# Payload keys the two emission sites in src/spctr/session.py send: the
+# three every event carries, plus the extras of each emitted event. Checked
+# against the `## Hooks` payload passage below (spctr-25, the spc-1183
+# acceptance finding). A new payload key at a call site must be documented
+# there too.
+BASE_PAYLOAD_KEYS = ("session_id", "hook_event_name", "interface")
+EVENT_PAYLOAD_KEYS = (
+    ("UserPromptSubmit", ("input",)),  # top of Session.stream_message
+    ("Stop", ("last_assistant_message", "background_tasks")),  # turn.complete
+)
+
+PAYLOAD_LEAD = "The payload is Claude-compatible:"
+
+
+def _payload_passage(section: str) -> str:
+    """The whitespace-collapsed payload passage of a section.
+
+    Starts at the line beginning ``PAYLOAD_LEAD`` and runs to the next
+    heading, so a table or prose block added further down cannot satisfy the
+    pin by mentioning the keys out of context.
+    """
+    lines = section.splitlines()
+    start = next(
+        (i for i, line in enumerate(lines) if line.startswith(PAYLOAD_LEAD)),
+        None,
+    )
+    if start is None:
+        return ""
+    body: list[str] = []
+    for line in lines[start:]:
+        if line.startswith("#"):
+            break
+        body.append(line)
+    return " ".join(" ".join(body).split())
+
+
+def test_hooks_payload_keys_documented():
+    """Every hook payload key an emission site sends is enumerated in the
+    ``## Hooks`` payload passage, attributed to the event that carries it.
+
+    Pins the drift the spc-1183 acceptance found: the passage listed the
+    three base keys and ``Stop``'s extras but omitted ``input``, which the
+    ``UserPromptSubmit`` call site at the top of ``Session.stream_message``
+    sends. Requiring the event name in the same sentence as its extra keys is
+    what keeps a bare dump of key names from satisfying the pin.
+    """
+    root = Path(__file__).resolve().parents[1]
+    reference = (root / "docs" / "CONFIG-REFERENCE.md").read_text()
+    _, separator, hooks = reference.partition("\n## Hooks\n")
+    assert separator, "docs/CONFIG-REFERENCE.md has no `## Hooks` section"
+    passage = _payload_passage(hooks.split("\n## ", 1)[0])
+    assert passage, (
+        f"the `## Hooks` section has no line starting {PAYLOAD_LEAD!r}"
+    )
+
+    for key in BASE_PAYLOAD_KEYS:
+        assert f'"{key}"' in passage, (
+            f"payload key {key!r}, carried by every hook event, is missing "
+            "from the `## Hooks` payload passage."
+        )
+
+    sentences = passage.split(". ")
+    for event, extras in EVENT_PAYLOAD_KEYS:
+        owned = [s for s in sentences if f"`{event}`" in s]
+        assert owned, (
+            f"the `## Hooks` payload passage never mentions the `{event}` "
+            "event, so its extra payload keys cannot be attributed."
+        )
+        for key in extras:
+            assert any(f'"{key}"' in s for s in owned), (
+                f"payload key {key!r} sent by the `{event}` emission site is "
+                f"not enumerated in a `{event}` sentence of the `## Hooks` "
+                "payload passage."
+            )

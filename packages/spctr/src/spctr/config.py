@@ -337,6 +337,23 @@ class ContinuityConfig(BaseModel):
     situation_sources: list[SituationSourceConfig] = []
 
 
+class DispatchConfig(BaseModel):
+    """Dispatch-watchdog settings (spc-1175).
+
+    Attributes:
+        hang_dump_interval_s: Repeating interval of the ``spctr dispatch``
+            hang-dump watchdog (spc-1140): while a turn runs, a
+            SIGALRM-driven faulthandler dump of every Python thread
+            appends to a file next to the dispatch log every this many
+            seconds, so a CPU-bound hang is self-diagnosing. The
+            ``SPCTR_DISPATCH_HANG_DUMP_INTERVAL`` environment variable
+            overrides it when set to a positive number (test seam);
+            otherwise invalid env values fall back to this value.
+    """
+
+    hang_dump_interval_s: float = Field(default=600.0, gt=0)
+
+
 class ResumeConfig(BaseModel):
     """Restore conversation history from the session's turn archive."""
 
@@ -402,6 +419,7 @@ class SpctrConfig(BaseModel):
         ),
     )
     continuity: ContinuityConfig = ContinuityConfig()
+    dispatch: DispatchConfig = Field(default_factory=DispatchConfig)
     repl_handoff_start: str = "→ {agent} took over · {frame_id}"
     repl_handoff_end: str = "← {agent} · {status} · {duration}"
     repl_handoff_stop: str = "⏹ Stopping {agent}…"
