@@ -79,6 +79,7 @@ from conftest import (
     SequentialMockLLM,
     make_minimal_config,
     make_user_input,
+    strip_history_pos,
     tool_use_event,
 )
 
@@ -102,6 +103,11 @@ def read_turn_archive(store, session_id: str, turn_seq: int) -> list:
 
 
 def _content_equal(a, b) -> bool:
+    # ``history_pos`` is live-history bookkeeping stamped on the
+    # SR2-visible objects after the archive write; the stored payload
+    # stays clean, so normalize both sides before comparing.
+    a = strip_history_pos(a)
+    b = strip_history_pos(b)
     if a == b:
         return True
     try:

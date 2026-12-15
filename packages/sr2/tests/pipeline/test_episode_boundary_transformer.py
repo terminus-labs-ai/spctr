@@ -17,7 +17,12 @@ _TESTS_ROOT = Path(__file__).resolve().parents[1]
 if str(_TESTS_ROOT) not in sys.path:
     sys.path.insert(0, str(_TESTS_ROOT))
 
-from conftest import make_minimal_config, make_user_input, tool_use_event
+from conftest import (
+    make_minimal_config,
+    make_user_input,
+    strip_history_pos,
+    tool_use_event,
+)
 from sr2.cli import load_config
 from sr2.config.models import PipelineConfig
 from sr2.models import TextBlock, TokenUsage, ToolResultBlock
@@ -391,7 +396,7 @@ async def test_ac25_r1_pipeline_without_transformer_matches_base_fixture():
     )
     await _drain(runtime, "Reference input")
     expected = (FIXTURES / "compiled_request_base.json").read_bytes().rstrip(b"\n")
-    assert llm.stream_calls[0].model_dump_json().encode() == expected
+    assert strip_history_pos(llm.stream_calls[0]).model_dump_json().encode() == expected
     assert llm.complete_calls == []
     await runtime.aclose()
 

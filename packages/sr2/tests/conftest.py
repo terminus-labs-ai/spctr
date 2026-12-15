@@ -210,3 +210,23 @@ async def run_engine(
         await engine.continue_turn(events=[user_event], iteration_seq=0)
 
     return await engine.end_turn()
+
+
+def strip_history_pos(value):
+    """Deep-copy *value* with every block's ``meta['history_pos']`` dropped.
+
+    spctr-47: resolver-visible blocks carry their archive position in meta;
+    assertions that compare messages/requests structurally normalize it away.
+    """
+    import copy
+
+    v = copy.deepcopy(value)
+    stack = list(v) if isinstance(v, (list, tuple)) else [v]
+    while stack:
+        obj = stack.pop()
+        meta = getattr(obj, "meta", None)
+        if isinstance(meta, dict):
+            meta.pop("history_pos", None)
+        stack.extend(getattr(obj, "content", ()) or ())
+        stack.extend(getattr(obj, "messages", ()) or ())
+    return v

@@ -467,9 +467,20 @@ class _TurnArchivist:
         before — the archive must never crash a turn).
         """
         genesis = self._prev_id is None
+        # The store holds copies: the caller's blocks are stamped with
+        # their archive position after the write (FR 7), and that stamp is
+        # resolver bookkeeping, not archive payload.
+        stored = (
+            Message(
+                role=content.role,
+                content=[b.model_copy(deep=True) for b in content.content],
+            )
+            if isinstance(content, Message)
+            else content.model_copy(deep=True)
+        )
         entry = Entry(
             id=str(ULID()),
-            content=content,
+            content=stored,
             sources=() if genesis else (self._prev_id,),
             origin=EntryOrigin(
                 kind="resolver" if genesis else "transformer",
@@ -502,10 +513,10 @@ class _TurnArchivist:
         self._prev_id = entry.id
         self.last_position = (self.turn_seq, self._seq)
         self._seq += 1
-        # shared-history spec (FR 7): stamp the stored payload's blocks with
-        # their exact archive position. Live history shares these block
-        # objects, so a later summarize can map each message to its position
-        # without a rebuild.
+        # shared-history spec (FR 7): stamp the caller's blocks with their
+        # exact archive position. Live history shares these objects, so a
+        # later summarize can map each message to its position without a
+        # rebuild.
         blocks = (
             list(content.content)
             if isinstance(content, Message)
@@ -756,18 +767,23 @@ class SR2:
     # ------------------------------------------------------------------
 
     def _stamp_history_pos(self, content) -> None:
-        """Stamp blocks with the position of the most recent archive write.
+        """Stamp the resolver-visible TextBlocks with the position of the
+        most recent archive write.
 
-        Text messages are re-wrapped by the archivist, so the blocks the
-        session resolver keeps are not the objects the archive holds;
-        stamping them here gives live history the same ``history_pos``
-        metadata a rebuilt history carries (FR 7).
+        ``archive_text`` re-wraps text into a new block, so the block the
+        session resolver keeps is not the object the archive holds —
+        stamping it here gives live history the same ``history_pos``
+        metadata a rebuilt history carries (FR 7). Every other block type
+        shares its object with the archive and is stamped by the
+        archivist itself; stamping those early would both misplace them
+        and leak the bookkeeping into the stored payload copy.
         """
         pos = self._turn_archivist.last_position
         if pos is None:
             return
         for block in content or []:
-            block.meta["history_pos"] = list(pos)
+            if isinstance(block, TextBlock):
+                block.meta["history_pos"] = list(pos)
 
     def _stamp_block(self, block: Any, origin: str | None = None) -> None:
         """Stamp ``meta["frame"]`` on *block* when an active-frame provider is set.

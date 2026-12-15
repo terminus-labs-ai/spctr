@@ -375,10 +375,10 @@ class TestSeedSessionEmpty:
 
 class TestSeedSessionOverwrites:
     @pytest.mark.asyncio
-    async def test_second_seed_replaces_first(self):
-        """reset() + import_history() replaces history — does not append
-        (spctr-47: import_history on a live conversation refuses instead)."""
-        from sr2.orchestrator import SR2
+    async def test_import_after_reset_is_refused(self):
+        """reset() rewinds the conversation but the head survives —
+        import_history still refuses on it (spctr-47 corrective)."""
+        from sr2.orchestrator import ConversationNotEmptyError, SR2
 
         config = make_minimal_config()
         sr2 = SR2(
@@ -389,13 +389,13 @@ class TestSeedSessionOverwrites:
 
         await sr2.import_history([make_user_message("first seed")])
         await sr2.reset()
-        await sr2.import_history([make_user_message("second seed")])
+        with pytest.raises(ConversationNotEmptyError):
+            await sr2.import_history([make_user_message("second seed")])
 
         resolvers = _find_session_resolvers(sr2)
         assert len(resolvers) > 0
         for resolver in resolvers:
-            assert len(resolver._history) == 1
-            assert resolver._history[0].content[0].text == "second seed"
+            assert resolver._history == []
 
     @pytest.mark.asyncio
     async def test_seed_after_real_turn_overwrites_history(self):

@@ -42,7 +42,13 @@ from sr2.pipeline.token_counting import CharacterTokenCounter
 from sr2.pipeline.utils import PHASE_MAP, build_subscriptions
 from sr2.protocols.llm import CompletionRequest, StreamEvent
 
-from conftest import SequentialMockLLM, make_user_input, stub_executor, tool_use_event
+from conftest import (
+    SequentialMockLLM,
+    make_user_input,
+    stub_executor,
+    strip_history_pos,
+    tool_use_event,
+)
 
 SYSTEM_TEXT = "You are a tool loop test assistant."
 TOOL_NAME = "get_weather"
@@ -180,7 +186,7 @@ SYSTEM = [TextBlock(text=SYSTEM_TEXT)]
 
 def _assert_request(actual: CompletionRequest, messages: list[Message], tools=None) -> None:
     assert actual.system == SYSTEM
-    assert actual.messages == messages
+    assert strip_history_pos(actual.messages) == messages
     assert actual.tools == tools
 
 
@@ -198,7 +204,7 @@ class TestAC4SessionLayerHoldsToolIterations:
         await _drive(sr2, "run a tool")
 
         assert len(llm.layer_snapshots) == 2
-        after_iteration_one = llm.layer_snapshots[1]
+        after_iteration_one = strip_history_pos(llm.layer_snapshots[1])
         assert after_iteration_one[-2:] == [A("tc1", text="Let me look."), R("tc1")]
 
     @pytest.mark.asyncio
@@ -210,7 +216,7 @@ class TestAC4SessionLayerHoldsToolIterations:
 
         await _drive(sr2, "run a tool")
 
-        after_iteration_one = llm.layer_snapshots[1]
+        after_iteration_one = strip_history_pos(llm.layer_snapshots[1])
         assert after_iteration_one[-2:] == [
             A("tc1", text="Let me look.", thinking="I should check."),
             R("tc1"),
@@ -290,7 +296,7 @@ class TestAC4SessionLayerHoldsToolIterations:
         await _drive(sr2, "run two tools")
 
         assert len(llm.layer_snapshots) == 3
-        layer = llm.layer_snapshots[2]
+        layer = strip_history_pos(llm.layer_snapshots[2])
         expected_tail = [A("tc1", text="First."), R("tc1"), A("tc2", text="Second."), R("tc2")]
         assert layer[-4:] == expected_tail
         for message in expected_tail:

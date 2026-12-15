@@ -28,7 +28,12 @@ from sr2.orchestrator import SR2
 from sr2.pipeline.token_counting import CharacterTokenCounter
 from sr2.protocols.llm import CompletionRequest, CompletionResponse, StreamEvent
 
-from conftest import SequentialMockLLM, make_user_input, tool_use_event
+from conftest import (
+    SequentialMockLLM,
+    make_user_input,
+    strip_history_pos,
+    tool_use_event,
+)
 
 SYSTEM_TEXT = "You are a summarisation loop test assistant."
 PROMPT = "Build the thing."
@@ -181,7 +186,7 @@ class TestAC9ToolLoopSummarisation:
 
         assert len(llm.stream_calls) == 4
         # Requests before the threshold are unsummarised.
-        assert llm.stream_calls[2].messages == [U(PROMPT), A("tc1"), R("tc1"), A("tc2"), R("tc2")]
+        assert strip_history_pos(llm.stream_calls[2].messages) == [U(PROMPT), A("tc1"), R("tc1"), A("tc2"), R("tc2")]
         # One summary call, carrying the span (iterations 1-2) and not the kept window.
         assert len(llm.complete_calls) == 1
         summary_req = llm.complete_calls[0]
@@ -194,7 +199,7 @@ class TestAC9ToolLoopSummarisation:
         # summary message (header + "S"), kept window; earlier tool messages gone.
         after = llm.stream_calls[3]
         assert after.system == SYSTEM
-        assert after.messages == [
+        assert strip_history_pos(after.messages) == [
             U(PROMPT),
             U("[Summary of 4 earlier messages]\n\nS"),
             A("tc3"),
@@ -211,7 +216,7 @@ class TestAC9ToolLoopSummarisation:
 
         assert llm.complete_calls == []
         assert len(llm.stream_calls) == 3
-        assert llm.stream_calls[2].messages == [U(PROMPT), A("tc1"), R("tc1"), A("tc2"), R("tc2")]
+        assert strip_history_pos(llm.stream_calls[2].messages) == [U(PROMPT), A("tc1"), R("tc1"), A("tc2"), R("tc2")]
         assert [(c.system, c.messages, c.tools) for c in llm.stream_calls] == [
             (c.system, c.messages, c.tools) for c in baseline.stream_calls
         ]
@@ -225,7 +230,7 @@ class TestAC9ToolLoopSummarisation:
 
         assert len(llm.complete_calls) == 1
         assert len(llm.stream_calls) == 4
-        assert llm.stream_calls[3].messages == [
+        assert strip_history_pos(llm.stream_calls[3].messages) == [
             U(PROMPT),
             A("tc1"),
             R("tc1"),
