@@ -175,6 +175,14 @@ change against them; a violation is escalation trigger 3.
   under `$SR2_HOME/agents` (fallback `~/.sr2/agents`). Tooling, tests and
   other projects read that directory; a literal list of agent names is a
   defect. (Diego, 2026-10-19; galaxy-map fixed its copy in gmap-48.)
+- **SR2 alone decides what is in context.** SR2 is the context library;
+  spctr is an interface layer on top of it. spctr never adds, drops,
+  rewrites, reorders, trims or reconstructs conversation history or any
+  other context content: no spctr-side copy of the conversation, no
+  re-seeding SR2 from one, no spctr-built resume or retry history. spctr
+  hands user input and user requests (reset, retry, restore) to SR2's
+  public API and reads SR2 state through it; what stays in context, what
+  leaves and how it comes back is SR2's responsibility. (Diego, 2026-12-15.)
 
 ## Vault continuity
 
