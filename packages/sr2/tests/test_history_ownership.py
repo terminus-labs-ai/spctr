@@ -262,7 +262,7 @@ async def test_ac4_rebuild_renders_other_agent_text_and_tools_by_template():
     await store.write(_entry("u1", _msg("user", "hand-typed"), 0))
     await store.write(_entry("orphan", _msg("assistant", "orphan reply"), 1))
     await store.write(_entry(
-        "edi-tool", ToolUseBlock(id="tx", name="search", input={"q": "x"}),
+        "edi-tool", ToolUseBlock(id="tx", name="search", input={"q": "xyzw"}),
         2, author="edi"))
     await store.write(_entry(
         "edi-result", ToolResultBlock(tool_use_id="tx", content="found x"),
@@ -270,23 +270,52 @@ async def test_ac4_rebuild_renders_other_agent_text_and_tools_by_template():
     await store.write(_entry(
         "edi-close", _msg("assistant", "done"), 4, author="edi"))
 
-    mine = _make_sr2(MockLLM(), store=store, agent_name="miranda")
+    # Non-default templates + truncation lengths small enough to bite:
+    # json.dumps({"q": "xyzw"})[:5] == '{"q":' and "found x"[:4] == "foun".
+    config = make_minimal_config().model_copy(
+        update={"history": HistoryConfig(
+            other_agent_text="##{author} says: {text}##",
+            other_agent_tool="@@{author}::{tool} in={input} out={result}@@",
+            other_agent_tool_input_chars=5,
+            other_agent_tool_result_chars=4,
+        )}
+    )
+    llm = MockLLM()
+    mine = _make_sr2(llm, store=store, agent_name="miranda", config=config)
     await mine.load()
     history = mine.conversation()
 
-    text_blob = "\n".join(
+    texts = [
         block.text
         for message in history
         for block in message.content
         if isinstance(block, TextBlock)
-    )
-    assert "edi: " in text_blob, "other-agent text uses the {author}: {text} template"
-    assert "edi ran search(" in text_blob, "other-agent tool uses the tool template"
-    assert "found x" in text_blob
+    ]
+    text_blob = "\n".join(texts)
+    # edi's own turn 0 renders foreign to miranda through the text template.
+    assert "##edi says: Hello world##" in text_blob
+    # The handcrafted foreign tool round and closing text, exact strings.
+    assert '@@edi::search in={"q": out=foun@@' in text_blob
+    assert "##edi says: done##" in text_blob
     assert "orphan reply" in text_blob, "unauthored entries render as own"
+    # No two adjacent messages share a role: turn 0 packs a foreign text
+    # line between two user-role blocks, which only merge away cleanly if
+    # the adjacent same-role merge runs.
     roles = [m.role for m in history]
-    assert roles[0] == "user"
-    assert "user" in roles and "assistant" in roles
+    assert all(
+        roles[i] != roles[i + 1] for i in range(len(roles) - 1)
+    ), f"adjacent same-role messages in rebuilt history: {roles}"
+
+    # The same alternation must hold over the rebuilt span inside the
+    # compiled next request; the fresh input rides as its own message
+    # after that span (input resolver), so only the prefix is checked.
+    await _run_turn(mine, "fresh input")
+    request_roles = [m.role for m in llm.stream_calls[-1].messages]
+    rebuilt_roles = request_roles[:-1]
+    assert all(
+        rebuilt_roles[i] != rebuilt_roles[i + 1]
+        for i in range(len(rebuilt_roles) - 1)
+    ), f"adjacent same-role messages in request: {request_roles}"
     await mine.aclose()
 
 
@@ -689,20 +718,58 @@ def test_ac12_public_surface_drops_seed_and_continuation():
 # ---------------------------------------------------------------------------
 
 
-async def test_ac13_sqlite_store_wal_index_head_and_two_writers(tmp_path):
+async def test_ac13_sqlite_store_wal_index_head_and_two_writers(
+    tmp_path, monkeypatch
+):
     """AC13-r1: WAL + busy timeout set, (session_id, layer) index exists,
     conversation_head returns the newest conversation-layer id, and two
     connections both append."""
+    import aiosqlite
+
+    # busy_timeout is per-connection and aiosqlite's connect timeout
+    # already lands 5000 on the handle, so READING the pragma can't tell
+    # whether the store set it — record the statements each store
+    # connection executes instead, then read the value back on that same
+    # connection (AC 13).
+    statements: list[list[str]] = []
+    real_connect = aiosqlite.connect
+
+    class _RecordingConn:
+        def __init__(self, real):
+            self._real = real
+            self.seen: list[str] = []
+            statements.append(self.seen)
+
+        def execute(self, sql, *args, **kwargs):
+            self.seen.append(sql)
+            return self._real.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    async def _spy(*args, **kwargs):
+        return _RecordingConn(await real_connect(*args, **kwargs))
+
+    monkeypatch.setattr(aiosqlite, "connect", _spy)
+
     db = tmp_path / "prov.db"
     a = SQLiteProvenanceStore(path=db)
     await a.connect()
     b = SQLiteProvenanceStore(path=db)
     await b.connect()
 
-    # WAL + busy timeout visible on the raw connection.
+    # WAL is persisted — visible from any connection.
     conn = sqlite3.connect(db)
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-    assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+    # The store issued PRAGMA busy_timeout on EACH of its connections.
+    assert len(statements) == 2
+    for seen in statements:
+        assert any(
+            "busy_timeout" in s for s in seen
+        ), f"store connection never set busy_timeout: {seen}"
+    store_cur = await a._db.execute("PRAGMA busy_timeout")
+    row = await store_cur.fetchone()
+    assert row[0] == 5000, "store connection must carry the busy timeout"
     indexes = {
         row[0]
         for row in conn.execute(

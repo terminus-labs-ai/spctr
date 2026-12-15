@@ -24,6 +24,7 @@ from spctr.config import AgentConfig, ModelConfig, SpctrConfig
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_zulip_session_api import ScriptedLLM, _text, _tool_call  # noqa: E402
+from test_discord_interface import _make_mock_adapter  # noqa: E402
 
 
 SYSTEM_MARKER = "SYSMARK"
@@ -351,6 +352,41 @@ async def test_ac19_discord_channels_stay_separate_across_restart_retry_cancel(t
     assert "chan-1 answer" in req1 and "chan-2" not in req1
     assert "chan-2 answer" in req2 and "chan-1" not in req2
 
+    # Tool rounds stay inside their channel: each request replays its own
+    # channel's tool_use/tool_result pair, never the other channel's.
+    def _round_ids(request: CompletionRequest) -> tuple[set, set]:
+        uses = {
+            b.id for m in request.messages for b in m.content
+            if isinstance(b, ToolUseBlock)
+        }
+        results = {
+            b.tool_use_id for m in request.messages for b in m.content
+            if isinstance(b, ToolResultBlock)
+        }
+        return uses, results
+
+    uses1, results1 = _round_ids(llm2.requests[-2])
+    uses2, results2 = _round_ids(llm2.requests[-1])
+    assert "t1" in uses1 and "t1" in results1, (
+        "chan-1's request must replay its own tool round")
+    assert "t2" not in uses1 and "t2" not in results1, (
+        "chan-1's request must not leak chan-2's tool round")
+    assert "t2" in uses2 and "t2" in results2, (
+        "chan-2's request must replay its own tool round")
+    assert "t1" not in uses2 and "t1" not in results2, (
+        "chan-2's request must not leak chan-1's tool round")
+
+    # ChannelSession holds no history: the dataclass surface is exactly
+    # routing state, and no instance carries a history attribute.
+    import dataclasses
+    from spctr.interfaces.discord.session_map import ChannelSession
+
+    assert {
+        f.name for f in dataclasses.fields(ChannelSession)
+    } == {"channel_id", "session_id", "session", "pending_message_id"}, (
+        "ChannelSession must not grow a history field")
+    assert not hasattr(ChannelSession(channel_id=9, session_id="x"), "history")
+
     # /retry: retracting the last turn returns the user's blocks —
     # ImageBlock included — and re-running lands the turn again.
     img = ImageBlock(data="aGk=", media_type="image/png")
@@ -421,3 +457,42 @@ async def test_ac19_discord_channels_stay_separate_across_restart_retry_cancel(t
     await agent.aclose()
     await agent2.aclose()
     await agent3.aclose()
+
+
+async def test_ac19_retry_reruns_imageblock_through_discord_interface(tmp_path):
+    """AC19 (real SR2 + real store + real DiscordInterface): /retry through
+    the interface's command path re-runs the retracted turn WITH its
+    ImageBlock — the recalled user blocks, not just the text."""
+    from sr2.models import ImageBlock
+    from spctr.interfaces.discord.config import DiscordConfig
+    from spctr.interfaces.discord.interface import DiscordInterface
+
+    db = str(tmp_path / "prov.db")
+    llm = ScriptedLLM(
+        _text("saw it"),
+        _text("second look"),
+    )
+    agent = _agent(llm, config=_config(provenance_store_path=db))
+    await agent._runtime.initialize()
+
+    interface = DiscordInterface(DiscordConfig())
+    interface._agent = agent
+    interface._adapter = _make_mock_adapter()
+
+    channel_id = 910
+    img = ImageBlock(data="aGk=", media_type="image/png")
+    await interface._run_agent("look at this", channel_id, [img])
+
+    # /retry through the text-command path: retract the turn, re-run it.
+    await interface._handle_command("retry", "", channel_id)
+
+    assert len(llm.requests) == 2, "the retry must re-run the agent once"
+    images = [
+        b
+        for m in llm.requests[-1].messages for b in m.content
+        if isinstance(b, ImageBlock)
+    ]
+    assert any(
+        b.data == "aGk=" and b.media_type == "image/png" for b in images
+    ), "the retried request must carry the original ImageBlock verbatim"
+    await agent.aclose()
