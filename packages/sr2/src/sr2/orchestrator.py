@@ -1053,7 +1053,7 @@ class SR2:
                 and self._is_int(rw.meta.get("keep_through_turn_seq"))
                 and self._is_int(rw.meta.get("through_turn_seq"))
                 and any(
-                    keep < t <= through and t <= covers[0]
+                    t <= covers[0]
                     for t in range(
                         rw.meta["keep_through_turn_seq"] + 1,
                         rw.meta["through_turn_seq"] + 1,

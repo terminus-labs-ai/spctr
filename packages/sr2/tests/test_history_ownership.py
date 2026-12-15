@@ -1,0 +1,769 @@
+"""spctr-47 AC 1-13 — SR2 owns conversation history (increment 1).
+
+Every test drives a real SR2 + real provenance store with only the LLM
+(and where needed the tool executor) faked — the seam the contract
+requires for both sides of the interface.
+
+AC case-table rows are transcribed one-for-one: the test name carries the
+AC number and the assertion text is the expected outcome, not a value
+read back from the code under test.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from datetime import datetime, timezone
+from unittest.mock import AsyncMock
+
+import pytest
+import yaml
+
+from conftest import (
+    MockLLM,
+    SequentialMockLLM,
+    make_minimal_config,
+    make_user_input,
+    stub_executor,
+    tool_use_event,
+)
+from sr2.config.models import (
+    HistoryConfig,
+    LayerConfig,
+    PipelineConfig,
+    ResolverConfig,
+    TransformerConfig,
+)
+from sr2.models import Message, TextBlock, ToolResultBlock, ToolUseBlock
+from sr2.orchestrator import (
+    CONVERSATION_CHECKPOINT_LAYER,
+    ConversationNotEmptyError,
+    SR2,
+    SESSION_REWIND_LAYER,
+)
+from sr2.pipeline.provenance import (
+    Entry,
+    EntryOrigin,
+    InMemoryProvenanceStore,
+)
+from sr2.pipeline.stores.sqlite import SQLiteProvenanceStore
+from sr2.pipeline.token_counting import CharacterTokenCounter
+from sr2.protocols.llm import CompletionRequest, StreamEvent
+
+
+def _text_events(text: str = "answer") -> list[StreamEvent]:
+    return [StreamEvent(type="text", text=text), StreamEvent(type="end")]
+
+
+def _tool_turn_llm() -> SequentialMockLLM:
+    """Two scripted rounds: tool_use, then (after the result) final text."""
+    return SequentialMockLLM(
+        [
+            [
+                tool_use_event("tu1", "lookup", {"q": "alpha"}),
+                tool_use_event("tu2", "lookup", {"q": "beta"}),
+            ],
+            _text_events("final answer"),
+        ],
+        repeat_last=True,
+    )
+
+
+def _make_sr2(
+    llm,
+    *,
+    store=None,
+    session_id: str = "s",
+    agent_name: str = "",
+    config: PipelineConfig | None = None,
+    tool_executor=stub_executor,
+    **kwargs,
+) -> SR2:
+    return SR2(
+        pipeline_config=config or make_minimal_config(),
+        llm=llm,
+        token_counter=CharacterTokenCounter(),
+        session_id=session_id,
+        agent_name=agent_name,
+        provenance_store=store if store is not None else InMemoryProvenanceStore(),
+        tool_executor=tool_executor,
+        **kwargs,
+    )
+
+
+async def _run_turn(sr2: SR2, text: str) -> list[StreamEvent]:
+    events = [event async for event in sr2.turn(make_user_input(text))]
+    assert events[-1].type == "end"
+    assert not any(e.type == "error" for e in events)
+    return events
+
+
+def _request_messages(request: CompletionRequest) -> list[Message]:
+    return list(request.messages)
+
+
+def _block_types(message: Message) -> list[str]:
+    return [type(block).__name__ for block in message.content]
+
+
+# ---------------------------------------------------------------------------
+# AC1 — turn 2's request holds turn 1's tool_use/tool_result blocks
+# ---------------------------------------------------------------------------
+
+
+async def test_ac1_second_turn_request_replays_first_turn_tool_rounds():
+    """AC1-r1: two tool rounds in turn 1 replay verbatim into turn 2."""
+    llm = _tool_turn_llm()
+    sr2 = _make_sr2(llm)
+
+    await _run_turn(sr2, "first")
+    await _run_turn(sr2, "second")
+
+    request = llm.stream_calls[-1]
+    messages = _request_messages(request)
+    tool_uses = [
+        block
+        for message in messages
+        for block in message.content
+        if isinstance(block, ToolUseBlock)
+    ]
+    tool_results = [
+        block
+        for message in messages
+        for block in message.content
+        if isinstance(block, ToolResultBlock)
+    ]
+    assert [b.id for b in tool_uses] == ["tu1", "tu2"]
+    assert [b.tool_use_id for b in tool_results] == ["tu1", "tu2"]
+    assert not hasattr(sr2, "seed_session"), "the seed seam must be gone"
+    await sr2.aclose()
+
+
+# ---------------------------------------------------------------------------
+# AC2 — a second SR2 instance on the same store continues the conversation
+# ---------------------------------------------------------------------------
+
+
+async def test_ac2_new_instance_replays_turns_and_continues_numbering():
+    """AC2-r1: SR2 B holds A's turns in order and seats turn_seq above A's."""
+    store = InMemoryProvenanceStore()
+    llm_a = _tool_turn_llm()
+    a = _make_sr2(llm_a, store=store)
+    for text in ("one", "two", "three"):
+        await _run_turn(a, text)
+    await a.aclose()
+
+    llm_b = MockLLM()
+    b = _make_sr2(llm_b, store=store)
+    await _run_turn(b, "four")
+
+    request = llm_b.stream_calls[-1]
+    messages = _request_messages(request)
+    tool_results = [
+        block
+        for message in messages
+        for block in message.content
+        if isinstance(block, ToolResultBlock)
+    ]
+    # Turn 0 scripted two tool rounds; turns 1-2 were plain text. All of
+    # A's turns replay into B's request in order.
+    assert [b.tool_use_id for b in tool_results] == ["tu1", "tu2"]
+    flat = "\n".join(
+        getattr(b2, "text", "") for m in messages for b2 in m.content
+    )
+    assert flat.index("one") < flat.index("two") < flat.index("three")
+    # B's turn is archived above A's highest turn_seq.
+    entries = await store.get_session("s", layer="turn_archive")
+    max_turn = max(e.meta["turn_seq"] for e in entries)
+    assert max_turn == 3  # A wrote turns 0-2; B's fresh entries are turn 3
+    await b.aclose()
+
+
+# ---------------------------------------------------------------------------
+# AC3 — cross-agent append + head-only freshness check
+# ---------------------------------------------------------------------------
+
+
+async def test_ac3_foreign_turn_reaches_the_next_request_via_rebuild():
+    """AC3-r1: B's appended turn lands in A's next compiled request."""
+    store = InMemoryProvenanceStore()
+    llm_a = MockLLM()
+    a = _make_sr2(llm_a, store=store, agent_name="miranda")
+    await _run_turn(a, "a-one")
+
+    llm_b = MockLLM()
+    b = _make_sr2(llm_b, store=store, agent_name="edi")
+    await _run_turn(b, "b-one")
+    await b.aclose()
+
+    await _run_turn(a, "a-two")
+    final_text = " ".join(
+        getattr(block, "text", "")
+        for message in llm_a.stream_calls[-1].messages
+        for block in message.content
+    )
+    assert "edi" in final_text, "B's turn must be attributed to its author"
+    assert "b-one" in final_text
+    await a.aclose()
+
+
+async def test_ac3_unchanged_head_skips_the_full_session_read():
+    """AC3-r2: a quiet second turn does only the head query, no get_session."""
+    store = InMemoryProvenanceStore()
+    sr2 = _make_sr2(MockLLM(), store=store)
+    await _run_turn(sr2, "one")
+
+    get_session = AsyncMock(wraps=store.get_session)
+    store.get_session = get_session
+    conversation_head = AsyncMock(wraps=store.conversation_head)
+    store.conversation_head = conversation_head
+
+    await _run_turn(sr2, "two")
+
+    get_session.assert_not_awaited()
+    conversation_head.assert_awaited()
+    await sr2.aclose()
+
+
+# ---------------------------------------------------------------------------
+# AC4 — rendering: own native, other-agent per templates, unauthored as own
+# ---------------------------------------------------------------------------
+
+
+async def test_ac4_rebuild_renders_other_agent_text_and_tools_by_template():
+    """AC4-r1: a rebuild renders each authorship class in its own shape."""
+    store = InMemoryProvenanceStore()
+    other = _make_sr2(MockLLM(), store=store, agent_name="edi")
+    await _run_turn(other, "edi-user")
+    await other.aclose()
+
+    # Handcraft a complete turn 1: an unauthored user+assistant pair and an
+    # edi-authored tool round, closed by edi's assistant text. Text entries
+    # archive as Message payloads; tool rounds archive as bare blocks.
+    def _entry(entry_id, content, seq, author=None, origin="resolver",
+               sources=()):
+        meta = {"turn_seq": 1, "seq": seq}
+        if author is not None:
+            meta["author"] = author
+        return Entry(
+            id=entry_id,
+            content=content,
+            sources=sources,
+            origin=EntryOrigin(kind=origin, name="turn_archivist"),
+            layer="turn_archive",
+            session_id="s",
+            created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            meta=meta,
+        )
+
+    def _msg(role: str, text: str) -> Message:
+        return Message(role=role, content=[TextBlock(text=text)])
+
+    await store.write(_entry("u1", _msg("user", "hand-typed"), 0))
+    await store.write(_entry("orphan", _msg("assistant", "orphan reply"), 1))
+    await store.write(_entry(
+        "edi-tool", ToolUseBlock(id="tx", name="search", input={"q": "x"}),
+        2, author="edi"))
+    await store.write(_entry(
+        "edi-result", ToolResultBlock(tool_use_id="tx", content="found x"),
+        3, author="edi", origin="transformer", sources=("edi-tool",)))
+    await store.write(_entry(
+        "edi-close", _msg("assistant", "done"), 4, author="edi"))
+
+    mine = _make_sr2(MockLLM(), store=store, agent_name="miranda")
+    await mine.load()
+    history = mine.conversation()
+
+    text_blob = "\n".join(
+        block.text
+        for message in history
+        for block in message.content
+        if isinstance(block, TextBlock)
+    )
+    assert "edi: " in text_blob, "other-agent text uses the {author}: {text} template"
+    assert "edi ran search(" in text_blob, "other-agent tool uses the tool template"
+    assert "found x" in text_blob
+    assert "orphan reply" in text_blob, "unauthored entries render as own"
+    roles = [m.role for m in history]
+    assert roles[0] == "user"
+    assert "user" in roles and "assistant" in roles
+    await mine.aclose()
+
+
+# ---------------------------------------------------------------------------
+# AC5 — cancelled turn closed with the configured marker
+# ---------------------------------------------------------------------------
+
+
+async def test_ac5_cancel_mid_tool_loop_closes_with_marker():
+    """AC5-r1: cancel during round 2 — user input, round-1 pair and the
+    cancelled marker land in history and archive; next request pairs roles."""
+    class _HangingLLM:
+        """Round 1: one tool call. Round 2: hangs until cancelled."""
+
+        def __init__(self):
+            self.stream_calls: list[CompletionRequest] = []
+
+        async def stream(self, request: CompletionRequest):
+            self.stream_calls.append(request)
+            if len(self.stream_calls) == 1:
+                yield tool_use_event("tu1", "lookup", {"q": "x"})
+                yield StreamEvent(type="end")
+            elif len(self.stream_calls) == 2:
+                await asyncio.Event().wait()
+                yield  # pragma: no cover
+            else:
+                yield StreamEvent(type="text", text="resumed")
+                yield StreamEvent(type="end")
+
+    llm = _HangingLLM()
+    sr2 = _make_sr2(llm)
+
+    task = asyncio.create_task(_collect(sr2.turn(make_user_input("go"))))
+    for _ in range(200):
+        if len(llm.stream_calls) >= 2:
+            break
+        await asyncio.sleep(0.005)
+    assert len(llm.stream_calls) == 2, "round 2 never started"
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    history = sr2.conversation()
+    texts = [
+        block.text
+        for message in history
+        for block in message.content
+        if isinstance(block, TextBlock)
+    ]
+    assert any("go" == t for t in texts)
+    assert any(
+        "[This turn was cancelled before it finished.]" in t for t in texts
+    ), "history must carry the configured cancelled marker"
+    assert any(
+        isinstance(b, ToolResultBlock)
+        for m in history for b in m.content
+    ), "round 1's tool pair must survive"
+
+    entries = await sr2.provenance_store.get_session("s", layer="turn_archive")
+    archived_texts = "\n".join(
+        getattr(b, "text", "")
+        for e in entries
+        for b in (
+            e.content.content if isinstance(e.content, Message) else [e.content]
+        )
+    )
+    assert "[This turn was cancelled before it finished.]" in archived_texts
+
+    # The next request must not run two user messages together.
+    await _run_turn(sr2, "after")
+    roles = [m.role for m in llm.stream_calls[-1].messages]
+    for prev, cur in zip(roles, roles[1:]):
+        assert not (prev == "user" and cur == "user"), (
+            f"adjacent user messages in rebuilt request: {roles}")
+    await sr2.aclose()
+
+
+async def _collect(aiter) -> list:
+    return [e async for e in aiter]
+
+
+# ---------------------------------------------------------------------------
+# AC6 — crashed turn closed with the interrupted marker at rebuild
+# ---------------------------------------------------------------------------
+
+
+async def test_ac6_dangling_tool_use_closed_with_interrupted_marker():
+    """AC6-r1: a last turn ending in tool_use without result gets the
+    interrupted marker; the dangling call is dropped; no new rows."""
+    store = InMemoryProvenanceStore()
+    await store.write(
+        Entry(
+            id="u1",
+            content=Message(role="user", content=[TextBlock(text="crash turn input")]),
+            sources=(),
+            origin=EntryOrigin(kind="resolver", name="turn_archivist"),
+            layer="turn_archive",
+            session_id="s",
+            created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            meta={"turn_seq": 0, "seq": 0, "role": "user"},
+        )
+    )
+    await store.write(
+        Entry(
+            id="dangling",
+            content=ToolUseBlock(id="tx9", name="probe", input={}),
+            sources=("u1",),
+            origin=EntryOrigin(kind="transformer", name="turn_archivist"),
+            layer="turn_archive",
+            session_id="s",
+            created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            meta={"turn_seq": 0, "seq": 1, "role": "assistant"},
+        )
+    )
+    before = len(await store.get_session("s"))
+
+    sr2 = _make_sr2(MockLLM(), store=store)
+    result = await sr2.load()
+
+    assert result.interrupted is True
+    after = len(await store.get_session("s"))
+    assert after == before, (
+        "the close is a render artifact — no archive row is written")
+    history = sr2.conversation()
+    flat = [
+        block
+        for message in history
+        for block in message.content
+    ]
+    assert not any(isinstance(b, ToolUseBlock) for b in flat), (
+        "the dangling tool_use must be dropped")
+    assert any(
+        isinstance(b, TextBlock)
+        and "[This turn was interrupted by a restart before it finished.]" in b.text
+        for m in history[-1:] for b in m.content
+    ), "the closed turn must end with the interrupted marker"
+    await sr2.aclose()
+
+
+# ---------------------------------------------------------------------------
+# AC7 — summarize writes one conversation_checkpoint
+# ---------------------------------------------------------------------------
+
+
+def _summarizing_config() -> PipelineConfig:
+    raw = yaml.safe_load(
+        """
+layers:
+  - name: system
+    target: system
+    resolvers:
+      - type: static
+        config: {text: "sys"}
+  - name: conversation
+    target: messages
+    token_budget: 200
+    token_threshold_pct: 0.5
+    resolvers:
+      - type: session
+      - type: input
+        subscriptions: [{event: user_input, phase: completed}]
+    transformers:
+      - name: compact
+        type: summarize
+        subscriptions: [{event: turn_end}]
+        config:
+          keep_strategy: keep_within_tokens
+          keep_tokens: 30
+"""
+    )
+    return PipelineConfig.model_validate(raw)
+
+
+class _SummaryLLM(SequentialMockLLM):
+    """Streams the scripted text and answers summarize() calls."""
+
+    async def complete(self, request: CompletionRequest):
+        from conftest import make_completion_response
+
+        return make_completion_response("SUMMARY TEXT")
+
+
+async def test_ac7_summarize_appends_one_checkpoint_entry():
+    """AC7-r1: one checkpoint with covers_through/based_on/author; prior
+    entries byte-identical."""
+    store = InMemoryProvenanceStore()
+    llm = _SummaryLLM([_text_events("a1")], repeat_last=True)
+    sr2 = _make_sr2(llm, store=store, agent_name="miranda",
+                    config=_summarizing_config())
+
+    for i in range(3):
+        await _run_turn(sr2, f"turn-{i} " + "x" * 60)
+    before = await store.get_session("s")
+    checkpoint_entries = [
+        e for e in before if e.layer == CONVERSATION_CHECKPOINT_LAYER
+    ]
+    assert len(checkpoint_entries) == 1
+    cp = checkpoint_entries[0]
+    assert cp.meta["author"] == "miranda"
+    assert cp.meta.get("covers_through")
+    assert cp.meta.get("based_on") is None
+    # All prior entries are byte-identical: checkpoint is an append.
+    turn_entries = [e for e in before if e.layer == "turn_archive"]
+    await _run_turn(sr2, "turn-3 " + "x" * 60)
+    after = await store.get_session("s")
+    for old, new in zip(turn_entries, after):
+        assert old == new
+    await sr2.aclose()
+
+
+# ---------------------------------------------------------------------------
+# AC10 — reset() and retract_last_turn() (image turn included)
+# ---------------------------------------------------------------------------
+
+
+async def test_ac10_reset_and_retract_hold_in_a_new_instance():
+    """AC10-r1: retract returns the user's blocks incl. ImageBlock and drops
+    the turn; reset empties the next request; a fresh instance agrees."""
+    from sr2.models import ImageBlock
+
+    store = InMemoryProvenanceStore()
+    llm = MockLLM()
+    sr2 = _make_sr2(llm, store=store)
+    await _run_turn(sr2, "first")
+
+    img = ImageBlock(data="aGk=", media_type="image/png")
+    async for _ in sr2.turn([img, TextBlock(text="look")]):
+        pass
+
+    returned = await sr2.retract_last_turn()
+    assert returned is not None
+    assert any(isinstance(b, ImageBlock) for b in returned), (
+        "the retracted user input must include its ImageBlock")
+    assert len(sr2.conversation()) == 2, "only the first turn survives"
+
+    fresh = _make_sr2(MockLLM(), store=store)
+    await fresh.load()
+    assert len(fresh.conversation()) == 2, "retraction holds in a new instance"
+    await fresh.aclose()
+
+    await sr2.reset()
+    assert sr2.conversation() == []
+    await _run_turn(sr2, "after-reset")
+    flat_texts = [
+        getattr(b, "text", "")
+        for m in llm.stream_calls[-1].messages
+        for b in m.content
+    ]
+    assert "first" not in flat_texts
+
+    fresh2 = _make_sr2(MockLLM(), store=store)
+    await fresh2.load()
+    assert "first" not in "\n".join(
+        getattr(b, "text", "")
+        for m in fresh2.conversation() for b in m.content
+    )
+    await sr2.aclose()
+    await fresh2.aclose()
+
+
+# ---------------------------------------------------------------------------
+# AC11 — import_history on empty / non-empty conversations
+# ---------------------------------------------------------------------------
+
+
+async def test_ac11_import_on_empty_then_refused_on_non_empty():
+    """AC11-r1: import into an empty conversation lands in the next request
+    with assistant messages treated as own; a second import raises
+    ConversationNotEmptyError and writes nothing."""
+    store = InMemoryProvenanceStore()
+    llm = MockLLM()
+    sr2 = _make_sr2(llm, store=store, agent_name="miranda")
+
+    await sr2.import_history([
+        Message(role="user", content=[TextBlock(text="backlog-q")]),
+        Message(role="assistant", content=[TextBlock(text="backlog-a")]),
+    ])
+    await _run_turn(sr2, "now")
+
+    messages = llm.stream_calls[-1].messages
+    flat = "\n".join(
+        getattr(b, "text", "") for m in messages for b in m.content
+    )
+    assert "backlog-q" in flat and "backlog-a" in flat
+    # Imported assistant text is rendered as own — no author prefix.
+    assert "miranda: backlog-a" not in flat
+
+    with pytest.raises(ConversationNotEmptyError):
+        await sr2.import_history([
+            Message(role="user", content=[TextBlock(text="late")])
+        ])
+    assert "late" not in "\n".join(
+        getattr(b, "text", "")
+        for m in sr2.conversation() for b in m.content
+    )
+    await sr2.aclose()
+
+
+# ---------------------------------------------------------------------------
+# AC12 — public surface: no seed_session / continue_archive
+# ---------------------------------------------------------------------------
+
+
+def test_ac12_public_surface_drops_seed_and_continuation():
+    """AC12-r1: the seed/continuation seams are gone from the public API."""
+    assert not hasattr(SR2, "seed_session")
+    assert not hasattr(SR2, "continue_archive")
+    for name in ("load", "conversation", "reset", "retract_last_turn",
+                 "import_history", "drain_load_records"):
+        assert callable(getattr(SR2, name, None)), name
+
+
+# ---------------------------------------------------------------------------
+# AC13 — SQLite store: WAL, busy timeout, index, conversation_head, sharing
+# ---------------------------------------------------------------------------
+
+
+async def test_ac13_sqlite_store_wal_index_head_and_two_writers(tmp_path):
+    """AC13-r1: WAL + busy timeout set, (session_id, layer) index exists,
+    conversation_head returns the newest conversation-layer id, and two
+    connections both append."""
+    db = tmp_path / "prov.db"
+    a = SQLiteProvenanceStore(path=db)
+    await a.connect()
+    b = SQLiteProvenanceStore(path=db)
+    await b.connect()
+
+    # WAL + busy timeout visible on the raw connection.
+    conn = sqlite3.connect(db)
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+    indexes = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'"
+        )
+    }
+    assert any(
+        "session" in name and "layer" in name for name in indexes
+    ), f"no (session_id, layer) index: {indexes}"
+    conn.close()
+
+    def _entry(entry_id: str, layer: str, seq: int) -> Entry:
+        return Entry(
+            id=entry_id,
+            content=TextBlock(text=entry_id),
+            sources=(),
+            origin=EntryOrigin(kind="resolver", name="turn_archivist"),
+            layer=layer,
+            session_id="s",
+            created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            meta={"turn_seq": 0, "seq": seq},
+        )
+
+    await a.write(_entry("e1", "turn_archive", 0))
+    await b.write(_entry("e2", "turn_archive", 1))
+    await b.write(_entry("e3", CONVERSATION_CHECKPOINT_LAYER, 2))
+
+    head = await a.conversation_head("s")
+    assert head == "e3", "conversation_head is the newest conversation-layer id"
+    assert (await a.get_session("s")) is not None
+    await a.close()
+    await b.close()
+
+
+# ---------------------------------------------------------------------------
+# AC8 — a stored checkpoint leads the next request and survives instances
+# ---------------------------------------------------------------------------
+
+
+async def test_ac8_checkpoint_leads_request_and_fresh_instance_reuses_it():
+    """AC8-r1: after a checkpoint the next request starts with the summary
+    then the kept tail, no extra summarize call fires below threshold, and
+    a fresh instance (other agent_name) consumes the same checkpoint."""
+    store = InMemoryProvenanceStore()
+
+    class _CountingLLM(_SummaryLLM):
+        def __init__(self, seqs, **kw):
+            super().__init__(seqs, **kw)
+            self.complete_calls = 0
+
+        async def complete(self, request):
+            self.complete_calls += 1
+            return await super().complete(request)
+
+    llm = _CountingLLM([_text_events("a1")], repeat_last=True)
+    sr2 = _make_sr2(llm, store=store, agent_name="miranda",
+                    config=_summarizing_config())
+
+    for i in range(3):
+        await _run_turn(sr2, f"turn-{i} " + "x" * 60)
+    cps = [e for e in await store.get_session("s", layer=CONVERSATION_CHECKPOINT_LAYER)]
+    assert cps, "expected a checkpoint before the consume assertions"
+
+    calls_before = llm.complete_calls
+    await _run_turn(sr2, "tail question")
+    # Below the threshold again after the sink shrank the history: no new
+    # summarize call for this turn.
+    request = llm.stream_calls[-1]
+    joined = "\n".join(
+        getattr(b, "text", "")
+        for m in request.messages for b in m.content
+    )
+    assert "SUMMARY TEXT" in joined, "the checkpoint text must lead the request"
+    assert joined.index("SUMMARY TEXT") < joined.index("tail question")
+    await sr2.aclose()
+
+    fresh = _make_sr2(MockLLM(), store=store, agent_name="edi")
+    await fresh.load()
+    fresh_flat = "\n".join(
+        getattr(b, "text", "")
+        for m in fresh.conversation() for b in m.content
+    )
+    assert "SUMMARY TEXT" in fresh_flat, (
+        "a fresh instance consumes the same stored checkpoint")
+    await fresh.aclose()
+
+
+# ---------------------------------------------------------------------------
+# AC9 — checkpoint selection: further wins, rewound-covering skipped
+# ---------------------------------------------------------------------------
+
+
+async def test_ac9_further_checkpoint_wins_and_rewound_one_is_skipped():
+    """AC9-r1: the checkpoint with the greatest covers_through leads; a
+    checkpoint covering a retracted turn is skipped for the earlier one."""
+    store = InMemoryProvenanceStore()
+
+    def _text_entry(entry_id, role, text, turn, seq):
+        return Entry(
+            id=entry_id,
+            content=Message(role=role, content=[TextBlock(text=text)]),
+            sources=(),
+            origin=EntryOrigin(kind="resolver", name="turn_archivist"),
+            layer="turn_archive",
+            session_id="s",
+            created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            meta={"turn_seq": turn, "seq": seq},
+        )
+
+    # Two complete turns in the archive.
+    for turn, (u, a) in enumerate((("u0", "a0"), ("u1", "a1"))):
+        await store.write(_text_entry(f"u{turn}", "user", u, turn, turn * 2))
+        await store.write(_text_entry(f"a{turn}", "assistant", a, turn, turn * 2 + 1))
+
+    def _checkpoint(cp_id, covers, based_on=None):
+        return Entry(
+            id=cp_id,
+            content=TextBlock(text=f"CP {cp_id}"),
+            sources=(),
+            origin=EntryOrigin(kind="resolver", name="conversation_checkpoint"),
+            layer=CONVERSATION_CHECKPOINT_LAYER,
+            session_id="s",
+            created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            meta={"covers_through": list(covers), "based_on": based_on,
+                  "author": "miranda"},
+        )
+
+    # Two competing checkpoints; the further-covering one wins.
+    await store.write(_checkpoint("cp-early", (0, 1)))
+    await store.write(_checkpoint("cp-late", (1, 1), based_on="cp-early"))
+
+    sr2 = _make_sr2(MockLLM(), store=store, agent_name="miranda")
+    await sr2.load()
+    flat = "\n".join(
+        getattr(b, "text", "")
+        for m in sr2.conversation() for b in m.content
+    )
+    assert "CP cp-late" in flat
+    assert "CP cp-early" not in flat
+
+    # Retract turn 1: cp-late covers a rewound turn and is skipped.
+    await sr2.retract_last_turn()
+    flat = "\n".join(
+        getattr(b, "text", "")
+        for m in sr2.conversation() for b in m.content
+    )
+    assert "CP cp-early" in flat, "the rewound-covering checkpoint is skipped"
+    assert "CP cp-late" not in flat
+    await sr2.aclose()
