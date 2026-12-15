@@ -1006,6 +1006,7 @@ other key fails config load with an error naming the offending key.
 
 The payload is Claude-compatible:
 `{"session_id": "<frame_id>", "hook_event_name": "<Event>", "interface": "<interface name or null>"}`.
+`UserPromptSubmit` additionally carries `"input": <the turn's input text>`.
 `Stop` additionally carries `"background_tasks": []` (shape-only until real
 background tasks exist) and `"last_assistant_message": <final assistant text
 or null>`.
