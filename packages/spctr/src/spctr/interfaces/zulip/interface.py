@@ -1454,6 +1454,8 @@ class ZulipInterface:
         """
         session = self._agent.create_session(frame_id)
         loaded = await session.restore_history()
+        if loaded.failed:
+            return session, set()
         # spctr-47 (FR 15): the cold-topic trigger is "the conversation has
         # no entries and the load did not fail". A reset topic still has a
         # conversation head — its turns are rewound, so it renders no
@@ -1462,7 +1464,7 @@ class ZulipInterface:
         head = (
             await store.conversation_head(frame_id) if store is not None else None
         )
-        if loaded.failed or head is not None:
+        if head is not None:
             return session, set()
         # A cold topic is read ONCE (FR 37): the fetch bounded to the
         # topic's newest ``history_restore_limit`` messages answers both

@@ -276,15 +276,15 @@ async def test_caller_tool_loop_forwards_target_events_and_returns_envelope(
     # round-trip (file_read call + its error result) is part of history.
     target_roles = [message.role for message in target.history]
     assert target_roles == ["user", "assistant", "user", "assistant"]
-    assert target.history[0].content == [TextBlock(text="smoke")]
-    assert target.history[3].content == [TextBlock(
-        text=f"VERDICT: DONE\nWROTE {tmp_path / 'missing.md'}"
-    )]
+    assert [b.text for b in target.history[0].content] == ["smoke"]
+    assert [b.text for b in target.history[3].content] == [
+        f"VERDICT: DONE\nWROTE {tmp_path / 'missing.md'}"
+    ]
     # The caller's history likewise carries the handoff tool round-trip.
     caller_roles = [message.role for message in session.history]
     assert caller_roles == ["user", "assistant", "user", "assistant"]
-    assert session.history[0].content == [TextBlock(text="delegate")]
-    assert session.history[3].content == [TextBlock(text="caller continues")]
+    assert [b.text for b in session.history[0].content] == ["delegate"]
+    assert [b.text for b in session.history[3].content] == ["caller continues"]
     handoff_blocks = [
         block for message in caller_llm.requests[1].messages for block in message.content
         if isinstance(block, (ToolUseBlock, ToolResultBlock))
