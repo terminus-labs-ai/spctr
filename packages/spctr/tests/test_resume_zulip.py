@@ -186,7 +186,14 @@ async def test_disabled_resume_has_no_history_or_notice(monkeypatch, tmp_path):
         await b.aclose()
 
 
-async def test_facade_and_pipeline_rebuild_continue_archive(monkeypatch, tmp_path):
+async def test_new_session_resets_and_pipeline_rebuild_reloads(monkeypatch, tmp_path):
+    """spctr-47: same-identity new_session rewinds; a bare SR2 rebuild reloads.
+
+    new_session() under the same frame id defers a reset: the next turn
+    starts fresh and does NOT replay the prior archive. A pipeline rebuild
+    (rebuild_sr2 without a new session) is different — SR2.load() seats the
+    stored archive back into context, so the transcript survives the swap.
+    """
     agent, _, llm = await start(monkeypatch, tmp_path / "provenance.db")
     try:
         await agent.handle_user_message("facade-first")
@@ -195,14 +202,17 @@ async def test_facade_and_pipeline_rebuild_continue_archive(monkeypatch, tmp_pat
         agent._session.apply_config(agent.config, rebuild_sr2=True)
         await agent.handle_user_message("pipeline-rebuilt")
         entries = await agent._runtime._provenance_store.get_session(agent.session_id, layer="turn_archive")
-        # seq is the monotonic append-order key — facade and pipeline
-        # rebuilds continue the archive's numbering, not per-turn restarts.
+        # seq is the monotonic append-order key — the archive keeps one
+        # numbering across the reset and the pipeline rebuild.
         assert sorted((entry.meta["turn_seq"], entry.meta["seq"]) for entry in entries) == [
             (0, 0), (0, 1), (1, 2), (1, 3), (2, 4), (2, 5)]
-        # spctr-47: a rebuilt Session/SR2 loads the frame's archive — the
-        # second turn's request carries turn 0 plus its own input.
-        assert texts(llm.requests[1].messages) == [
-            "facade-first", "answer-1", "facade-rebuilt"
+        # new_session under the same identity rewound the archive: the
+        # rebuilt Session's first turn compiles only its own input.
+        assert texts(llm.requests[1].messages) == ["facade-rebuilt"]
+        # The pipeline rebuild reloads the store: turn 1's exchange rides
+        # into context for turn 2.
+        assert texts(llm.requests[2].messages) == [
+            "facade-rebuilt", "answer-2", "pipeline-rebuilt"
         ]
     finally:
         await agent.aclose()

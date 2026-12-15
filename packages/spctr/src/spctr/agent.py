@@ -303,6 +303,9 @@ class Agent:
         """
         frame_id = session_id or f"{self._config.agent.name}-default"
         self._replace_session(frame_id)
+        # spctr-47: SR2 owns history — a new session under the same identity
+        # must rewind the old archive or the next turn loads it right back.
+        self._session.defer_reset()
 
     def _replace_session(self, frame_id: str) -> None:
         """Swap in a fresh Session, carrying over the tracer and any run context.

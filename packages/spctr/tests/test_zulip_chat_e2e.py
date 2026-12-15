@@ -395,19 +395,20 @@ def test_chat_routing_and_filters(tmp_path):
                 f"{kind} marker leaked into a no-area turn")
 
         # Session identity from the public session-log seam: every actual
-        # ``session.start`` envelope's session_id carries the agent, the exact
-        # resolved server origin and the channel; each topic owns exactly one
-        # distinct identity carrying its exact topic, and an ignored trigger
-        # never gained an identity.  All of it is envelope content — the file
-        # name only discovers the records.
+        # ``session.start`` envelope's session_id is the agent-agnostic zulip
+        # frame id ``zulip:{origin}#{channel}#{topic}`` (spctr-47) — it carries
+        # the exact resolved server origin and the channel; each topic owns
+        # exactly one distinct identity carrying its exact topic, and an
+        # ignored trigger never gained an identity.  All of it is envelope
+        # content — the file name only discovers the records.
         envelopes = run.session_start_envelopes()
         assert envelopes, (
             "no session.start envelope found — no runtime Session identity to "
             f"assert (dir={run.session_log_dir})")
         for _name, envelope in envelopes:
             sid = str(envelope.get("session_id"))
-            assert "miranda" in sid, (
-                f"runtime Session identity lacks the agent: id={sid!r}")
+            assert sid.startswith("zulip:"), (
+                f"runtime Session identity lacks the zulip scheme: id={sid!r}")
             assert run.zulip.base_url in sid, (
                 f"runtime Session identity lacks the exact resolved server "
                 f"origin {run.zulip.base_url!r}: id={sid!r}")
@@ -1312,6 +1313,10 @@ async def test_own_account_classifier_at_probe_seam_ac16e(tmp_path, monkeypatch)
         class _Session:
             def __init__(self) -> None:
                 self.history = []
+                self.sr2 = SimpleNamespace(import_history=self._import_history)
+
+            async def _import_history(self, history):
+                self.history.extend(history)
 
             async def restore_history(self):
                 from sr2 import LoadResult

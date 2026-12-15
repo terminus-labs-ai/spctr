@@ -24,6 +24,11 @@ from sr2.protocols.llm import CompletionRequest, CompletionResponse, StreamEvent
 from spctr.config import AgentConfig, ModelConfig, SpctrConfig
 from spctr.core import TurnResult
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sr2_turn_double import attach  # noqa: E402
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -58,15 +63,8 @@ def _stream_events(*events: StreamEvent):
 def _mock_sr2(turn_events: list[StreamEvent] | None = None) -> MagicMock:
     """Return a mock SR2 instance whose turn() yields given events."""
     events = turn_events or [StreamEvent(type="text", text="Hello!"), StreamEvent(type="end")]
-    sr2 = MagicMock()
-    sr2.continue_archive = AsyncMock()
-    sr2.seed_session = MagicMock()
-
-    async def _stream_gen(user_input):
-        for ev in events:
-            yield ev
-    sr2.turn = _stream_gen
-
+    sr2 = attach(MagicMock())
+    sr2.turn = sr2._round(events)
     return sr2
 
 
@@ -192,23 +190,19 @@ class TestHandleUserMessageHappyPath:
         assert result.tool_calls_executed == 0
 
     @pytest.mark.asyncio
-    async def test_seed_session_called_each_round(self):
+    async def test_history_grows_through_sr2_each_round(self):
         from spctr.agent import Agent
-        mock_sr2 = MagicMock()
-        mock_sr2.continue_archive = AsyncMock()
-        mock_sr2.seed_session = MagicMock()
+        mock_sr2 = attach(MagicMock())
         events = [StreamEvent(type="text", text="Hi"), StreamEvent(type="end")]
 
-        async def _turn(user_input):
-            for ev in events:
-                yield ev
-        mock_sr2.turn = _turn
+        mock_sr2.turn = mock_sr2._round(events)
 
         with patch("spctr.session.SR2", return_value=mock_sr2):
             agent = Agent(config=_make_config(), session_id="s")
 
         await agent.handle_user_message("Hello")
-        mock_sr2.seed_session.assert_called_once()
+        # The SR2 double mirrors resolver capture: user + assistant per turn.
+        assert [m.role for m in agent.history] == ["user", "assistant"]
 
     @pytest.mark.asyncio
     async def test_history_has_user_and_assistant_messages(self):
@@ -252,14 +246,9 @@ class TestHandleUserMessageToolRoundTrip:
             StreamEvent(type="end"),
         ]
 
-        mock_sr2 = MagicMock()
-        mock_sr2.continue_archive = AsyncMock()
-        mock_sr2.seed_session = MagicMock()
+        mock_sr2 = attach(MagicMock())
 
-        async def _turn(user_input):
-            for ev in events:
-                yield ev
-        mock_sr2.turn = _turn
+        mock_sr2.turn = mock_sr2._round(events)
 
         with patch("spctr.session.SR2", return_value=mock_sr2):
             agent = Agent(config=_make_config(), session_id="s")
@@ -287,24 +276,20 @@ class TestHandleUserMessageToolRoundTrip:
             StreamEvent(type="end"),
         ]
 
-        mock_sr2 = MagicMock()
-        mock_sr2.continue_archive = AsyncMock()
-        mock_sr2.seed_session = MagicMock()
+        mock_sr2 = attach(MagicMock())
 
-        async def _turn(user_input):
-            for ev in events:
-                yield ev
-        mock_sr2.turn = _turn
+        mock_sr2.turn = mock_sr2._round(events)
 
         with patch("spctr.session.SR2", return_value=mock_sr2):
             agent = Agent(config=_make_config())
 
         await agent.handle_user_message("Echo hi")
 
-        # history: user → assistant (SR2 handled tool loop internally, agent sees final text)
-        assert len(agent.history) == 2
-        assert agent.history[0].role == "user"
-        assert agent.history[1].role == "assistant"
+        # SR2 owns the transcript verbatim: user, assistant tool_use,
+        # user tool_result, final assistant text.
+        assert [m.role for m in agent.history] == [
+            "user", "assistant", "user", "assistant"]
+        assert agent.history[0].content == [TextBlock(text="Echo hi")]
 
 
 # ---------------------------------------------------------------------------
@@ -331,14 +316,9 @@ class TestToolErrorRecovery:
             StreamEvent(type="end"),
         ]
 
-        mock_sr2 = MagicMock()
-        mock_sr2.continue_archive = AsyncMock()
-        mock_sr2.seed_session = MagicMock()
+        mock_sr2 = attach(MagicMock())
 
-        async def _turn(user_input):
-            for ev in events:
-                yield ev
-        mock_sr2.turn = _turn
+        mock_sr2.turn = mock_sr2._round(events)
 
         with patch("spctr.session.SR2", return_value=mock_sr2):
             agent = Agent(config=_make_config())
@@ -365,14 +345,9 @@ class TestToolErrorRecovery:
             StreamEvent(type="end"),
         ]
 
-        mock_sr2 = MagicMock()
-        mock_sr2.continue_archive = AsyncMock()
-        mock_sr2.seed_session = MagicMock()
+        mock_sr2 = attach(MagicMock())
 
-        async def _turn(user_input):
-            for ev in events:
-                yield ev
-        mock_sr2.turn = _turn
+        mock_sr2.turn = mock_sr2._round(events)
 
         with patch("spctr.session.SR2", return_value=mock_sr2):
             agent = Agent(config=_make_config())
@@ -415,14 +390,9 @@ class TestMaxToolRounds:
             StreamEvent(type="end"),
         ]
 
-        mock_sr2 = MagicMock()
-        mock_sr2.continue_archive = AsyncMock()
-        mock_sr2.seed_session = MagicMock()
+        mock_sr2 = attach(MagicMock())
 
-        async def _turn(user_input):
-            for ev in events:
-                yield ev
-        mock_sr2.turn = _turn
+        mock_sr2.turn = mock_sr2._round(events)
 
         with patch("spctr.session.SR2", return_value=mock_sr2):
             agent = Agent(config=_make_config())
@@ -460,14 +430,9 @@ class TestMaxToolRounds:
             StreamEvent(type="end"),
         ]
 
-        mock_sr2 = MagicMock()
-        mock_sr2.continue_archive = AsyncMock()
-        mock_sr2.seed_session = MagicMock()
+        mock_sr2 = attach(MagicMock())
 
-        async def _turn(user_input):
-            for ev in events:
-                yield ev
-        mock_sr2.turn = _turn
+        mock_sr2.turn = mock_sr2._round(events)
 
         with patch("spctr.session.SR2", return_value=mock_sr2):
             agent = Agent(config=_make_config())
@@ -486,15 +451,21 @@ class TestNewSession:
     async def test_new_session_resets_history(self):
         from spctr.agent import Agent
         mock_sr2 = _mock_sr2()
+        # new_session() replaces the Session, so SR2 must stay patched for
+        # the second construction too.
         with patch("spctr.session.SR2", return_value=mock_sr2):
             agent = Agent(config=_make_config())
 
-        await agent.handle_user_message("Hello")
-        assert len(agent.history) > 0
+            await agent.handle_user_message("Hello")
+            assert len(agent.history) > 0
 
-        agent.new_session("fresh")
-        assert agent.history == []
-        assert agent.session_id == "fresh"
+            agent.new_session("fresh")
+            assert agent.session_id == "fresh"
+
+            # The reset lands on the next turn (deferred so SR2 can re-load).
+            await agent.handle_user_message("New")
+            assert [m.role for m in agent.history] == ["user", "assistant"]
+            assert agent.history[0].content == [TextBlock(text="New")]
 
 
 # ---------------------------------------------------------------------------

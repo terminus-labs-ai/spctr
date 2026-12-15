@@ -731,7 +731,9 @@ class ZulipCliRun:
         return {
             name: str(envelope.get("session_id"))
             for name, envelope in self.session_start_envelopes()
+            # spctr-47: zulip frame ids no longer embed the agent name.
             if agent in str(envelope.get("session_id"))
+            or str(envelope.get("session_id")).startswith("zulip:")
         }
 
     def assert_topic_identity(self, agent: str, port: int, channel: int,
@@ -742,7 +744,9 @@ class ZulipCliRun:
         and URL-escaped exact topic. The caller passes the original topic;
         encoding is performed here. File names only locate the JSONL record.
         """
-        expected = (f"zulip:{agent}:http://127.0.0.1:{port}#{channel}#"
+        # spctr-47: topic frame ids are agent-agnostic —
+        # zulip:{origin}#{channel}#{escaped_topic}.
+        expected = (f"zulip:http://127.0.0.1:{port}#{channel}#"
                     f"{urllib.parse.quote(topic, safe='')}")
         matches = [(str(e.get("session_id")), name)
                    for name, e in self.session_start_envelopes()

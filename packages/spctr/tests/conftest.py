@@ -107,6 +107,13 @@ def _make_mock_agent(
     agent.stream_message = MagicMock(side_effect=_stream_factory)
     # Attach call_log so tests can inspect what was dispatched
     agent._stream_call_log = call_log
+
+    # spctr-47: /load imports the transcript through SR2; the double keeps
+    # the observable effect — history grows by the imported messages.
+    async def _import_history(messages):
+        agent.history.extend(messages)
+
+    agent.import_history = AsyncMock(side_effect=_import_history)
     return agent
 
 

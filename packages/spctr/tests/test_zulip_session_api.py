@@ -550,11 +550,10 @@ class TestCreatedSessionTurnBehavior:
 
         assert result.text == "wrapped"
         assert result.tool_calls_executed == 1
-        # spctr keeps the authoritative transcript: the user turn plus the
-        # final assistant reply. The tool round-trip is proven through the
-        # compiled request, not the history list.
+        # spctr-47: SR2 owns the transcript verbatim — the tool round-trip
+        # appears in history (assistant tool_use, user tool_result).
         roles = [m.role for m in session.history]
-        assert roles == ["user", "assistant"]
+        assert roles == ["user", "assistant", "user", "assistant"]
         # The shared-registry tool actually ran, and its output reached the
         # session's compiled context for the follow-up model call.
         assert any(

@@ -111,6 +111,7 @@ class Session:
         self._resume_result: LoadResult | None = None
         self._restore_failed_notice: str | None = None
         self._restore_notice_shown = False
+        self._reset_pending = False
 
         # Kept so the SR2 can be rebuilt when a config reload changes the
         # pipeline. Everything here is either shared process-wide (stores, the
@@ -254,6 +255,16 @@ class Session:
                 self._resume_result = await self.sr2.load()
                 self._park_restore_notice(self._resume_result)
             return self._resume_result
+
+    def defer_reset(self) -> None:
+        """Rewind this frame's archive on the next turn (spctr-47, FR 8).
+
+        ``Agent.new_session`` keeps the facade's contract — fresh history
+        under the same identity — without making a synchronous call await
+        the store write. The rewind lands on the first turn of the new
+        Session, before any load, so the old conversation never surfaces.
+        """
+        self._reset_pending = True
 
     def _park_restore_notice(self, result: LoadResult) -> None:
         """Park the one-shot restore-failed notice for the next reply (once)."""
@@ -600,11 +611,20 @@ class Session:
         """Stream agent events for a user message, serialized by _lock."""
         async with self._lock:
             self._refresh_sr2_if_stale()
-            # spctr-47: run the freshness check here so a failed load can
-            # lead the reply with the restore notice; SR2's turn repeats
-            # the same head check (no-op when nothing changed).
-            loaded = await self.sr2.load()
-            self._park_restore_notice(loaded)
+            if self._reset_pending:
+                # spctr-47: new_session() rewinds the frame's archive on the
+                # first turn — the session_rewind entry persists the reset so
+                # a later load never brings the old turns back.
+                self._reset_pending = False
+                loaded = None
+                await self.sr2.reset()
+            else:
+                # spctr-47: run the freshness check here so a failed load can
+                # lead the reply with the restore notice; SR2's turn repeats
+                # the same head check (no-op when nothing changed).
+                loaded = await self.sr2.load()
+            if loaded is not None:
+                self._park_restore_notice(loaded)
             for record in self.sr2.drain_load_records():
                 self._log_event("session.rebuild", record)
             if self._restore_failed_notice is not None:

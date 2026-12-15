@@ -1285,7 +1285,7 @@ def test_r20_baseline_compiles_full_history_after_n_turns_and_product_untouched(
             await _one_turn(prior_user_texts[i])
             transcript.append(_msg("user", [TextBlock(text=prior_user_texts[i])]))
             transcript.append(_msg("assistant", [TextBlock(text=assistant_text)]))
-            sr2.seed_session([m.model_copy() for m in transcript])
+            await sr2.import_history([m.model_copy() for m in transcript])
         await _one_turn(probe)
 
     # The runner's module loop drives the product pipeline (the same loop

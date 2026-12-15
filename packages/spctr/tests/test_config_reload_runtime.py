@@ -26,6 +26,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sr2_turn_double import attach  # noqa: E402
+
 from spctr.config import (
     AgentConfig,
     McpServerConfig,
@@ -256,7 +260,6 @@ class TestLiveLLM:
     @pytest.mark.asyncio
     async def test_stream_delegates_to_the_current_target(self):
         from sr2.protocols.llm import CompletionRequest, StreamEvent
-
         async def _first(_request):
             yield StreamEvent(type="text", text="from-old")
 
@@ -452,15 +455,9 @@ class TestSessionConfigAdoption:
 
         runtime.apply_config(_make_config(system_text="new"))
 
-        rebuilt = MagicMock()
-        rebuilt.continue_archive = AsyncMock()
-        rebuilt.seed_session = MagicMock()
-
-        async def _turn(user_input):
-            from sr2.protocols.llm import StreamEvent
-            yield StreamEvent(type="text", text="hi")
-
-        rebuilt.turn = _turn
+        from sr2.protocols.llm import StreamEvent
+        rebuilt = attach(MagicMock())
+        rebuilt.turn = rebuilt._round([StreamEvent(type="text", text="hi")])
 
         with patch.object(session, "_build_sr2", return_value=rebuilt) as build:
             [ev async for ev in session.stream_message("hello")]
@@ -476,15 +473,9 @@ class TestSessionConfigAdoption:
         session = runtime.new_session(frame_id="f1")
 
         def _fake_sr2():
-            sr2 = MagicMock()
-            sr2.continue_archive = AsyncMock()
-            sr2.seed_session = MagicMock()
-
-            async def _turn(user_input):
-                from sr2.protocols.llm import StreamEvent
-                yield StreamEvent(type="text", text="ok")
-
-            sr2.turn = _turn
+            from sr2.protocols.llm import StreamEvent
+            sr2 = attach(MagicMock())
+            sr2.turn = sr2._round([StreamEvent(type="text", text="ok")])
             return sr2
 
         session.sr2 = _fake_sr2()
@@ -492,11 +483,22 @@ class TestSessionConfigAdoption:
         assert len(session.history) == 2
 
         runtime.apply_config(_make_config(system_text="new"))
-        with patch.object(session, "_build_sr2", side_effect=lambda: _fake_sr2()):
+        rebuilt = _fake_sr2()
+        # spctr-47: a rebuilt SR2 restores history from the store through
+        # load() — emulate that by seating the prior transcript on load.
+        prior = list(session.history)
+
+        async def _restore():
+            from sr2 import LoadResult
+            rebuilt._history.extend(m.model_copy() for m in prior)
+            return LoadResult(len(prior), interrupted=False, failed=False)
+
+        rebuilt.load.side_effect = _restore
+        with patch.object(session, "_build_sr2", return_value=rebuilt):
             [ev async for ev in session.stream_message("second")]
 
-        # spctr owns history and re-seeds SR2 each turn, so a rebuilt SR2
-        # must not cost the conversation its transcript.
+        assert session.sr2 is rebuilt
+        rebuilt.load.assert_awaited()
         assert len(session.history) == 4
         assert session.history[0].content[0].text == "first"
 

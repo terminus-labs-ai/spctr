@@ -204,7 +204,7 @@ async def _closed_episode(tmp_path: Path, *, tracer_factory=None):
         tracer=tracer,
         session_id=session_id,
     )
-    await runtime.continue_archive()
+    await runtime.load()
     for seq in range(1, 5):
         await _drain(runtime, f"topic A turn {seq}")
         await runtime.aclose()
