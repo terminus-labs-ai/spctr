@@ -45,9 +45,9 @@ Grounding rules honored here:
     names, and the writing component's location are the implementer's
     choice. Only the read-back sequence, payload equality, durability, and
     ordering are asserted.
-  - ``read_turn_archive`` does not exist yet: module attribute access keeps
-    collection green and makes every test fail with a clean AttributeError
-    (the expected red) until C implements it.
+  - ``read_turn_archive`` is resolved through module attribute access, so
+    the helper stays green once implemented and a missing helper fails
+    per-test instead of breaking collection.
 """
 
 from __future__ import annotations
@@ -237,23 +237,32 @@ def _guard(**overrides: Any):
 class RecordingExecutor:
     """Async executor returning scripted contents per tool_use id.
 
-    The archived TOOL_RESULT must equal exactly the tool-result block *as SR2
-    saw it*. ``returned`` keeps the objects this executor handed back, but
-    they are not the SR2-visible payload: ``_stamp_block`` stamps
-    ``meta["frame"]`` on them and ``_RepeatGuard.observe`` may replace
-    ``content`` with the repeat note, both in place (sr2-122/123). Drivers
-    that assert payload content therefore compare against the block carried
-    on the ``tool_result_received`` StreamEvent (see ``_visible_results``);
-    the raw returns stay here only to prove the executor actually ran.
+    The archived TOOL_RESULT must equal exactly the tool-result payload *as
+    SR2 received it*. ``pristine`` keeps a fresh block rebuilt from the
+    scripted content for every call — the value as received, never the
+    object handed to SR2 — and the drivers that assert archived payload
+    content compare against it. ``returned`` holds the live objects the
+    guard (sr2-122) and tripwire (spc-1062) mutate in place, so it proves
+    the executor ran and backs the guard-off rows where pristine ==
+    returned.
     """
 
     def __init__(self, contents: dict[str, str]) -> None:
         self._contents = contents
         self.returned: list[ToolResultBlock] = []
+        self.pristine: list[ToolResultBlock] = []
 
     async def __call__(self, block: ToolUseBlock) -> ToolResultBlock:
         result = ToolResultBlock(tool_use_id=block.id, content=self._contents[block.id])
         self.returned.append(result)
+        # A separate block from ``result``: the recorded value must not share
+        # the object SR2 is handed, or the fixture would reintroduce the
+        # aliasing defect the production snapshot rejects. No ``meta`` copy —
+        # RecordingExecutor has no frame to model (``_stamp_block`` is a no-op
+        # without an active-frame provider).
+        self.pristine.append(
+            ToolResultBlock(tool_use_id=block.id, content=self._contents[block.id])
+        )
         return result
 
 
@@ -645,7 +654,7 @@ class TestAC2R7ControlEventsNotArchived:
             f"against 3 received results"
         )
         for call_id, archived, returned in zip(
-            ("c1", "c2", "c3"), results, executor.returned, strict=True
+            ("c1", "c2", "c3"), results, executor.pristine, strict=True
         ):
             assert _content_equal(archived, returned), (
                 f"TOOL_RESULT for {call_id}: archived {archived!r} does not "
@@ -785,7 +794,7 @@ class TestAC2R7RecvNotePath:
             f"each executed call archives one result; got {len(results)}"
         )
         for call_id, archived, returned in zip(
-            ("n1", "n2", "n3", "n4"), results, executor.returned, strict=True
+            ("n1", "n2", "n3", "n4"), results, executor.pristine, strict=True
         ):
             assert _content_equal(archived, returned), (
                 f"TOOL_RESULT for {call_id}: archived {archived!r} does not "
@@ -883,7 +892,7 @@ class TestTWReceivedPayloadArchived:
         )
         # The triggering call's archived entry holds the received
         # (pre-note) content — the executor's returned payload, verbatim.
-        received_by_id = {r.tool_use_id: r for r in executor.returned}
+        received_by_id = {r.tool_use_id: r for r in executor.pristine}
         _assert_payload_equal(
             by_id[noted_id], received_by_id[noted_id], where="noted TOOL_RESULT"
         )
