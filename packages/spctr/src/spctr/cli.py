@@ -593,92 +593,6 @@ async def run_async(argv: list[str] | None = None) -> None:
     logger.info("SR2 spctr shutdown")
 
 
-def _parse_migrate_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        prog="spctr migrate-conversations",
-        description=(
-            "spctr-47 (FR 19): copy each per-agent Zulip archive session to "
-            "the shared agent-agnostic frame id so existing topics keep "
-            "their history. Idempotent; safe to re-run."
-        ),
-    )
-    parser.add_argument(
-        "config",
-        nargs="?",
-        help="Agent/tier-4 config file used to resolve the provenance DB path",
-    )
-    parser.add_argument(
-        "--db",
-        dest="db_path",
-        default=None,
-        help="Provenance SQLite path (overrides config resolution)",
-    )
-    parser.add_argument(
-        "--agent",
-        dest="agents",
-        action="append",
-        default=[],
-        help="Agent name whose legacy ids are remapped (repeatable); "
-        "$SR2_HOME/agents/*.yaml stems are always included",
-    )
-    return parser.parse_args(argv)
-
-
-def _known_agent_names(explicit: list[str]) -> set[str]:
-    """Known agent names: --agent flags plus $SR2_HOME/agents/*.yaml stems."""
-    names = set(explicit)
-    agents_dir = Path(os.environ.get("SR2_HOME", "~/.sr2")).expanduser() / "agents"
-    if agents_dir.is_dir():
-        names.update(path.stem for path in agents_dir.glob("*.yaml"))
-    return names
-
-
-def _run_migrate_conversations(argv: list[str]) -> int:
-    args = _parse_migrate_args(argv)
-    db_path = args.db_path
-    if db_path is None:
-        try:
-            config = resolve_config(args.config or "")
-        except Exception as exc:
-            print(f"migrate-conversations: cannot resolve config: {exc}", file=sys.stderr)
-            return 2
-        from spctr.runtime import Runtime
-
-        db_path = Runtime._resolve_provenance_path(config)
-        if db_path is None:
-            print(
-                "migrate-conversations: in-memory store (provenance_store_path: \"\") "
-                "— nothing persisted to migrate.",
-                file=sys.stderr,
-            )
-            return 2
-    agent_names = _known_agent_names(args.agents)
-    return asyncio.run(_migrate_conversations(db_path, agent_names))
-
-
-async def _migrate_conversations(db_path: str, agent_names: set[str]) -> int:
-    from sr2.pipeline.provenance import TURN_ARCHIVE_LAYER
-    from sr2.pipeline.stores.sqlite import SQLiteProvenanceStore
-    from spctr.interfaces.zulip.interface import agent_agnostic_frame_id
-
-    store = SQLiteProvenanceStore(db_path=db_path)
-    await store.connect()
-    try:
-        sessions = await store.list_sessions(TURN_ARCHIVE_LAYER, limit=1_000_000)
-        migrated = 0
-        for summary in sessions:
-            target = agent_agnostic_frame_id(summary.session_id, agent_names)
-            if target is None:
-                continue
-            copied = await store.copy_session(summary.session_id, target)
-            print(f"{summary.session_id} -> {target}: {copied} entries copied")
-            migrated += 1
-        print(f"migrate-conversations: {migrated} session(s) migrated")
-        return 0
-    finally:
-        await store.close()
-
-
 def main(argv: list[str] | None = None) -> None:
     """Entry point. Dispatches 'config show' and 'dispatch' before agent startup."""
     args = argv if argv is not None else sys.argv[1:]
@@ -687,10 +601,6 @@ def main(argv: list[str] | None = None) -> None:
     if len(args) >= 2 and args[0] == "config" and args[1] == "show":
         exit_code = _run_config_show(args[2:])
         sys.exit(exit_code)
-
-    # spctr-47: one-shot store migration for shared-conversation frame ids.
-    if len(args) >= 1 and args[0] == "migrate-conversations":
-        sys.exit(_run_migrate_conversations(args[1:]))
 
     # Self-scoping: re-exec under a memory-capped systemd scope when not
     # already inside one. Skips for services, gmap/workflow wrappers, and

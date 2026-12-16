@@ -7,16 +7,13 @@ only the LLM call is faked (the required real-producer seam).
 from __future__ import annotations
 
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
 from unittest.mock import patch
 
 import pytest
 
-from sr2.models import Message, TextBlock, ToolResultBlock, ToolUseBlock
-from sr2.pipeline.provenance import Entry, EntryOrigin
-from sr2.pipeline.stores.sqlite import SQLiteProvenanceStore
+from sr2.models import ToolResultBlock, ToolUseBlock
 from sr2.protocols.llm import CompletionRequest, StreamEvent
 
 from spctr.agent import Agent
@@ -192,113 +189,55 @@ async def test_ac16_failing_store_read_emits_notice_once():
 
 
 # ---------------------------------------------------------------------------
-# AC21 — migrate-conversations copies legacy ids once
+# AC17 — Zulip topic IDs and archives stay per agent. AC21 uses test_handoff.py.
 # ---------------------------------------------------------------------------
 
 
-def _legacy_entry(entry_id: str, session_id: str, turn: int, seq: int) -> Entry:
-    return Entry(
-        id=entry_id,
-        content=Message(role="user", content=[TextBlock(text=entry_id)]),
-        sources=(),
-        origin=EntryOrigin(kind="resolver", name="turn_archivist"),
-        layer="turn_archive",
-        session_id=session_id,
-        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
-        meta={"turn_seq": turn, "seq": seq},
-    )
-
-
-async def test_ac21_migration_copies_to_agent_agnostic_ids_once(tmp_path):
-    """AC21-r1: the migration copies each legacy per-agent archive to the
-    agent-agnostic id in order, leaves originals, and a second run copies
-    nothing."""
-    from spctr.cli import _migrate_conversations
-
-    db = tmp_path / "prov.db"
-    store = SQLiteProvenanceStore(db_path=db)
-    await store.connect()
-    legacy = "zulip:miranda:http://x#42#topic"
-    for i, eid in enumerate(("e0", "e1", "e2")):
-        await store.write(_legacy_entry(eid, legacy, 0, i))
-    await store.write(_legacy_entry("other", "zulip:http://x#42#already", 0, 0))
-    await store.close()
-
-    rc = await _migrate_conversations(str(db), {"miranda"})
-    assert rc == 0
-
-    store = SQLiteProvenanceStore(db_path=db)
-    await store.connect()
-    target = "zulip:http://x#42#topic"
-    copied = await store.get_session(target, layer="turn_archive")
-    copied_texts = [e.content.content[0].text for e in copied]
-    assert copied_texts == ["e0", "e1", "e2"], (
-        "entries must be copied in archive order (new ids are minted)")
-    originals = await store.get_session(legacy, layer="turn_archive")
-    assert [e.id for e in originals] == ["e0", "e1", "e2"], (
-        "the legacy session stays intact")
-    await store.close()
-
-    # Second run: the target exists — nothing new is written.
-    rc = await _migrate_conversations(str(db), {"miranda"})
-    assert rc == 0
-    store = SQLiteProvenanceStore(db_path=db)
-    await store.connect()
-    copied_again = await store.get_session(target, layer="turn_archive")
-    assert len(copied_again) == 3, "a re-run must not duplicate entries"
-    await store.close()
-
-
-# ---------------------------------------------------------------------------
-# AC17 — a Zulip topic is one shared conversation (real producer)
-# ---------------------------------------------------------------------------
-
-
-async def test_ac17_zulip_topic_shared_conversation_renders_for_the_other_agent(tmp_path):
-    """AC17 (real SR2 + real store): miranda runs a turn with a tool round
-    in a Zulip topic; edi computes the same ``topic_frame_id`` and its
-    FIRST request carries ``miranda: …`` text and the compact tool line."""
+async def test_ac17_zulip_topic_resumes_existing_agent_only(tmp_path):
     from spctr.interfaces.zulip.interface import topic_frame_id
 
     db = str(tmp_path / "prov.db")
-    frame = topic_frame_id("https://zulip.test", 42, "shared-topic")
+    topic = ("https://zulip.test", 42, "test / topic")
+    frame = "zulip:miranda:https://zulip.test#42#test%20%2F%20topic"
+    assert topic_frame_id("miranda", *topic) == frame
+    other = topic_frame_id("edi", *topic)
+    assert other == "zulip:edi:https://zulip.test#42#test%20%2F%20topic"
 
-    miranda_llm = ScriptedLLM(
-        [_tool_call("tu1", "echo", text="ping")],
-        _text("miranda answer"),
-    )
-    miranda = _agent(miranda_llm, config=_config(provenance_store_path=db))
-    await miranda._runtime.initialize()
-    miranda.registry.register(
-        "echo", "echoes", {"type": "object"}, lambda text="": f"echoed:{text}"
-    )
-    session_m = miranda.create_session(frame)
-    await session_m.handle_user_message("diego: ping me")
-    await miranda.aclose()
+    llm = ScriptedLLM([_tool_call("tu1", "echo", text="ping")], _text("first answer"))
+    original = _agent(llm, config=_config(provenance_store_path=db))
+    try:
+        await original._runtime.initialize()
+        original.registry.register(
+            "echo", "echoes", {"type": "object"}, lambda text="": f"echoed:{text}"
+        )
+        await original.create_session(frame).handle_user_message("ping me")
+    finally:
+        await original.aclose()
 
-    edi_llm = ScriptedLLM(_text("edi answer"))
-    edi = _agent(edi_llm, config=_config(provenance_store_path=db, name="edi"))
-    await edi._runtime.initialize()
-    session_e = edi.create_session(frame)
-    await session_e.handle_user_message("diego: next")
+    other_llm = ScriptedLLM(_text("second answer"))
+    edi = _agent(other_llm, config=_config(provenance_store_path=db, name="edi"))
+    try:
+        await edi._runtime.initialize()
+        await edi.create_session(other).handle_user_message("different question")
+        assert _flat_text(other_llm.requests[0]) == "different question"
+    finally:
+        await edi.aclose()
 
-    first_request = edi_llm.requests[0]
-    flat = _flat_text(first_request)
-    assert "miranda: miranda answer" in flat, (
-        "edi's first request must render miranda's answer attributed: "
-        f"{flat!r}")
-    assert "miranda ran echo(" in flat, (
-        "edi's first request must carry miranda's compact tool line: "
-        f"{flat!r}")
-    # AC 4 / dec-1227 item 9: no two adjacent messages share a role over
-    # the WHOLE request — miranda's turn renders user-side, and edi's
-    # fresh input must continue it, not ride as a second user message.
-    request_roles = [m.role for m in first_request.messages]
-    assert all(
-        request_roles[i] != request_roles[i + 1]
-        for i in range(len(request_roles) - 1)
-    ), f"adjacent same-role messages in edi's first request: {request_roles}"
-    await edi.aclose()
+    returning_llm = ScriptedLLM(_text("resumed"))
+    returning = _agent(returning_llm, config=_config(provenance_store_path=db))
+    try:
+        await returning._runtime.initialize()
+        session = returning.create_session(topic_frame_id("miranda", *topic))
+        await session.handle_user_message("continue")
+        messages = returning_llm.requests[0].messages
+        assert [m.role for m in messages] == ["user", "assistant", "user", "assistant", "user"]
+        assert [messages[i].content[0].text for i in (0, 3, 4)] == [
+            "ping me", "first answer", "continue"
+        ]
+        assert messages[1].content[0].id == messages[2].content[0].tool_use_id == "tu1"
+        assert "echoed:ping" in messages[2].content[0].content
+    finally:
+        await returning.aclose()
 
 
 # ---------------------------------------------------------------------------

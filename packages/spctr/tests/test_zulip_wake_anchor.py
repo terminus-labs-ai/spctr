@@ -436,7 +436,7 @@ def _make_agent(
 
     origin = "https://zulip.example"
     frame_to_topic = {
-        topic_frame_id(origin, stream_id, topic): topic
+        topic_frame_id("miranda", origin, stream_id, topic): topic
         for topic, stream_id in {
             "anchor-a": CHANNEL,
             "anchor-b": CHANNEL,

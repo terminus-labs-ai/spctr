@@ -19,8 +19,6 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from ulid import ULID
-
 from sr2.models import ContentBlock, Message
 
 
@@ -130,47 +128,6 @@ class ProvenanceStore(Protocol):
     async def conversation_head(self, session_id: str) -> str | None: ...
     """Id of the newest entry in the session's conversation layers
     (turn_archive, conversation_checkpoint, session_rewind), or None."""
-    async def copy_session(self, from_id: str, to_id: str) -> int: ...
-    """Copy every entry of one session to another id, in append order.
-    Idempotent: copies nothing when the destination already has entries."""
-
-
-def _newest_entry_id(entries: list[Entry]) -> str | None:
-    """The newest entry's id — ULID ids order by creation, created_at breaks ties."""
-    if not entries:
-        return None
-    return max(entries, key=lambda e: (e.created_at, e.id)).id
-
-
-def _remapped_copies(entries: list[Entry], to_id: str) -> list[Entry]:
-    """Deep-copy entries under a new session id with fresh ids and remapped sources."""
-    id_map: dict[str, str] = {entry.id: str(ULID()) for entry in entries}
-    copies: list[Entry] = []
-    for entry in entries:
-        copies.append(
-            Entry(
-                id=id_map[entry.id],
-                content=entry.content,
-                sources=tuple(id_map.get(source, source) for source in entry.sources),
-                origin=entry.origin,
-                layer=entry.layer,
-                session_id=to_id,
-                created_at=entry.created_at,
-                reason=entry.reason,
-                authority=entry.authority,
-                lifecycle=entry.lifecycle,
-                scope=ContextScope(
-                    owner_id=to_id,
-                    agent_id=entry.scope.agent_id,
-                    projects=entry.scope.projects,
-                    frame_id=entry.scope.frame_id,
-                    topics=entry.scope.topics,
-                    sensitivity=entry.scope.sensitivity,
-                ),
-                meta=dict(entry.meta),
-            )
-        )
-    return copies
 
 
 class InMemoryProvenanceStore:
@@ -305,28 +262,10 @@ class InMemoryProvenanceStore:
 
     async def conversation_head(self, session_id: str) -> str | None:
         """Id of the newest conversation-layer entry for the session (FR 12)."""
-        return _newest_entry_id(
-            [
-                entry
-                for entry in self._store.values()
-                if entry.session_id == session_id
-                and entry.layer in CONVERSATION_LAYERS
-            ]
-        )
-
-    async def copy_session(self, from_id: str, to_id: str) -> int:
-        """Copy every entry of ``from_id`` under ``to_id`` (FR 19).
-
-        Idempotent: a destination session that already holds entries
-        receives nothing. Sources are remapped onto the copies' fresh
-        ids; references outside the copied set keep their original ids.
-        """
-        entries = await self.get_session(from_id)
-        if not entries or await self.get_session(to_id):
-            return 0
-        copies = _remapped_copies(entries, to_id)
-        await self.write_batch(copies)
-        return len(copies)
+        for entry in reversed(self._store.values()):
+            if entry.session_id == session_id and entry.layer in CONVERSATION_LAYERS:
+                return entry.id
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -335,7 +274,7 @@ class InMemoryProvenanceStore:
 
 TURN_ARCHIVE_LAYER = "turn_archive"
 
-#: Layers holding the shared conversation (spctr-47). ``conversation_head``
+#: Layers holding the conversation (spctr-47). ``conversation_head``
 #: reads only these.
 CONVERSATION_LAYERS = (
     TURN_ARCHIVE_LAYER,

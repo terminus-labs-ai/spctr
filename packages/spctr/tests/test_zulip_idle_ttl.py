@@ -507,11 +507,11 @@ def _make_agent(
     *,
     auto_release: bool = True,
 ) -> _FakeAgent:
-    # The frame id is ``topic_frame_id(origin, channel, topic)`` —
+    # The frame id is ``topic_frame_id(name, origin, channel, topic)`` —
     # resolve it through the PUBLIC helper so the mapping stays honest.
     from spctr.interfaces.zulip.interface import topic_frame_id
 
-    frame_id = topic_frame_id("https://zulip.example", CHANNEL, topic)
+    frame_id = topic_frame_id("miranda", "https://zulip.example", CHANNEL, topic)
     return _FakeAgent(
         harness, {frame_id: message_id},
         schedules_handle=schedules_handle, auto_release=auto_release,

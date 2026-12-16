@@ -395,20 +395,19 @@ def test_chat_routing_and_filters(tmp_path):
                 f"{kind} marker leaked into a no-area turn")
 
         # Session identity from the public session-log seam: every actual
-        # ``session.start`` envelope's session_id is the agent-agnostic zulip
-        # frame id ``zulip:{origin}#{channel}#{topic}`` (spctr-47) — it carries
-        # the exact resolved server origin and the channel; each topic owns
-        # exactly one distinct identity carrying its exact topic, and an
-        # ignored trigger never gained an identity.  All of it is envelope
-        # content — the file name only discovers the records.
+        # ``session.start`` envelope's session_id carries the agent, the exact
+        # resolved server origin and the channel; each topic owns exactly one
+        # distinct identity carrying its exact topic, and an ignored trigger
+        # never gained an identity.  All of it is envelope content — the file
+        # name only discovers the records.
         envelopes = run.session_start_envelopes()
         assert envelopes, (
             "no session.start envelope found — no runtime Session identity to "
             f"assert (dir={run.session_log_dir})")
         for _name, envelope in envelopes:
             sid = str(envelope.get("session_id"))
-            assert sid.startswith("zulip:"), (
-                f"runtime Session identity lacks the zulip scheme: id={sid!r}")
+            assert "miranda" in sid, (
+                f"runtime Session identity lacks the agent: id={sid!r}")
             assert run.zulip.base_url in sid, (
                 f"runtime Session identity lacks the exact resolved server "
                 f"origin {run.zulip.base_url!r}: id={sid!r}")
@@ -738,16 +737,14 @@ def test_existing_topic_refusal(tmp_path):
         # The restored history reached the model as attributed user turns,
         # oldest first, before the trigger.
         request = _non_system_turns(run.model_messages()[0])
-        # The restored user-side pieces and the trigger are all user-role —
-        # FR 4 merges them into ONE user message, chronological order kept.
-        assert len(request) == 1 and request[0][0] == "user", (
-            f"restored history is not the attributed chronological turns "
-            f"FR 37 promises: {request!r}")
-        body = request[0][1]
-        i_alert = body.find(f"{OTHER_BOT_NAME}: ALERT: disk full")
-        i_diego = body.find(f"{HUMAN_NAME}: please investigate")
-        i_trigger = body.find("what about this?")
-        assert -1 < i_alert < i_diego < i_trigger, (
+        restored = [turn for turn in request
+                    if turn[1].startswith((f"{OTHER_BOT_NAME}: ALERT: disk full",
+                                            f"{HUMAN_NAME}: please investigate",
+                                            "what about this?"))]
+        assert restored[:3] == [
+            ("user", f"{OTHER_BOT_NAME}: ALERT: disk full"),
+            ("user", f"{HUMAN_NAME}: please investigate"),
+            ("user", "what about this?")], (
             f"restored history is not the attributed chronological turns "
             f"FR 37 promises: {request!r}")
 
@@ -767,12 +764,8 @@ def test_existing_topic_refusal(tmp_path):
             f"bot-only topic was refused instead of answered: "
             f"{bot_only_replies[0]!r}")
         bot_only_request = _non_system_turns(run.model_messages()[-1])
-        # Restored bot message + trigger merge into ONE user message (FR 4).
-        assert len(bot_only_request) == 1 and bot_only_request[0][0] == "user"
-        bot_only_body = bot_only_request[0][1]
-        assert -1 < bot_only_body.find(
-            f"{OTHER_BOT_NAME}: ALERT: only bot messages here"
-        ) < bot_only_body.find("hello?"), (
+        assert ("user", f"{OTHER_BOT_NAME}: ALERT: only bot messages here") \
+            in bot_only_request, (
             f"the other bot's message was not restored as an attributed "
             f"user turn: {bot_only_request!r}")
 
@@ -966,8 +959,7 @@ def test_own_account_cold_topic_admitted_with_context_ac16a(tmp_path):
         turns = _non_system_turns(request)
         asst = [text for role, text in turns if role == "assistant"]
         users = [text for role, text in turns if role == "user"]
-        assert any("AC16A_OWN_ONE" in t for t in asst) \
-            and any("AC16A_OWN_TWO" in t for t in asst), (
+        assert "AC16A_OWN_ONE" in asst and "AC16A_OWN_TWO" in asst, (
             f"own-account seeds missing from the request as assistant context: "
             f"{turns!r}")
         assert users.count("AC16A_TRIGGER") == 1, (
@@ -979,12 +971,12 @@ def test_own_account_cold_topic_admitted_with_context_ac16a(tmp_path):
                           if turn[1] == "AC16A_TRIGGER")
         assert trigger_at == len(turns) - 1, (
             f"the trigger is not the current input: {turns!r}")
-        # Chronological order pinned: the two seeds are assistant-role and
-        # in seed order before the trigger — adjacent assistant messages
-        # merge into ONE message (FR 4), text in order.
-        seed_turns = [turn for turn in turns if "AC16A_OWN" in turn[1]]
-        assert seed_turns == [
-            ("assistant", "AC16A_OWN_ONE" + "AC16A_OWN_TWO")], (
+        # Chronological order pinned on (role, text) pairs: exactly the two
+        # seeds, assistant-role, in seed order, before the trigger.
+        seed_turns = [turn for turn in turns if turn[1] in
+                      ("AC16A_OWN_ONE", "AC16A_OWN_TWO")]
+        assert seed_turns == [("assistant", "AC16A_OWN_ONE"),
+                              ("assistant", "AC16A_OWN_TWO")], (
             f"seeds not assistant-role, ordered and unique: {turns!r}")
         assert turns.index(seed_turns[0]) < trigger_at, (
             f"seeds not placed before the trigger: {turns!r}")
@@ -1100,14 +1092,13 @@ def test_cold_topic_history_id_sorted_when_probe_out_of_order_ac1(tmp_path):
         # The exact ordered (role, text) sequence of the admitted context:
         # assistant-authored, id order (ONE, TWO, THREE), never the scrambled
         # fetch order (THREE, ONE, TWO).  ``==`` on the whole list also pins
-        # uniqueness and that the trigger closes the conversation. Adjacent
-        # assistant seeds merge into ONE assistant message (FR 4) whose
-        # text is the seeds in id order.
+        # uniqueness and that the trigger closes the conversation.
         context_turns = [turn for turn in turns
                          if turn[1].startswith("AC1SORT_")]
-        assert context_turns == [
-            ("assistant", "AC1SORT_ONE" + "AC1SORT_TWO" + "AC1SORT_THREE"),
-            ("user", "AC1SORT_TRIGGER")], (
+        assert context_turns == [("assistant", "AC1SORT_ONE"),
+                                 ("assistant", "AC1SORT_TWO"),
+                                 ("assistant", "AC1SORT_THREE"),
+                                 ("user", "AC1SORT_TRIGGER")], (
             f"probe-return order leaked into the Session history: {turns!r}")
         # The trigger is the current input; its seeds precede it as context.
         assert turns[-1] == ("user", "AC1SORT_TRIGGER"), (
@@ -1154,19 +1145,9 @@ def test_own_account_plus_foreign_message_restored_ac16b(tmp_path):
         assert len(run.model.requests) == 1
         request = _non_system_turns(run.model_messages()[0])
         own = ("assistant", "AC16B_OWN_ASK")
-        # Diego's restored message and the trigger merge into ONE user
-        # message (FR 4), Diego's text first.
-        user_turns = [t for t in request if t[0] == "user"]
-        assert len(user_turns) == 1, (
-            f"restored history is not own-as-assistant then attributed "
-            f"Diego: {request!r}")
-        body = user_turns[0][1]
-        assert -1 < body.find(f"{HUMAN_NAME}: AC16B_PRIOR_DIEGO") \
-            < body.find("AC16B_TRIGGER"), (
-            f"restored history is not own-as-assistant then attributed "
-            f"Diego: {request!r}")
-        assert own in request \
-            and request.index(own) < request.index(user_turns[0]), (
+        diego = ("user", f"{HUMAN_NAME}: AC16B_PRIOR_DIEGO")
+        assert own in request and diego in request \
+            and request.index(own) < request.index(diego), (
             f"restored history is not own-as-assistant then attributed "
             f"Diego: {request!r}")
         run.zulip.push_message(CONFIGURED_CHANNEL, "fresh", DIEGO_ID,
@@ -1206,13 +1187,7 @@ def test_other_bot_message_restored_ac16c(tmp_path):
         assert len(replies) == 1 and REPLY_MARKER in replies[0]["content"], (
             _fail(run, f"expected 1 answer: {replies!r}"))
         request = _non_system_turns(run.model_messages()[0])
-        # Restored bot message + trigger merge into ONE user message (FR 4).
-        assert len(request) == 1 and request[0][0] == "user", (
-            f"the other bot's message was not restored as an attributed "
-            f"user turn: {request!r}")
-        body = request[0][1]
-        assert -1 < body.find(f"{OTHER_BOT_NAME}: AC16C_OTHER_BOT_ALERT") \
-            < body.find("AC16C_TRIGGER"), (
+        assert ("user", f"{OTHER_BOT_NAME}: AC16C_OTHER_BOT_ALERT") in request, (
             f"the other bot's message was not restored as an attributed "
             f"user turn: {request!r}")
     finally:
@@ -1337,14 +1312,10 @@ async def test_own_account_classifier_at_probe_seam_ac16e(tmp_path, monkeypatch)
         class _Session:
             def __init__(self) -> None:
                 self.history = []
-                self.sr2 = SimpleNamespace(import_history=self._import_history)
-
-            async def _import_history(self, history):
-                self.history.extend(history)
 
             async def restore_history(self):
-                from sr2 import LoadResult
-                return LoadResult(0, interrupted=False, failed=False)
+                from spctr.resume import ResumeResult
+                return ResumeResult([], interrupted=False, restore_failed=False)
 
             def set_run_context(self, ctx) -> None:
                 pass

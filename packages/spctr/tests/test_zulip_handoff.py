@@ -148,7 +148,7 @@ async def test_configured_handoff_templates_are_used():
 async def test_stop_command_cancels_handoff_without_cancelling_turn():
     """AC7-r1: active handoff wins and the containing turn keeps running."""
     interface = make_interface(stop_handoff_message="HALT {agent}")
-    frame_id = topic_frame_id("https://zulip.example", 2, "Build")
+    frame_id = topic_frame_id("miranda", "https://zulip.example", 2, "Build")
     handoff = FakeHandoff()
     interface._sessions[frame_id] = (FakeSession(active_handoff=handoff), [])
     turn = asyncio.create_task(forever())
@@ -168,8 +168,8 @@ async def test_stop_command_cancels_handoff_without_cancelling_turn():
 async def test_stop_cancels_only_the_topic_turn_and_queue():
     """AC7-r2: current and queued tasks stop without touching another topic."""
     interface = make_interface(stop_turn_message="TURN HALTED")
-    first = topic_frame_id("https://zulip.example", 2, "Build")
-    second = topic_frame_id("https://zulip.example", 2, "Other")
+    first = topic_frame_id("miranda", "https://zulip.example", 2, "Build")
+    second = topic_frame_id("miranda", "https://zulip.example", 2, "Other")
     first_tasks = {asyncio.create_task(forever()) for _ in range(2)}
     other_tasks = {asyncio.create_task(forever()) for _ in range(2)}
     interface._topic_tasks = {first: first_tasks, second: other_tasks}

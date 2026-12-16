@@ -285,32 +285,15 @@ class _ProgressView:
             logger.error("Zulip progress edit failed: %s", exc)
 
 
-def topic_frame_id(origin: str, channel_id: int, topic: str) -> str:
+def topic_frame_id(agent_name: str, origin: str, channel_id: int, topic: str) -> str:
     """Build the Session frame identity for one Zulip topic.
 
-    The identity is agent-agnostic (spctr-47): the resolved canonical
-    server origin, the integer channel ID and the URL-escaped exact topic,
-    so every agent serving one topic shares its conversation, and two
-    topics can never collide on a bare name.
+    The identity includes the agent, the resolved canonical server origin,
+    the integer channel ID and the URL-escaped exact topic, so two topics can
+    never collide on a bare name and the server is part of the identity.
     """
     escaped = urllib.parse.quote(topic, safe="")
-    return f"zulip:{origin}#{channel_id}#{escaped}"
-
-
-def agent_agnostic_frame_id(frame_id: str, agent_names: set[str]) -> str | None:
-    """The spctr-47 form of a legacy per-agent Zulip frame id, or None.
-
-    Legacy ids are ``zulip:{agent}:{origin}#{channel}#{topic}``; the new
-    form drops the agent segment. Returns ``target`` when *frame_id* is a
-    legacy id naming one of *agent_names*, else None — the caller skips it.
-    """
-    if not frame_id.startswith("zulip:"):
-        return None
-    rest = frame_id[len("zulip:"):]
-    head, sep, tail = rest.partition(":")
-    if sep and head in agent_names and "#" in tail:
-        return f"zulip:{tail}"
-    return None
+    return f"zulip:{agent_name}:{origin}#{channel_id}#{escaped}"
 
 
 class TopicOwner(enum.Enum):
@@ -976,6 +959,7 @@ class ZulipInterface:
                 asyncio.create_task(self._stop_topic(channel_id, topic))
             return
         frame_id = topic_frame_id(
+            self._agent.config.agent.name,
             self._origin,
             channel_id,
             topic,
@@ -1001,7 +985,7 @@ class ZulipInterface:
     async def _stop_topic(self, channel_id: int, topic: str) -> str:
         """Stop only the active handoff, or else this topic's turn queue."""
         frame_id = topic_frame_id(
-            self._origin, channel_id, topic
+            self._agent.config.agent.name, self._origin, channel_id, topic
         )
         entry = self._sessions.get(frame_id)
         handoff = entry[0].active_handoff if entry is not None else None
@@ -1370,7 +1354,7 @@ class ZulipInterface:
             channel_name=channel_name if isinstance(channel_name, str) else None,
         )
         frame_id = topic_frame_id(
-            self._origin, channel_id, topic
+            self._agent.config.agent.name, self._origin, channel_id, topic
         )
         # One Session per topic. The poller chains each topic's messages
         # (_dispatch), so follow-ups in one topic keep their order and

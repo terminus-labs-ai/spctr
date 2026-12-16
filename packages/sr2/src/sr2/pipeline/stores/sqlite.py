@@ -28,7 +28,6 @@ from sr2.pipeline.provenance import (
     Entry,
     EntryOrigin,
     SessionSummary,
-    _remapped_copies,
 )
 
 # ---------------------------------------------------------------------------
@@ -506,6 +505,8 @@ class SQLiteProvenanceStore:
             query += " AND created_at >= ?"
             params.append(since.isoformat())
 
+        # Checkpoint ties and later rewinds depend on append order.
+        query += " ORDER BY rowid"
         cursor = await db.execute(query, params)
         rows = await cursor.fetchall()
 
@@ -527,26 +528,11 @@ class SQLiteProvenanceStore:
         placeholders = ",".join("?" * len(CONVERSATION_LAYERS))
         cursor = await db.execute(
             f"SELECT id FROM entries WHERE session_id = ? AND layer IN ({placeholders}) "
-            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            "ORDER BY rowid DESC LIMIT 1",
             (session_id, *CONVERSATION_LAYERS),
         )
         row = await cursor.fetchone()
         return row[0] if row is not None else None
-
-    async def copy_session(self, from_id: str, to_id: str) -> int:
-        """Copy every entry of ``from_id`` under ``to_id`` (FR 19).
-
-        Idempotent: a destination session that already holds entries
-        receives nothing. Fresh ids are minted for the copies and
-        sources are remapped onto them; references outside the copied
-        set keep their original ids.
-        """
-        entries = await self.get_session(from_id)
-        if not entries or await self.get_session(to_id):
-            return 0
-        copies = _remapped_copies(entries, to_id)
-        await self.write_batch(copies)
-        return len(copies)
 
     async def list_sessions(self, layer: str, limit: int) -> list[SessionSummary]:
         """One summary per session holding ``layer`` entries (FR 10).
