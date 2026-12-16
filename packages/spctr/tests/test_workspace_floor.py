@@ -8,7 +8,10 @@ import os
 
 import pytest
 
+from spctr.tools.builtins.code_exec import CodeExecTool
+from spctr.tools.builtins.edit import EditTool
 from spctr.tools.builtins.file_read import FileReadTool
+from spctr.tools.builtins.terminal import TerminalTool
 from spctr.tools.builtins.glob import GlobTool
 from spctr.tools.builtins.grep import GrepTool
 from spctr.tools.builtins.read_symbol import ReadSymbolTool

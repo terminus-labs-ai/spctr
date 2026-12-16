@@ -7,6 +7,7 @@ from pathlib import Path
 
 from spctr.session_identity import current_session_id
 from spctr.subprocess_utils import kill_process_group
+from spctr.tools.workspace_floor import parse_workspace_roots
 
 
 class TerminalTool:
@@ -41,7 +42,9 @@ class TerminalTool:
         """
         self.timeout = timeout
         if workspace_root is not None:
-            self.workspace_root = str(Path(workspace_root).resolve())
+            # Multi-root (spc-1200): the subprocess cwd is a single directory,
+            # so a colon-separated SR2_WORKSPACE anchors at the first root.
+            self.workspace_root = str(parse_workspace_roots(workspace_root)[0])
         else:
             self.workspace_root = None
 

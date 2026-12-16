@@ -28,6 +28,7 @@ import os
 import sys
 
 from spctr.subprocess_utils import kill_process_group
+from spctr.tools.workspace_floor import parse_workspace_roots
 
 #: Environment variables the child is allowed to inherit. Everything else is
 #: dropped: the agent's environment carries bot tokens and API keys, and a
@@ -132,8 +133,10 @@ class CodeExecTool:
         """
         self.timeout = timeout
         if workspace_root is not None:
+            # Multi-root (spc-1200): the child cwd is a single directory, so a
+            # colon-separated SR2_WORKSPACE anchors at the first root.
             self.workspace_root: str | None = str(
-                os.path.realpath(os.path.expanduser(workspace_root))
+                parse_workspace_roots(workspace_root)[0]
             )
         else:
             self.workspace_root = None
