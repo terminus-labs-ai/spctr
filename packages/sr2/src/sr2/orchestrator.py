@@ -946,7 +946,9 @@ class SR2:
                 and isinstance(entry.content, Message)
                 and entry.content.role == "user"
             ):
-                user_blocks.extend(b.model_copy() for b in entry.content.content)
+                # Retry stamps new archive positions. Detach nested metadata
+                # so the original in-memory entries stay immutable.
+                user_blocks.extend(b.model_copy(deep=True) for b in entry.content.content)
         entry = self._rewind_entry(newest - 1, newest)
         await self._write_rewind(entry)
         self._loaded = True

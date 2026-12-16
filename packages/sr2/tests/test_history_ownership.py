@@ -667,6 +667,30 @@ async def test_ac10_reset_and_retract_hold_in_a_new_instance():
     await fresh2.aclose()
 
 
+async def test_ac10_retry_and_history_views_never_mutate_the_original_archive():
+    store = InMemoryProvenanceStore()
+    sr2 = _make_sr2(MockLLM(), store=store)
+    try:
+        await _run_turn(sr2, "retry me")
+        original = (await store.get_session("s", layer="turn_archive"))[0]
+        snapshot = original.content.model_dump()
+
+        view = sr2.conversation()
+        view[0].content[0].text = "edited"
+        view[0].content[0].meta["history_pos"][0] = 99
+        untouched = sr2.conversation()[0].content[0]
+        assert untouched.text == "retry me"
+        assert untouched.meta["history_pos"] == [0, 0]
+
+        blocks = await sr2.retract_last_turn()
+        assert blocks is not None
+        await _collect(sr2.turn(blocks))
+        assert sr2.conversation()[0].content[0].meta["history_pos"] == [1, 2]
+        assert (await store.get(original.id)).content.model_dump() == snapshot
+    finally:
+        await sr2.aclose()
+
+
 # ---------------------------------------------------------------------------
 # AC11 — import_history on empty / non-empty conversations
 # ---------------------------------------------------------------------------
