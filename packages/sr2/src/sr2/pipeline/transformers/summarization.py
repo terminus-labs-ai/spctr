@@ -103,6 +103,10 @@ class SummarizationTransformer:
         )
         self.max_executions = _effective_max_executions(config, self.subscriptions)
 
+    def reset_retry(self) -> None:
+        """A previous summary failure only throttles retries for that history."""
+        self._failed_at_tokens = None
+
     # ------------------------------------------------------------------
     # Factory
     # ------------------------------------------------------------------

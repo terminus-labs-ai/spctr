@@ -768,6 +768,7 @@ class SR2:
         from sr2.pipeline.resolvers.session import SessionResolver
         from sr2.pipeline.transformers.summarization import SummarizationTransformer
 
+        self._session_summarizers: list[SummarizationTransformer] = []
         for layer in self._engine.layers:
             resolvers = [
                 r for r in layer.resolvers if isinstance(r, SessionResolver)
@@ -776,6 +777,7 @@ class SR2:
                 continue
             for transformer in layer.transformers:
                 if isinstance(transformer, SummarizationTransformer):
+                    self._session_summarizers.append(transformer)
                     transformer._checkpoint_sink = self._make_checkpoint_sink(
                         resolvers
                     )
@@ -871,6 +873,8 @@ class SR2:
         self._interrupted = False
         self._engine.seed([])
         self._conversation_fallback = []
+        for transformer in self._session_summarizers:
+            transformer.reset_retry()
         self._turn_archivist.can_write = False
         self._turn_archivist.last_position = None
         self._turn_archivist._prev_id = None
@@ -889,8 +893,12 @@ class SR2:
             return
         # During a continuous outage only keep turns written since it began,
         # and only if no append, checkpoint or rewind followed our last write.
-        if not index or index[-1].id != self._turn_archivist._prev_id:
+        if self._turn_archivist.can_write and (
+            not index or index[-1].id != self._turn_archivist._prev_id
+        ):
             self._invalidate_history()
+        if not archive:
+            self._engine.seed_turn_seq(-1)
         self._continue_from(archive)
 
     async def load(self) -> LoadResult:
@@ -952,8 +960,9 @@ class SR2:
 
     async def reset(self) -> None:
         """Drop every turn: append a ``session_rewind`` entry and rebuild (FR 8)."""
-        if (await self.load()).failed or not self._turn_archivist.can_write:
-            return
+        await self.load()
+        if not self._turn_archivist.can_write:
+            raise RuntimeError("Cannot reset without verified archive numbering")
         through = self._engine.turn_seq
         entry = self._rewind_entry(-1, through)
         await self._write_rewind(entry)

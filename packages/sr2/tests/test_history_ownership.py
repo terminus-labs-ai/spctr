@@ -228,6 +228,7 @@ async def test_ac3_unchanged_head_skips_the_full_session_read():
     store.get_session = get_session
     conversation_head = AsyncMock(wraps=store.conversation_head)
     store.conversation_head = conversation_head
+    store.conversation_index = AsyncMock(wraps=store.conversation_index)
 
     await _run_turn(sr2, "two")
 
@@ -235,6 +236,7 @@ async def test_ac3_unchanged_head_skips_the_full_session_read():
     conversation_head.assert_awaited_once_with("s")
     assert await sr2.load() == LoadResult(4, interrupted=False, failed=False)
     get_session.assert_not_awaited()
+    store.conversation_index.assert_not_awaited()
     await sr2.aclose()
 
 
@@ -272,13 +274,13 @@ async def test_unknown_archive_position_prevents_writes_and_rewinds(monkeypatch)
     head = await store.conversation_head("s")
     with monkeypatch.context() as fault:
         fault.setattr(store, "conversation_head", AsyncMock(side_effect=OSError("head unavailable")))
-        fault.setattr(store, "conversation_index", AsyncMock(side_effect=OSError("tail unavailable")),
-                      raising=False)
+        fault.setattr(store, "conversation_index", AsyncMock(side_effect=OSError("tail unavailable")))
         await _run_turn(sr2, "outage")
         assert [b.text for m in llm.stream_calls[-1].messages for b in m.content] == ["outage"]
         assert [b.text for m in sr2.conversation() for b in m.content] == ["outage", "Hello world"]
         assert await sr2.retract_last_turn() is None
-        await sr2.reset()
+        with pytest.raises(RuntimeError, match="reset"):
+            await sr2.reset()
     assert await store.conversation_head("s") == head
     await _run_turn(sr2, "healthy")
     assert [b.text for m in llm.stream_calls[-1].messages for b in m.content] == [
@@ -288,6 +290,23 @@ async def test_unknown_archive_position_prevents_writes_and_rewinds(monkeypatch)
     assert [(e.meta["turn_seq"], e.meta["seq"]) for e in entries] == [
         (0, 0), (0, 1), (1, 2), (1, 3)
     ]
+    await sr2.aclose()
+
+
+async def test_reset_uses_verified_numbering_even_when_head_read_fails(monkeypatch):
+    store = InMemoryProvenanceStore()
+    sr2 = _make_sr2(MockLLM(), store=store)
+    await _run_turn(sr2, "local")
+    other = _make_sr2(MockLLM(), store=store)
+    await _run_turn(other, "foreign")
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "conversation_head", AsyncMock(side_effect=OSError("head unavailable")))
+        await sr2.reset()
+    rewind, = await store.get_session("s", layer=SESSION_REWIND_LAYER)
+    assert rewind.meta["through_turn_seq"] == 1
+    assert await other.load() == LoadResult(0, interrupted=False, failed=False)
+    assert other.conversation() == sr2.conversation() == []
+    await other.aclose()
     await sr2.aclose()
 
 
@@ -979,6 +998,27 @@ class _RecordingSummaryLLM(_SummaryLLM):
 
         self.summary_inputs.append(request.messages[0].content[0].text)
         return make_completion_response(self.summary)
+
+
+async def test_failed_refresh_discards_summary_backoff_and_never_checkpoints_partial_history(monkeypatch):
+    store = InMemoryProvenanceStore()
+    llm = _RecordingSummaryLLM("a" * 180, "tail", "b" * 180, "reply", summary="")
+    sr2 = _make_sr2(llm, store=store, config=_pressure_config())
+    await _run_turn(sr2, "original")
+    await _run_turn(sr2, "x" * 60)
+    assert llm.summary_inputs == ["assistant: " + "a" * 180]
+    llm.summary = "partial summary"
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "conversation_head", AsyncMock(side_effect=OSError("head unavailable")))
+        await _run_turn(sr2, "fresh")
+        await _run_turn(sr2, "y" * 60)
+    assert llm.summary_inputs == ["assistant: " + "a" * 180, "assistant: " + "b" * 180]
+    assert await store.get_session("s", layer=CONVERSATION_CHECKPOINT_LAYER) == []
+    assert await sr2.load() == LoadResult(8, interrupted=False, failed=False)
+    assert [b.text for m in sr2.conversation() for b in m.content] == [
+        "original", "a" * 180, "x" * 60, "tail", "fresh", "b" * 180, "y" * 60, "reply"
+    ]
+    await sr2.aclose()
 
 
 @pytest.mark.parametrize("strategy", ["keep_within_tokens", "keep_last_n"])

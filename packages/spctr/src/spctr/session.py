@@ -621,8 +621,8 @@ class Session:
                 # spctr-47: new_session() rewinds the frame's archive on the
                 # first turn — the session_rewind entry persists the reset so
                 # a later load never brings the old turns back.
-                self._reset_pending = False
                 await self.sr2.reset()
+                self._reset_pending = False
             # spctr-22 (FR 8): the current turn's user Message carries the
             # image blocks alongside the text, so the request's final user
             # message holds text + image parts, not a text-only claim.
