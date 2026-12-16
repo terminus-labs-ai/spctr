@@ -983,11 +983,7 @@ class REPLInterface:
         from rich.live import Live
 
         def _handoff_indicator() -> str:
-            """Plain running-handoff text (styles added by the caller).
-
-            Used both for the live frame (yellow) and for the scrollback
-            copy printed when the frame ends (dim), so the two cannot drift.
-            """
+            """The running handoff's line, elapsed computed at draw time."""
             return render_handoff_indicator(
                 handoff.agent,
                 handoff.frame_id,
@@ -1050,13 +1046,16 @@ class REPLInterface:
                 )
                 committed_any = True
 
-        # refresh_per_second=1000: the elapsed indicator re-renders in sync
-        # with the event stream, and Rich's refresh timer skips a burst of
-        # updates while a slow event consumer runs — at 4/s a tool event
-        # handled less than a quarter after the previous refresh can lose
-        # its redraw until a much later one.  1000/s closes that window;
+        # transient=True: the scratch frame erases itself on exit.  Combined
+        # with the row cap in _frame() that erase is always complete, which is
+        # what keeps the streamed (unparsed) copy out of scrollback.
+        # refresh_per_second=1000 (spctr-44): the running-handoff indicator's
+        # elapsed must redraw promptly when a forwarded event arrives.  Rich's
+        # refresh timer skips updates that land less than one interval after
+        # the previous refresh — at the default 4/s a foreign tool event
+        # during a fast-handling consumer could sit un-drawn for 250ms — and
         # Rich coalesces same-content frames, so the no-handoff case (AC3)
-        # never repaints.
+        # still never repaints.
         with Live(
             _frame(), console=self.console, transient=True, refresh_per_second=1000
         ) as live:

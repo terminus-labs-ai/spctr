@@ -270,7 +270,7 @@ async def test_indicator_persists_in_frame_and_clears_on_return():
     assert "← role-c · DONE · 23m 32s" in output         # return line, as today
     # The indicator is drawn into the live frame while the handoff runs.
     drawn = [f for f in frames if "role-c running · fid · " in f]
-    assert drawn, f"no live frame showed the running-handoff indicator"
+    assert drawn, "no live frame showed the running-handoff indicator"
     # Persistence: every live draw *between* the takeover and the return
     # shows the indicator — the failure this bead exists for is the line
     # vanishing from view while the handoff still runs.

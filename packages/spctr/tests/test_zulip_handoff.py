@@ -215,6 +215,7 @@ async def test_progress_placeholder_shows_running_handoff_and_reverts():
     # event; elapsed re-renders from the injected clock each time.
     assert updates[0] == "⚙ role-c running · 0 · 0m 0s"
     assert updates[1] == "⚙ role-c running · 1 · 0m 0s"
+    # The clock moved to 30s before this event; the next render reports it.
     assert updates[2] == "⚙ role-c running · 2 · 0m 30s"
     assert updates[3] == "⚙ role-c running · 3 · 1m 30s"
     # The foreign text never renders; the caller's own text drives the
