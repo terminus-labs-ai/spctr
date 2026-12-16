@@ -32,9 +32,10 @@ import os
 import re
 import signal
 import textwrap
+import time
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Callable, Iterable
 from uuid import uuid4
 
 from prompt_toolkit import PromptSession
@@ -674,6 +675,19 @@ def render_handoff_end(
     )
 
 
+def render_handoff_indicator(
+    agent: str, frame_id: str, elapsed_s: float, template: str | None = None
+) -> str:
+    """The persistent streaming-frame line for a running handoff (spctr-44)."""
+    if template is None:
+        template = _handoff_template("repl_handoff_indicator")
+    return template.format(
+        agent=agent,
+        frame_id=frame_id,
+        elapsed=_format_handoff_duration(elapsed_s),
+    )
+
+
 def _active_model_pointer() -> Path | None:
     """Path to the writable active-model pointer file, or None if unset.
 
@@ -743,9 +757,14 @@ class REPLInterface:
 
     name = "repl"
 
-    def __init__(self, console: Console | None = None) -> None:
+    def __init__(
+        self, console: Console | None = None, clock: Callable[[], float] = time.monotonic
+    ) -> None:
         self._running = False
         self.console: Console = console or Console(soft_wrap=True)
+        # Monotonic clock for the handoff indicator's elapsed time
+        # (spctr-44); a test seam, like the Zulip interface's `clock`.
+        self._clock = clock
         self._session: PromptSession | None = None
         self._stop_event: asyncio.Event | None = None
         # Snapshot fetched by the last /resume listing, so /resume <idx>
@@ -956,11 +975,28 @@ class REPLInterface:
         total_tool_calls = 0
         stream_exc: Exception | None = None
         committed_any = False
+        # spctr-44: the running handoff while one is active (AC1).  Set on
+        # AgentHandoffStart from the event and cleared on AgentHandoffEnd, so
+        # an ordinary turn never sees it and renders byte-identically (AC3).
+        handoff: AgentHandoffStart | None = None
 
         from rich.live import Live
 
+        def _handoff_indicator() -> str:
+            """Plain running-handoff text (styles added by the caller).
+
+            Used both for the live frame (yellow) and for the scrollback
+            copy printed when the frame ends (dim), so the two cannot drift.
+            """
+            return render_handoff_indicator(
+                handoff.agent,
+                handoff.frame_id,
+                self._clock() - handoff.started_at,
+                agent.config.repl_handoff_indicator,
+            )
+
         def _frame() -> Text:
-            """The live scratch frame: a tail of thinking + text that fits on screen.
+            """The live scratch frame: handoff indicator + thinking + text.
 
             Two rows of headroom below the cap keep the frame strictly shorter
             than the terminal even as the prompt and status lines move around,
@@ -970,10 +1006,16 @@ class REPLInterface:
             width = size.width
             max_rows = max(3, size.height - 4)
 
+            out = Text()
+            # The persistent running-handoff line stays at the top of the
+            # frame so the running agent is visible at any moment (spctr-44).
+            if handoff is not None:
+                out.append(_handoff_indicator(), style="yellow")
+                out.append("\n")
+
             body = _tail_rows("".join(text_acc), width, max_rows) if text_acc else ""
             remaining = max_rows - _rows(body, width) if body else max_rows
 
-            out = Text()
             if thinking_acc and remaining > 1:
                 head = _tail_rows("".join(thinking_acc), width, remaining - 1)
                 if head:
@@ -1008,10 +1050,16 @@ class REPLInterface:
                 )
                 committed_any = True
 
-        # transient=True: the scratch frame erases itself on exit.  Combined
-        # with the row cap in _frame() that erase is always complete, which is
-        # what keeps the streamed (unparsed) copy out of scrollback.
-        with Live(_frame(), console=self.console, transient=True) as live:
+        # refresh_per_second=1000: the elapsed indicator re-renders in sync
+        # with the event stream, and Rich's refresh timer skips a burst of
+        # updates while a slow event consumer runs — at 4/s a tool event
+        # handled less than a quarter after the previous refresh can lose
+        # its redraw until a much later one.  1000/s closes that window;
+        # Rich coalesces same-content frames, so the no-handoff case (AC3)
+        # never repaints.
+        with Live(
+            _frame(), console=self.console, transient=True, refresh_per_second=1000
+        ) as live:
             try:
                 async for ev in agent.stream_message(text):
                     if isinstance(ev, AgentHandoffStart):
@@ -1021,7 +1069,24 @@ class REPLInterface:
                             ev.frame_id,
                             agent.config.repl_handoff_start,
                         ))
+                        # Keep the frame showing who is running while the
+                        # handoff lasts (spctr-44, AC1).  `started_at` is the
+                        # event arrival on the same monotonic clock the
+                        # indicator reads; HandoffHandle.started stays
+                        # untouched (FR 7: read-only consumption).
+                        handoff = ev
+                        handoff.started_at = self._clock()
+                        # Re-render on each forwarded foreign event so the
+                        # indicator's elapsed time visibly advances during a
+                        # long handoff; caller events (frame_id None) render
+                        # as they always did.
+                        if ev.frame_id is not None:
+                            live.update(_frame())
                     elif isinstance(ev, AgentHandoffEnd):
+                        # The indicator leaves the frame before the return
+                        # line prints (AC1).
+                        handoff = None
+                        live.update(_frame())
                         _commit(live)
                         self.console.print(render_handoff_end(
                             ev.agent,

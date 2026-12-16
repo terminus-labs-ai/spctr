@@ -89,6 +89,7 @@ Built-in tools to register. Each entry:
 | `repl_handoff_start` | `→ {agent} took over · {frame_id}` | `{agent}`, `{frame_id}` |
 | `repl_handoff_end` | `← {agent} · {status} · {duration}` | `{agent}`, upper-cased `{status}`, `{duration}` as minutes and seconds |
 | `repl_handoff_stop` | `⏹ Stopping {agent}…` | `{agent}` |
+| `repl_handoff_indicator` | `{agent} running · {frame_id} · {elapsed}` | `{agent}`, `{frame_id}`, `{elapsed}` as minutes and seconds since the handoff started. Shown persistently in the streaming frame while the handoff runs; cleared when the frame returns |
 
 ### `agent.mcp_servers` (list[McpServerConfig])
 
@@ -636,6 +637,7 @@ zulip:
   tool_result_error_line: "✖ `{name}` - `{content}`"
   handoff_start_message: "→ {agent} took over ({frame_id})"
   handoff_end_message: "← {agent}: {status} in {duration}"
+  handoff_indicator_message: "⚙ {agent} running · {tool_count} · {elapsed}"
   stop_handoff_message: "⏹ stopped {agent}"
   stop_turn_message: "⏹ stopped"
   stop_idle_message: "nothing running"
@@ -675,6 +677,7 @@ zulip:
 | `tool_result_error_line` | str | ``"✖ `{name}` - `{content}`"`` | Stream mode: the line a failed tool result appends; same placeholders as `tool_result_ok_line`. Direct mode ignores it |
 | `handoff_start_message` | str | `"→ {agent} took over ({frame_id})"` | Stream mode: posted in the topic when a handoff takes over; `{agent}` and `{frame_id}` are filled from the handoff event. Direct mode ignores it |
 | `handoff_end_message` | str | `"← {agent}: {status} in {duration}"` | Stream mode: posted in the topic when a handoff returns; `{agent}`, `{status}` and the rounded `{duration}` in minutes and seconds are filled from the handoff event. Direct mode ignores it |
+| `handoff_indicator_message` | str | `"⚙ {agent} running · {tool_count} · {elapsed}"` | Stream mode: while a handoff runs, the topic's progress placeholder shows this instead of the caller's own progress; `{agent}` is the running role, `{tool_count}` the forwarded foreign tool events so far, `{elapsed}` the rounded time since the handoff started in minutes and seconds. Reverts to the normal progress render when the handoff returns. Direct mode ignores it |
 | `stop_handoff_message` | str | `"⏹ stopped {agent}"` | Stream mode: reply to `!stop` after cancelling this topic's active handoff. Direct mode ignores it |
 | `stop_turn_message` | str | `"⏹ stopped"` | Stream mode: reply to `!stop` after cancelling this topic's running turn and queued turns. Direct mode ignores it |
 | `stop_idle_message` | str | `"nothing running"` | Stream mode: reply to `!stop` when this topic has no running turn. Direct mode ignores it |

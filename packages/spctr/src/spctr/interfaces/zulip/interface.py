@@ -225,6 +225,38 @@ class _ProgressView:
         self._text = ""
         self._last_text_edit: float | None = None
         self._pending: asyncio.Task | None = None
+        # spctr-44: while set, renders show the running-handoff indicator
+        # instead of the caller's own tool lines and text.
+        self._handoff: AgentHandoffStart | None = None
+
+    def handoff_start(self, event: AgentHandoffStart) -> None:
+        """Switch the placeholder to the running-handoff indicator (spctr-44).
+
+        Foreign tool events count toward the indicator but never join
+        ``_lines``: when the handoff ends, the reverted render must show the
+        caller's own progress alone.
+        """
+        self._handoff = AgentHandoffStart(
+            frame_id=event.frame_id, agent=event.agent
+        )
+        self._handoff.started_at = self._now()
+        self._handoff.tool_events = 0
+        self._render()
+
+    def handoff_tool_event(self) -> None:
+        """Count one forwarded tool event and re-render the indicator.
+
+        A no-op outside an active handoff, so the foreign-event branch of
+        the event loop cannot resurrect a dead indicator.
+        """
+        if self._handoff is not None:
+            self._handoff.tool_events += 1
+            self._render()
+
+    def handoff_end(self) -> None:
+        """Revert the placeholder to the caller-text render (spctr-44)."""
+        self._handoff = None
+        self._render()
 
     def tool_start(self, event: AgentToolStart) -> None:
         if not self._config.tool_embed_enabled:
@@ -271,12 +303,20 @@ class _ProgressView:
     def _render(self) -> None:
         if self._placeholder_id is None:
             return
-        content = render_progress_message(
-            self._lines,
-            self._text,
-            self._config.thinking_message,
-            self._config.max_message_length,
-        )
+        handoff = self._handoff
+        if handoff is not None:
+            content = self._config.handoff_indicator_message.format(
+                agent=handoff.agent,
+                tool_count=handoff.tool_events,
+                elapsed=_format_handoff_duration(self._now() - handoff.started_at),
+            )
+        else:
+            content = render_progress_message(
+                self._lines,
+                self._text,
+                self._config.thinking_message,
+                self._config.max_message_length,
+            )
         if self._pending is not None and not self._pending.done():
             self._pending.cancel()
         self._pending = asyncio.ensure_future(self._edit(content))
@@ -1597,7 +1637,11 @@ class ZulipInterface:
                             agent=event.agent, frame_id=event.frame_id
                         )
                         await self._send_reply(channel_id, topic, text)
+                        # The placeholder carries the running-handoff
+                        # indicator until the frame returns (spctr-44, AC2).
+                        progress.handoff_start(event)
                     elif isinstance(event, AgentHandoffEnd):
+                        progress.handoff_end()
                         text = config.handoff_end_message.format(
                             agent=event.agent,
                             status=event.status,
@@ -1606,6 +1650,12 @@ class ZulipInterface:
                         await self._send_reply(channel_id, topic, text)
                     elif event.frame_id is not None:
                         # Foreign handoff frames never touch caller progress. (dec: dec-362)
+                        # While a handoff is active, foreign TOOL events only
+                        # tick the aggregate indicator — individual foreign
+                        # lines still never render (spctr-44 amends dec-362
+                        # for the aggregate only).
+                        if isinstance(event, (AgentToolStart, AgentToolResult)):
+                            progress.handoff_tool_event()
                         continue
                     elif isinstance(event, AgentTextDelta):
                         parts.append(event.text)

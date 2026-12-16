@@ -174,6 +174,8 @@ class ZulipConfig(BaseModel):
     tool_result_error_line: str = "✖ `{name}` - `{content}`"
     handoff_start_message: str = "→ {agent} took over ({frame_id})"
     handoff_end_message: str = "← {agent}: {status} in {duration}"
+    # spctr-44: replaces the placeholder text while a handoff runs.
+    handoff_indicator_message: str = "⚙ {agent} running · {tool_count} · {elapsed}"
     stop_handoff_message: str = "⏹ stopped {agent}"
     stop_turn_message: str = "⏹ stopped"
     stop_idle_message: str = "nothing running"

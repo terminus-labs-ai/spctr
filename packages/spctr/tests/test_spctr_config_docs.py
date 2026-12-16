@@ -35,6 +35,7 @@ ALLOWLIST: dict[str, str] = {
     "repl_handoff_start": "REPL handoff messages table (Agent section)",
     "repl_handoff_end": "REPL handoff messages table (Agent section)",
     "repl_handoff_stop": "REPL handoff messages table (Agent section)",
+    "repl_handoff_indicator": "REPL handoff messages table (Agent section)",
     "provenance_store_path": "Live reload > What needs a restart table; agent.resume prose",
     "memory_store_dsn": "Live reload > What needs a restart table",
 }

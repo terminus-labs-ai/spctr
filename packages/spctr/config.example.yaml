@@ -128,6 +128,7 @@ agent:
 repl_handoff_start: "→ {agent} took over · {frame_id}"
 repl_handoff_end: "← {agent} · {status} · {duration}"
 repl_handoff_stop: "⏹ Stopping {agent}…"
+repl_handoff_indicator: "{agent} running · {frame_id} · {elapsed}"
 
 # LLM endpoints. "default" is required. Additional named endpoints are optional.
 models:
@@ -252,6 +253,7 @@ pipeline:
 #   tool_result_error_line: "✖ `{name}` - `{content}`"
 #   handoff_start_message: "→ {agent} took over ({frame_id})"
 #   handoff_end_message: "← {agent}: {status} in {duration}"
+#   handoff_indicator_message: "⚙ {agent} running · {tool_count} · {elapsed}"
 #   stop_handoff_message: "⏹ stopped {agent}"
 #   stop_turn_message: "⏹ stopped"
 #   stop_idle_message: "nothing running"

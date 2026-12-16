@@ -428,6 +428,8 @@ class SpctrConfig(BaseModel):
     repl_handoff_start: str = "→ {agent} took over · {frame_id}"
     repl_handoff_end: str = "← {agent} · {status} · {duration}"
     repl_handoff_stop: str = "⏹ Stopping {agent}…"
+    # spctr-44: persistent line in the streaming frame while a handoff runs.
+    repl_handoff_indicator: str = "{agent} running · {frame_id} · {elapsed}"
     discord: DiscordConfig | None = None
     zulip: ZulipConfig | None = None
     provenance_store_path: str | None = Field(
