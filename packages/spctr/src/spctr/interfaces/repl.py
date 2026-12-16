@@ -764,7 +764,7 @@ class REPLInterface:
         self.console: Console = console or Console(soft_wrap=True)
         # Monotonic clock for the handoff indicator's elapsed time
         # (spctr-44); a test seam, like the Zulip interface's `clock`.
-        self._clock = clock
+        self._monotonic = clock
         self._session: PromptSession | None = None
         self._stop_event: asyncio.Event | None = None
         # Snapshot fetched by the last /resume listing, so /resume <idx>
@@ -991,7 +991,7 @@ class REPLInterface:
             return render_handoff_indicator(
                 handoff.agent,
                 handoff.frame_id,
-                self._clock() - handoff.started_at,
+                self._monotonic() - handoff.started_at,
                 agent.config.repl_handoff_indicator,
             )
 
@@ -1075,7 +1075,7 @@ class REPLInterface:
                         # indicator reads; HandoffHandle.started stays
                         # untouched (FR 7: read-only consumption).
                         handoff = ev
-                        handoff.started_at = self._clock()
+                        handoff.started_at = self._monotonic()
                         # Re-render on each forwarded foreign event so the
                         # indicator's elapsed time visibly advances during a
                         # long handoff; caller events (frame_id None) render
