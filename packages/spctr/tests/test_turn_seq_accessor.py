@@ -290,9 +290,9 @@ def test_interfaces_call_sites_use_the_public_surface():
     assert "create_session(session.session_id)" in discord
     assert "session.turn_seq =" not in discord
     repl = (SRC_ROOT / "interfaces" / "repl.py").read_text(encoding="utf-8")
-    # Takeover adopts the key, then SR2's own load does the restore.
-    assert "agent.session_id = session_id" in repl
-    assert "agent.restore_history()" in repl
+    # The facade validates the target through SR2 before switching.
+    assert "agent.session_id = session_id" not in repl
+    assert "agent.restore_history(session_id)" in repl
     assert "seed_turn_seq" not in repl
 
 
@@ -325,8 +325,8 @@ def test_repl_takeover_code_holds_no_private_engine_walk():
     (session_id + restore_history) and holds no ``_engine`` reference."""
     src = inspect.getsource(REPLInterface._cmd_resume)
     src += inspect.getsource(REPLInterface._takeover)
-    assert "agent.restore_history()" in src
-    assert "agent.session_id =" in src
+    assert "agent.restore_history(session_id)" in src
+    assert "agent.session_id =" not in src
     assert "_engine" not in src
     assert "seed_turn_seq" not in src
 

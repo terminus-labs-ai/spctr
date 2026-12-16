@@ -29,9 +29,11 @@ spctr catches SR2's ToolLoopLimitError and stops.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, AsyncIterator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, AsyncIterator, Iterator
 
 if TYPE_CHECKING:
+    from sr2 import LoadResult
     from sr2.pipeline.tracing import Tracer
 
     from spctr.session import Session
@@ -144,24 +146,24 @@ class Agent:
         """
         self._session.seed_turn_seq(turn_seq)
 
-    async def restore_history(self) -> Any:
-        """Load the facade's Session conversation from the store (spctr-47).
+    async def restore_history(self, session_id: str | None = None) -> LoadResult:
+        """Load the current conversation, or take over a readable nonempty one."""
+        if session_id is None:
+            return await self._session.restore_history()
+        with self._candidate_session(session_id) as candidate:
+            result = await candidate.restore_history()
+            if not result.failed and result.messages:
+                self._adopt_session(candidate)
+            return result
 
-        Passthrough to ``Session.restore_history``: SR2 rebuilds this frame's
-        resumable history from the provenance store, returning the
-        ``LoadResult`` (messages, interrupted, failed). Used by an interface
-        adopting a key mid-process — the identity switch comes first, so
-        this loads the *adopted* key's conversation (spc-132).
-        """
-        return await self._session.restore_history()
-
-    async def import_history(self, messages: list) -> None:
-        """Append a transcript to an empty conversation (spctr-47, FR 9).
-
-        Used by ``/load`` and the Zulip cold-topic backlog path; raises
-        ``ConversationNotEmptyError`` when the frame already has entries.
-        """
-        await self._session.sr2.import_history(messages)
+    async def import_history(self, messages: list, *, session_id: str | None = None) -> None:
+        """Import into an empty conversation. Switch keys only on success."""
+        if session_id is None:
+            await self._session.sr2.import_history(messages)
+            return
+        with self._candidate_session(session_id) as candidate:
+            await candidate.sr2.import_history(messages)
+            self._adopt_session(candidate)
 
     @property
     def reminders(self) -> Any:
@@ -308,15 +310,21 @@ class Agent:
         self._session.defer_reset()
 
     def _replace_session(self, frame_id: str) -> None:
-        """Swap in a fresh Session, carrying over the tracer and any run context.
+        self._adopt_session(self.create_session(frame_id))
 
-        Re-applying the context makes the replacement open its own session log.
-        """
-        old = self._session
-        ctx = old.run_context
-        old.close()
-        self._session = self._runtime.new_session(
-            frame_id=frame_id, tracer=self._tracer
-        )
-        if ctx is not None:
-            self._session.set_run_context(ctx)
+    @contextmanager
+    def _candidate_session(self, frame_id: str) -> Iterator[Session]:
+        """Release a target rejected by SR2 or abandoned under cancellation."""
+        candidate = self.create_session(frame_id)
+        try:
+            yield candidate
+        finally:
+            if candidate is not self._session:
+                candidate.close()
+
+    def _adopt_session(self, candidate: Session) -> None:
+        """Open the new frame's log under the same run context."""
+        if self.run_context is not None:
+            candidate.set_run_context(self.run_context)
+        self._session.close()
+        self._session = candidate

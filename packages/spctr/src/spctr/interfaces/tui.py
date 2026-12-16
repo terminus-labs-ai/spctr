@@ -26,7 +26,7 @@ from textual.app import App, ComposeResult
 from textual.widgets import Footer, Header, Input, RichLog, Static
 
 from spctr.core import RunContext, RunMode
-from spctr.interfaces.repl import _mint_repl_key
+from spctr.interfaces.repl import _import_session
 from spctr.events import (
     AgentDone,
     AgentEvent,
@@ -456,10 +456,7 @@ class SpctrTUI(App):
         try:
             data = json.loads(path.read_text())
             messages = _deserialize_history(data)
-            # spctr-47: a /load starts a new conversation id and imports the
-            # transcript through SR2, so history stays store-owned.
-            self.agent.session_id = _mint_repl_key(self.agent.config.agent.name)
-            await self.agent.import_history(messages)
+            await _import_session(self.agent, messages)
             log.write(f"[green]Session loaded from {path} ({len(messages)} messages)[/green]")
         except Exception as e:
             log.write(f"[red]Error loading session: {e}[/red]")

@@ -35,6 +35,7 @@ import textwrap
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable
+from uuid import uuid4
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import Completer, Completion, FuzzyWordCompleter
@@ -457,13 +458,20 @@ def _needs_repl_key(session_id: str, name: str) -> bool:
     return session_id == f"{name}-default"
 
 
+async def _import_session(agent: "Agent", messages: list) -> None:
+    """Each /load gets a fresh key, even within the same clock second."""
+    key = f"{_mint_repl_key(agent.config.agent.name)}-{uuid4().hex}"
+    await agent.import_history(messages, session_id=key)
+
+
 def _is_repl_minted_key(session_id: str, name: str) -> bool:
     """True when ``session_id`` was minted by this interface (``/new``).
 
     ``/new`` replaces a key the REPL minted (``<name>-repl-<stamp>``) with a
     fresh stamp; a key the operator supplied keeps the shipped fallback.
     """
-    return re.match(rf"^{re.escape(name)}-repl-\d{{8}}-\d{{6}}$", session_id) is not None
+    pattern = rf"{re.escape(name)}-repl-\d{{8}}-\d{{6}}(?:-[0-9a-f]{{32}})?"
+    return re.fullmatch(pattern, session_id) is not None
 
 
 def render_session_listing(
@@ -1331,30 +1339,20 @@ class REPLInterface:
             self.console.print(markup, style=style or None)
 
     async def _takeover(self, agent: "Agent", store, session_id: str) -> None:
-        """Adopt an archived session's key, then load its conversation (spctr-47).
-
-        The head check reads the target's archive *before* the identity
-        switch, so an unknown or empty key fails without touching the
-        running conversation.  SR2 loads the adopted key's conversation
-        itself — the rebuild renders the checkpoint plus the tail, the
-        interrupted marker and rewinds included.
-        """
+        """Adopt the key only once SR2 has loaded a nonempty archive."""
         try:
-            head = await store.conversation_head(session_id)
+            result = await agent.restore_history(session_id)
         except Exception:  # defensive: surface a read failure, no switch
             self.console.print(f"[red]Could not restore {session_id}.[/red]")
             return
-        if head is None:
-            self.console.print(f"[red]No archived conversation for {session_id}.[/red]")
-            return
-
-        agent.session_id = session_id
-        result = await agent.restore_history()
         if result.failed:
             self.console.print(
                 f"[red]Could not read the archive for {session_id}[/red] "
-                "[dim](restore failed, empty history)[/dim]"
+                "[dim](restore failed, empty history) — no switch.[/dim]"
             )
+            return
+        if not result.messages:
+            self.console.print(f"[red]No archived conversation for {session_id}.[/red]")
             return
         self._listing = []
         markup, style = render_takeover_line(
@@ -1386,10 +1384,7 @@ class REPLInterface:
             return
         try:
             messages = load_session(path)
-            # spctr-47: a /load starts a new conversation id and imports the
-            # transcript through SR2, so history stays store-owned.
-            agent.session_id = _mint_repl_key(agent.config.agent.name)
-            await agent.import_history(messages)
+            await _import_session(agent, messages)
             self.console.print(f"[green]Session loaded from {path} ({len(messages)} messages)[/green]")
         except Exception as e:
             self.console.print(f"[red]Error loading session: {e}[/red]")

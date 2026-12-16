@@ -470,6 +470,7 @@ class _TurnArchivist:
         authority: ContextAuthority,
         *,
         author: str | None = None,
+        importing: bool = False,
     ) -> str | None:
         """Append one SR2-visible payload item, stamped with turn/seq order.
 
@@ -515,6 +516,9 @@ class _TurnArchivist:
         try:
             await self._store.write(entry)
         except Exception:
+            if importing:
+                # A file import must fail before the caller adopts its key.
+                raise
             logger.exception(
                 "turn archive write failed (session=%s turn=%s seq=%s)",
                 self._session_id,
@@ -980,12 +984,14 @@ class SR2:
                     ContextReason.USER_INPUT,
                     ContextAuthority.USER,
                     author="user",
+                    importing=True,
                 )
             else:
                 await self._turn_archivist.archive(
                     message,
                     ContextReason.ASSISTANT_OUTPUT,
                     ContextAuthority.AGENT_TENTATIVE,
+                    importing=True,
                 )
         self._loaded = True
         self._loaded_head = self._turn_archivist._prev_id

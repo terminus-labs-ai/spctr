@@ -110,7 +110,9 @@ def _make_mock_agent(
 
     # spctr-47: /load imports the transcript through SR2; the double keeps
     # the observable effect — history grows by the imported messages.
-    async def _import_history(messages):
+    async def _import_history(messages, *, session_id):
+        agent.session_id = session_id
+        agent.history = []
         agent.history.extend(messages)
 
     agent.import_history = AsyncMock(side_effect=_import_history)

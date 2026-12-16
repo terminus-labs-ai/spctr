@@ -202,9 +202,8 @@ def _takeover_agent(session_id: str, store, *llm_rounds) -> Agent:
 
     The old ``_TakeoverAgent`` double pinned the removed seams (writable
     ``history``, ``seed_turn_seq`` re-seat by the interface). The shipped
-    takeover now works through the real surface: ``agent.session_id =``
-    replaces the Session, ``agent.restore_history()`` runs SR2's own load,
-    and SR2 seats ``turn_seq`` from the archive it just read.
+    takeover uses SR2's own load on a candidate Session. SR2 seats
+    ``turn_seq`` from the archive it just read.
     """
     from unittest.mock import patch
 
@@ -611,7 +610,8 @@ def test_ac12_c3_unknown_key_and_missing_store_switch_nothing(tmp_path, monkeypa
     store.get_session.assert_not_awaited()
 
 
-def test_takeover_restore_failure_switches_nothing(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ["head", "read", "empty"])
+def test_takeover_restore_failure_switches_nothing(tmp_path, monkeypatch, failure):
     """A restore failure (unreadable archive) must not adopt the key or touch
     the running conversation (FR 11: a key that cannot be read prints an
     error and does not switch)."""
@@ -619,21 +619,32 @@ def test_takeover_restore_failure_switches_nothing(tmp_path, monkeypatch):
     store = MagicMock(spec=InMemoryProvenanceStore)
     store.list_sessions = AsyncMock(return_value=[SessionSummary(P, 1, BASE)])
     store.conversation_head = AsyncMock(return_value="head-1")
-    store.get_session = AsyncMock(side_effect=OSError("unreadable"))
+    store.get_session = AsyncMock(return_value=[])
+    if failure == "head":
+        store.conversation_head.side_effect = OSError("unreadable")
+    if failure == "read":
+        store.get_session.side_effect = OSError("unreadable")
     agent = _takeover_agent("miranda-default", store)
     iface, lines = _capturing_iface(tmp_path, monkeypatch)
+    current = agent._session
 
     async def scenario():
+        await agent.handle_user_message("live")
         await iface._cmd_resume(agent, "1")  # listed, but the read fails
 
     asyncio.run(scenario())
 
-    # spctr-47: the head check passes first, so the key is adopted and the
-    # fresh session's load fails empty — the error reports that.
-    assert agent.session_id == P
-    assert agent.history == []
-    assert any("restore failed" in ln and P in ln for ln in lines)
-    store.get_session.assert_awaited()
+    assert agent._session is current
+    assert agent.session_id == "miranda-default"
+    assert _roles_texts(agent.history) == [("user", "live"), ("assistant", "done")]
+    if failure == "empty":
+        assert lines == [f"No archived conversation for {P}."]
+    else:
+        assert lines == [f"Could not read the archive for {P} (restore failed, empty history) — no switch."]
+    if failure == "head":
+        store.get_session.assert_not_awaited()
+    else:
+        store.get_session.assert_awaited_once_with(P)
 
 
 def test_takeover_unknown_key_switches_nothing(tmp_path, monkeypatch):
@@ -907,9 +918,7 @@ def test_ac15_c4_failed_and_empty_takeovers_print_no_replay(tmp_path, monkeypatc
     agent, lines = asyncio.run(run_case(failed))
     assert any("restore failed" in ln and P in ln for ln in lines)
     assert not any("You:" in ln for ln in lines)
-    # spctr-47: the head check passed, so the key was adopted and the fresh
-    # session loaded empty — nothing replays.
-    assert agent.session_id == P
+    assert agent.session_id == "miranda-default"
     assert agent.history == []
 
     # Empty archive under an exact key: the "no archived conversation" line
@@ -1547,3 +1556,58 @@ def test_ac20_takeover_save_and_load_through_sr2(tmp_path, monkeypatch):
         assert "echo answer" in loaded_texts
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("interface", ["repl", "tui"])
+async def test_load_same_second_keeps_archives_and_failed_import_keeps_session(
+    tmp_path, monkeypatch, interface
+):
+    from spctr.core import RunContext, RunMode
+    from spctr.interfaces.tui import SpctrTUI
+
+    store = await _seeded_store([("explicit", 1, BASE)])
+    agent = _takeover_agent("explicit", store)
+    agent._tracer = MagicMock()
+    agent.session_id = "explicit"
+    context = RunContext(interface=interface, mode=RunMode.INTERACTIVE, source="/tmp")
+    agent.set_run_context(context)
+    await agent.restore_history()
+    original = await store.get_session("explicit")
+    assert not repl_mod._is_repl_minted_key("explicit", "miranda")
+    clock = MagicMock()
+    clock.now.return_value = BASE
+    monkeypatch.setattr(repl_mod, "datetime", clock)
+    iface, lines = _capturing_iface(tmp_path, monkeypatch)
+    path = tmp_path / "saved.json"
+
+    async def load(prompt):
+        repl_mod.save_session([_msg("user", prompt), _msg("assistant", "answer")], path)
+        if interface == "repl":
+            await iface._cmd_load(agent, str(path))
+        else:
+            await SpctrTUI(agent)._cmd_load(str(path), MagicMock(write=lines.append))
+
+    await load("first")
+    first = agent.session_id
+    assert repl_mod._is_repl_minted_key(first, "miranda")
+    assert _roles_texts(agent.history) == [("user", "first"), ("assistant", "answer")]
+    first_entries = await store.get_session(first)
+    assert len(first_entries) == 2
+    await load("second")
+    second = agent.session_id
+    assert len({"explicit", first, second}) == 3
+    assert repl_mod._is_repl_minted_key(second, "miranda")
+    assert _roles_texts(agent.history) == [("user", "second"), ("assistant", "answer")]
+    assert await store.get_session("explicit") == original
+    assert await store.get_session(first) == first_entries
+    second_entries = await store.get_session(second)
+    assert len(second_entries) == 2
+
+    current = agent._session
+    store.write = AsyncMock(side_effect=OSError("archive unavailable"))
+    await load("third")
+    assert "Error loading session" in lines[-1]
+    assert agent.session_id == second and agent._session is current
+    assert agent.run_context is context and current._tracer is agent._tracer
+    assert _roles_texts(agent.history) == [("user", "second"), ("assistant", "answer")]
+    assert await store.get_session(second) == second_entries
