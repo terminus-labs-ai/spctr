@@ -162,7 +162,7 @@ class Agent:
             await self._session.sr2.import_history(messages)
             return
         with self._candidate_session(session_id) as candidate:
-            await candidate.sr2.import_history(messages)
+            await candidate.sr2.import_history(messages, require_write=True)
             self._adopt_session(candidate)
 
     @property

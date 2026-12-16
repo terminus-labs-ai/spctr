@@ -108,7 +108,6 @@ class Session:
         # stream_message call rebinds it to its own fresh list at turn start
         # (see the invariant comment at the accumulation site).
         self._stop_text_acc: list[str] = []
-        self._resume_result: LoadResult | None = None
         self._restore_failed_notice: str | None = None
         self._restore_notice_shown = False
         self._reset_pending = False
@@ -197,6 +196,7 @@ class Session:
             token_counter=CharacterTokenCounter(),
             session_id=self.frame_id,
             agent_name=self.config.agent.name,
+            on_turn_load=self._on_turn_load,
             tool_source=self._registry,
             tracer=tracer,
             tool_executor=self._execute_tool,
@@ -251,10 +251,16 @@ class Session:
         reply.
         """
         async with self._lock:
-            if self._resume_result is None:
-                self._resume_result = await self.sr2.load()
-                self._park_restore_notice(self._resume_result)
-            return self._resume_result
+            self._refresh_sr2_if_stale()
+            result = await self.sr2.load()
+            self._park_restore_notice(result)
+            return result
+
+    def _on_turn_load(self, result: LoadResult) -> None:
+        """Observe SR2's freshness check without reading the store twice."""
+        self._park_restore_notice(result)
+        for record in self.sr2.drain_load_records():
+            self._log_event("session.rebuild", record)
 
     def defer_reset(self) -> None:
         """Rewind this frame's archive on the next turn (spctr-47, FR 8).
@@ -616,21 +622,7 @@ class Session:
                 # first turn — the session_rewind entry persists the reset so
                 # a later load never brings the old turns back.
                 self._reset_pending = False
-                loaded = None
                 await self.sr2.reset()
-            else:
-                # spctr-47: run the freshness check here so a failed load can
-                # lead the reply with the restore notice; SR2's turn repeats
-                # the same head check (no-op when nothing changed).
-                loaded = await self.sr2.load()
-            if loaded is not None:
-                self._park_restore_notice(loaded)
-            for record in self.sr2.drain_load_records():
-                self._log_event("session.rebuild", record)
-            if self._restore_failed_notice is not None:
-                notice = self._restore_failed_notice
-                self._restore_failed_notice = None
-                yield AgentTextDelta(text=notice + "\n\n")
             # spctr-22 (FR 8): the current turn's user Message carries the
             # image blocks alongside the text, so the request's final user
             # message holds text + image parts, not a text-only claim.
@@ -648,6 +640,10 @@ class Session:
                 async for ev in self._with_handoff_events(
                     self.sr2.turn(user_input=increment)
                 ):
+                    if self._restore_failed_notice is not None:
+                        notice = self._restore_failed_notice
+                        self._restore_failed_notice = None
+                        yield AgentTextDelta(text=notice + "\n\n")
                     if isinstance(ev, AgentEvent):
                         yield ev
                         continue

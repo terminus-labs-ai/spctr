@@ -10,7 +10,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, AsyncIterator
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -163,11 +163,29 @@ async def test_ac15_sr2_rebuild_keeps_tool_rounds(store_path, tmp_path):
 # ---------------------------------------------------------------------------
 
 
+async def test_session_checks_head_once_and_explicit_restore_reflects_live_state():
+    agent = _agent(ScriptedLLM(_text("one"), _text("two")))
+    store = agent.provenance_store
+    assert await agent.restore_history() == LoadResult(0, interrupted=False, failed=False)
+    await agent.import_history([
+        Message(role="user", content=[TextBlock(text="question")]),
+        Message(role="assistant", content=[TextBlock(text="answer")]),
+    ])
+    assert await agent.restore_history() == LoadResult(2, interrupted=False, failed=False)
+    await agent.handle_user_message("first")
+    store.conversation_head = AsyncMock(wraps=store.conversation_head)
+    store.get_session = AsyncMock(wraps=store.get_session)
+    await agent.handle_user_message("second")
+    store.conversation_head.assert_awaited_once_with(agent.session_id)
+    assert await agent.restore_history() == LoadResult(6, interrupted=False, failed=False)
+    assert store.conversation_head.await_count == 2
+    store.get_session.assert_not_awaited()
+    await agent.aclose()
+
+
 async def test_ac16_failing_store_read_emits_notice_once():
     """AC16-r1: when the store read fails, the restore-failed notice leads
     the next reply exactly once."""
-    from unittest.mock import AsyncMock
-
     llm = ScriptedLLM(_text("reply-1"), _text("reply-2"))
     agent = _agent(llm)
     session = agent.create_session("ac16")

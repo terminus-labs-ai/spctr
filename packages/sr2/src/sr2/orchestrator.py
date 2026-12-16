@@ -470,14 +470,14 @@ class _TurnArchivist:
         authority: ContextAuthority,
         *,
         author: str | None = None,
-        importing: bool = False,
+        require_write: bool = False,
     ) -> str | None:
         """Append one SR2-visible payload item, stamped with turn/seq order.
 
         ``meta["author"]`` (FR 1) is ``author`` when given (``"user"``
         for user input) else this archivist's agent name. Returns the stored
-        entry's id, or None when the write failed (logged and swallowed, as
-        before — the archive must never crash a turn).
+        entry's id, or None when a best-effort write failed. Only explicit
+        imports can require the write to succeed.
         """
         genesis = self._prev_id is None
         # The store holds copies: the caller's blocks are stamped with
@@ -516,15 +516,14 @@ class _TurnArchivist:
         try:
             await self._store.write(entry)
         except Exception:
-            if importing:
-                # A file import must fail before the caller adopts its key.
-                raise
             logger.exception(
                 "turn archive write failed (session=%s turn=%s seq=%s)",
                 self._session_id,
                 self.turn_seq,
                 self._seq,
             )
+            if require_write:
+                raise
             return None
         self._prev_id = entry.id
         self.last_position = (self.turn_seq, self._seq)
@@ -581,6 +580,7 @@ class SR2:
         run_context_provider: Callable[[], dict[str, str] | None] | None = None,
         skill_catalog_provider: Callable[[], list[tuple[str, str]]] | None = None,
         tool_source: "ToolSource | None" = None,
+        on_turn_load: Callable[[LoadResult], None] | None = None,
     ) -> None:
         # Normalise: bare LLMCallable → single-entry dict under "default".
         # Dict form: no "default" key requirement — callers may use any key names.
@@ -671,7 +671,8 @@ class SR2:
         # its own appends move it forward so they never trigger a rebuild.
         self._loaded = False
         self._loaded_head: str | None = None
-        self._last_load = LoadResult(0, interrupted=False, failed=False)
+        self._interrupted = False
+        self._on_turn_load = on_turn_load
         self._load_records: list[dict] = []
         """Rebuild events for the session log (reason, checkpoint, count)."""
         self._conversation_fallback: list[Message] = []
@@ -839,13 +840,17 @@ class SR2:
             if isinstance(resolver, SessionResolver)
         ]
 
+    def _loaded_history(self) -> list[Message]:
+        resolvers = self._session_resolvers()
+        return resolvers[0].history if resolvers else self._conversation_fallback
+
     def conversation(self) -> list[Message]:
         """A copy of the rendered conversation as currently loaded (FR 10)."""
-        resolvers = self._session_resolvers()
-        history = (
-            resolvers[0].history if resolvers else self._conversation_fallback
-        )
-        return [m.model_copy(deep=True) for m in history]
+        return [m.model_copy(deep=True) for m in self._loaded_history()]
+
+    def _current_load(self) -> LoadResult:
+        """Own writes advance the head without rebuilding the loaded history."""
+        return LoadResult(len(self._loaded_history()), self._interrupted, failed=False)
 
     def drain_load_records(self) -> list[dict]:
         """Pop the rebuild events recorded since the last drain (observability NFR)."""
@@ -874,8 +879,7 @@ class SR2:
                         self.session_id,
                     )
             self._loaded = True
-            self._last_load = LoadResult(0, interrupted=False, failed=False)
-            return self._last_load
+            return self._current_load()
         if self.provenance_store is None:
             # No store to read: report failed once (the caller's one-shot
             # notice consumes it) instead of an AttributeError every turn.
@@ -885,20 +889,18 @@ class SR2:
                     self.session_id,
                 )
                 self._loaded = True
-                self._last_load = LoadResult(0, interrupted=False, failed=True)
-            return self._last_load
+            return LoadResult(0, interrupted=False, failed=True)
         try:
             head = await self.provenance_store.conversation_head(self.session_id)
             if self._loaded and head == self._loaded_head:
-                return self._last_load
+                return self._current_load()
             if head is None:
                 # Nothing in the store: nothing to rebuild — keep whatever
                 # the resolvers already hold (a manually seeded history is
                 # untouched by an empty first load).
                 self._loaded = True
                 self._loaded_head = None
-                self._last_load = LoadResult(0, interrupted=False, failed=False)
-                return self._last_load
+                return self._current_load()
             reason = "first_load" if not self._loaded else "head_changed"
             result = await self._rebuild(reason)
             self._loaded = True
@@ -909,8 +911,7 @@ class SR2:
                 "conversation load failed (session=%s)", self.session_id
             )
             self._loaded = True
-            self._last_load = LoadResult(0, interrupted=False, failed=True)
-            return self._last_load
+            return LoadResult(0, interrupted=False, failed=True)
 
     async def reset(self) -> None:
         """Drop every turn: append a ``session_rewind`` entry and rebuild (FR 8)."""
@@ -961,13 +962,16 @@ class SR2:
         await self._rebuild("head_changed")
         return user_blocks or None
 
-    async def import_history(self, messages: list[Message]) -> None:
+    async def import_history(
+        self, messages: list[Message], *, require_write: bool = False
+    ) -> None:
         """Append messages to an empty conversation as one imported turn (FR 9).
 
         Assistant-role messages are authored by this agent, user-role
         messages ``"user"``. Raises :class:`ConversationNotEmptyError`
         and writes nothing whenever the conversation already has a head,
-        including one whose turns are all rewound.
+        including one whose turns are all rewound. A caller about to switch
+        to a new conversation can require successful archive writes first.
         """
         head = await self.provenance_store.conversation_head(self.session_id)
         if head is not None:
@@ -985,17 +989,18 @@ class SR2:
                     ContextReason.USER_INPUT,
                     ContextAuthority.USER,
                     author="user",
-                    importing=True,
+                    require_write=require_write,
                 )
             else:
                 await self._turn_archivist.archive(
                     message,
                     ContextReason.ASSISTANT_OUTPUT,
                     ContextAuthority.AGENT_TENTATIVE,
-                    importing=True,
+                    require_write=require_write,
                 )
         self._loaded = True
         self._loaded_head = self._turn_archivist._prev_id
+        self._interrupted = False
         self._engine.seed(seeded)
         self._conversation_fallback = seeded
 
@@ -1095,9 +1100,16 @@ class SR2:
             else:
                 raise ValueError("Invalid archive seq")
         if unnumbered:
-            start = max((e.meta["seq"] for e in archive), default=-1) + 1
-            for seq, entry in enumerate(unnumbered, start):
+            # Positions must remain stable when later turns are appended.
+            next_seq = {}
+            for entry in archive:
+                turn = entry.meta["turn_seq"]
+                next_seq[turn] = max(next_seq.get(turn, 0), entry.meta["seq"] + 1)
+            for entry in unnumbered:
+                turn = entry.meta["turn_seq"]
+                seq = next_seq.get(turn, 0)
                 archive.append(replace(entry, meta={**entry.meta, "seq": seq}))
+                next_seq[turn] = seq + 1
         archive.sort(key=self._position)
         return archive
 
@@ -1142,8 +1154,7 @@ class SR2:
         self._engine.seed(rendered)
         self._conversation_fallback = [m.model_copy() for m in rendered]
 
-        result = LoadResult(len(rendered), interrupted=interrupted, failed=False)
-        self._last_load = result
+        self._interrupted = interrupted
         self._load_records.append(
             {
                 "reason": reason,
@@ -1151,7 +1162,7 @@ class SR2:
                 "messages": len(rendered),
             }
         )
-        return result
+        return self._current_load()
 
     def _render_conversation(
         self, entries: list[Entry], archive: list[Entry]
@@ -1942,7 +1953,9 @@ class SR2:
 
         # FR 2: load the conversation — one
         # conversation_head check per turn; rebuild only on a head change.
-        await self.load()
+        loaded = await self.load()
+        if self._on_turn_load is not None:
+            self._on_turn_load(loaded)
 
         # Reset all pipeline components so turn 2+ re-fires them.
         self._engine.reset_execution_counts()
@@ -1980,6 +1993,7 @@ class SR2:
                 author="user",
             )
             self._turn_open = input_id is not None
+            self._interrupted = False
             await self._engine.run_loop()
             in_band_errors.extend(self._engine.bus.get_errors())
 

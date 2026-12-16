@@ -63,6 +63,7 @@ def attach(mock_sr2: MagicMock) -> MagicMock:
 
     def _round(events):
         async def _turn(user_input=None, **_kwargs):
+            await mock_sr2.load()
             record_turn(history, user_input, events)
             for ev in events:
                 yield ev

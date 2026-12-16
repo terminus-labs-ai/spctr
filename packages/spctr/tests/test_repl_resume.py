@@ -31,6 +31,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sr2 import LoadResult
 from sr2.models import Message, TextBlock
 from sr2.protocols.llm import StreamEvent
 from sr2.pipeline.provenance import (
@@ -259,13 +260,13 @@ def test_runtime_provenance_store_property_tracks_initialize(tmp_path):
 def test_agent_restore_history_passthrough_delegates_to_session():
     agent = Agent(_config(), session_id="custom")
     session = agent._session
+    session.sr2.load = AsyncMock(return_value=LoadResult(2, interrupted=True, failed=False))
+    session.restore_history = AsyncMock(wraps=session.restore_history)
 
-    async def scenario():
-        result = await agent.restore_history()
-        return result, session._resume_result
-
-    result, session_result = asyncio.run(scenario())
-    assert result is session_result  # same object: a pure passthrough
+    result = asyncio.run(agent.restore_history())
+    session.restore_history.assert_awaited_once_with()
+    session.sr2.load.assert_awaited_once_with()
+    assert result is session.sr2.load.return_value
 
 
 # ---------------------------------------------------------------------------

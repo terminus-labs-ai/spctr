@@ -42,6 +42,7 @@ from sr2.models import Message, TextBlock, ToolResultBlock, ToolUseBlock
 from sr2.orchestrator import (
     CONVERSATION_CHECKPOINT_LAYER,
     ConversationNotEmptyError,
+    LoadResult,
     SR2,
     SESSION_REWIND_LAYER,
 )
@@ -231,7 +232,9 @@ async def test_ac3_unchanged_head_skips_the_full_session_read():
     await _run_turn(sr2, "two")
 
     get_session.assert_not_awaited()
-    conversation_head.assert_awaited()
+    conversation_head.assert_awaited_once_with("s")
+    assert await sr2.load() == LoadResult(4, interrupted=False, failed=False)
+    get_session.assert_not_awaited()
     await sr2.aclose()
 
 
@@ -528,6 +531,9 @@ async def test_ac6_dangling_tool_use_closed_with_interrupted_marker():
         and "[This turn was interrupted by a restart before it finished.]" in b.text
         for m in history[-1:] for b in m.content
     ), "the closed turn must end with the interrupted marker"
+    assert await sr2.load() == LoadResult(2, interrupted=True, failed=False)
+    await _run_turn(sr2, "continue")
+    assert await sr2.load() == LoadResult(4, interrupted=False, failed=False)
     await sr2.aclose()
 
 
@@ -723,6 +729,7 @@ async def test_ac11_import_on_empty_then_refused_on_non_empty():
         Message(role="user", content=[TextBlock(text="backlog-q")]),
         Message(role="assistant", content=[TextBlock(text="backlog-a")]),
     ])
+    assert await sr2.load() == LoadResult(2, interrupted=False, failed=False)
     await _run_turn(sr2, "now")
 
     messages = llm.stream_calls[-1].messages
@@ -746,6 +753,19 @@ async def test_ac11_import_on_empty_then_refused_on_non_empty():
         getattr(b, "text", "")
         for m in sr2.conversation() for b in m.content
     )
+    await sr2.aclose()
+
+
+async def test_best_effort_archive_failures_keep_backlog_and_live_turn(caplog):
+    store = InMemoryProvenanceStore()
+    store.write = AsyncMock(side_effect=OSError("unavailable"))
+    sr2 = _make_sr2(MockLLM(), store=store)
+    await sr2.import_history([Message(role="assistant", content=[TextBlock(text="backlog")])])
+    await _run_turn(sr2, "live")
+    assert [(m.role, m.content[0].text) for m in sr2.conversation()] == [
+        ("assistant", "backlog"), ("user", "live"), ("assistant", "Hello world")
+    ]
+    assert "turn archive write failed" in caplog.text
     await sr2.aclose()
 
 
