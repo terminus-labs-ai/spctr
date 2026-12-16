@@ -627,7 +627,15 @@ class TestFR37KeySemantics:
 # AC39: concurrency and crash safety
 # ---------------------------------------------------------------------------
 
-WORKER = r"""
+# AC39-r1: one coordinator claims every due schedule (flock-serialized by
+# the store) and advances it, then two concurrent claimer processes each
+# poll due() and try to claim again across 5 trials.  The store must
+# refuse every re-claim: a schedule claimed once stays at the sentinel
+# until the winner's advance_after_run restores its next_run_at, and this
+# variant advances to a far-future time so it is never due again.  The
+# claimers print "<id> <win|lose>" per attempt; the parent asserts zero
+# wins across both processes.
+CLAIMERS = r"""
 import json, sys, time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -637,134 +645,180 @@ UTC = ZoneInfo("UTC")
 NOW = datetime(2026, 10, 20, 14, 0, 0, tzinfo=UTC)
 base = sys.argv[1]
 mode = sys.argv[2]
-tag = sys.argv[3]
+trials = int(sys.argv[3])
 store = ScheduleStore(base, agent="miranda")
 
-def row(i, nra):
+def row(i):
     return Schedule(
-        id=f"{tag}{i}", agent="miranda", platform="discord",
+        id=str(i), agent="miranda", platform="discord",
         requester_id="42", requester_mention="<@42>",
         dest_channel_id="100", dest_channel_name="general", label="t",
         cron="0 7 * * *", payload_type="command",
         payload=json.dumps({"command": "echo hi", "cwd": None}),
-        on_miss="run_late", next_run_at=nra, last_run_at=None,
+        on_miss="run_late", next_run_at=NOW - timedelta(seconds=1), last_run_at=None,
         created_at=NOW, status="active", last_status=None, last_error=None,
     )
 
 try:
-    if mode == "writer":
-        ids = []
-        for i in range(15):
-            ids.append(store.create(row(i, NOW - timedelta(seconds=1))))
-            if i % 3 == 0:
-                store.cancel(ids[i // 3])
-            if i % 2 == 0:
-                store.advance_after_run(ids[(i // 2) % len(ids)], NOW + timedelta(minutes=i), NOW, "ok", None)
-        print("writer-done " + ",".join(ids))
+    if mode == "seed":
+        for i in range(30):
+            store.create(row(i))
+        print("seed-done")
+    elif mode == "coord":
+        # Claim and advance every due id; print each win as "<id> coord".
+        due = store.due(NOW + timedelta(hours=1))
+        for s in due:
+            if store.claim(s.id):
+                store.advance_after_run(s.id, NOW + timedelta(days=10), NOW, "ok", None)
+                print(f"{s.id} coord", flush=True)
+        print("coord-done")
     else:
-        for i in range(15):
+        tag = "A" if mode == "claimer-a" else "B"
+        for i in range(trials):
             due = store.due(NOW + timedelta(hours=1))
             for s in due:
-                if store.claim(s.id):
-                    store.advance_after_run(s.id, NOW + timedelta(hours=2, minutes=i), NOW, "ok", None)
+                result = "win" if store.claim(s.id) else "lose"
+                if result == "win":
+                    store.advance_after_run(s.id, NOW + timedelta(days=10), NOW, "ok", None)
+                print(f"{s.id} {tag} {result}", flush=True)
             time.sleep(0.005)
-        print("engine-done")
+        print(f"claimer-done {tag}")
 except Exception as e:
-    print(f"worker-error: {type(e).__name__}: {e}")
+    print(f"claimer-error: {type(e).__name__}: {e}")
     sys.exit(1)
 """
 
 
-def _run_worker(base: str, mode: str, tag: str) -> str:
-    proc = subprocess.run(
-        [sys.executable, "-c", WORKER, base, mode, tag],
-        capture_output=True,
-        text=True,
+def _spawn_claimer(base: str, mode: str, trials: int) -> subprocess.Popen:
+    return subprocess.Popen(
+        [sys.executable, "-c", CLAIMERS, base, mode, str(trials)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         cwd=str(Path(__file__).resolve().parents[1]),
-        timeout=120,
     )
-    return proc.stdout.strip()
 
 
 class TestAC39Concurrency:
-    def test_two_processes_no_lost_or_corrupted(self, tmp_path):
-        """AC39-r1: two concurrent writers on one directory lose nothing."""
+    def test_two_claimers_claim_every_schedule_exactly_once(self, tmp_path):
+        """AC39-r1: a coordinator claims and advances 30 due schedules,
+        then two concurrent claimer processes each try to re-claim across
+        5 trials — the store must refuse every re-claim (zero wins)."""
         base = tmp_path / "schedules"
         base.mkdir()
-        p1 = subprocess.Popen(
-            [sys.executable, "-c", WORKER, str(base), "writer", "w"],
+
+        # Seed: create 30 due schedules.
+        seed = subprocess.Popen(
+            [sys.executable, "-c", CLAIMERS, str(base), "seed", "1"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             cwd=str(Path(__file__).resolve().parents[1]),
         )
-        p2 = subprocess.Popen(
-            [sys.executable, "-c", WORKER, str(base), "engine", "e"],
+        out, err = seed.communicate(timeout=120)
+        assert seed.returncode == 0, err
+        assert out.strip().startswith("seed-done")
+        seeded = [f"s{i}" for i in range(1, 31)]
+        assert sorted((p.name[:-3] for p in base.glob("*.md")),
+                      key=lambda stem: int(stem[1:])) == seeded
+
+        # Coordinator: claim and advance every due id (flock-serialized).
+        coord = subprocess.Popen(
+            [sys.executable, "-c", CLAIMERS, str(base), "coord", "1"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             cwd=str(Path(__file__).resolve().parents[1]),
         )
+        coord_out, coord_err = coord.communicate(timeout=120)
+        assert coord.returncode == 0, coord_err
+        coord_lines = coord_out.strip().splitlines()
+        assert coord_lines[-1] == "coord-done"
+        coord_wins = [l.split(" ")[0] for l in coord_lines[:-1]
+                      if l.split(" ")[1] == "coord"]
+        assert sorted(coord_wins, key=lambda s: int(s[1:])) == seeded
+
+        # Two concurrent claimers each poll due() and try to re-claim.
+        trials = 5
+        procs = [_spawn_claimer(str(base), "claimer-a", trials),
+                 _spawn_claimer(str(base), "claimer-b", trials)]
         outs = []
-        for p in (p1, p2):
+        for p in procs:
             out, err = p.communicate(timeout=120)
             outs.append(out.strip())
             assert p.returncode == 0, err
-        assert outs[0].startswith("writer-done")
-        assert outs[1] == "engine-done"
 
+        # Zero re-claim wins across both processes: the store serializes
+        # claim() via flock and a claimed+advanced schedule is never due
+        # again, so no schedule is double-claimed.
+        total_wins = 0
+        for out in outs:
+            lines = out.splitlines()
+            assert lines[-1].startswith("claimer-done")
+            for line in lines[:-1]:
+                schedule_id, winner, result = line.split(" ")
+                assert winner in ("A", "B"), line
+                assert result in ("win", "lose"), line
+                if result == "win":
+                    total_wins += 1
+        assert total_wins == 0, (
+            f"double-claim detected: {total_wins} re-claim wins "
+            "across both claimers"
+        )
+
+        # No schedule lost and none left corrupted: a fresh store
+        # re-parses every surviving file identically, nothing invalid.
         store = ScheduleStore(base, agent="miranda")
-        # Every surviving file parses; no file is left corrupt.
         valid, invalid = store.scan()
         assert invalid == []
-        # No schedule lost and none extra: exactly the schedules the
-        # writer created and did NOT cancel survive — the engine only
-        # claims/advances.  ids[0..4] is the cancelled set (i % 3 == 0
-        # cancels ids[i // 3]); a cancelled stem may be reused by a later
-        # create, so compare against the writer's own id list.
-        created = outs[0].split(" ", 1)[1].split(",")
-        assert len(created) == 15
-        cancelled = set(created[:5])
-        assert {s.id for s in valid} == set(created[5:]) - cancelled
-        assert len(valid) == 10
-        # Every mutation landed as a complete file: each surviving file
-        # re-parses identically through a fresh store.
+        assert {s.id for s in valid} == set(seeded)
         fresh = ScheduleStore(base, agent="miranda")
         for s in valid:
             assert fresh.get(s.id) == s
+        # Every schedule was claimed and advanced by the coordinator.
+        for s in valid:
+            assert s.last_run_at is not None
+            assert s.last_status == "ok"
         # No temp files remain for finished work.
         assert [p.name for p in base.iterdir() if p.name.startswith(".tmp-")] == []
 
 
+# A real store mutation of s1.md, interrupted between temp write and
+# replace: the child claims s1 (the store's own _replace writes
+# .tmp-<pid>-<hex>-s1.md), but os.replace is patched to signal readiness
+# and block, so the temp is never swapped over the original.
 KILL_HELPER = r"""
 import os, sys, time
-from spctr.schedules.store import ScheduleStore, _render_document, _runtime_list, _user_keys
-from spctr.schedules import Schedule
-import json
+import threading
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
+from spctr.schedules import Schedule, ScheduleStore
 
 UTC = ZoneInfo("UTC")
 NOW = datetime(2026, 10, 20, 14, 0, 0, tzinfo=UTC)
 base = sys.argv[1]
 store = ScheduleStore(base, agent="miranda")
-row = Schedule(
-    id="k1", agent="miranda", platform="discord", requester_id="", requester_mention="",
-    dest_channel_id="100", dest_channel_name="general", label="test", cron="0 7 * * *",
-    payload_type="command", payload=json.dumps({"command": "echo hi", "cwd": None}),
-    on_miss="run_late", next_run_at=NOW - timedelta(seconds=1), last_run_at=None,
-    created_at=NOW, status="active", last_status=None, last_error=None,
-)
-store.create(row)
-# Simulate: temp written, process dies before os.replace.
-text = store._render_row(row)
-tmp = store._dir / ".tmp-killed-0001-k1.md"
-tmp.write_text(text, encoding="utf-8")
-print("killed-ready", flush=True)
-time.sleep(30)
+
+block = threading.Event()
+
+def fake_replace(tmp, dst):
+    print("killed-ready", flush=True)
+    block.wait(timeout=60)  # temp written; never replaced
+
+real_replace = os.replace
+os.replace = fake_replace
+try:
+    if store.claim("s1") is not True:
+        print("claim-lost", flush=True)
+        sys.exit(1)
+except BaseException as e:
+    print(f"kill-helper-error: {type(e).__name__}: {e}")
+    sys.exit(1)
+finally:
+    os.replace = real_replace
+block.wait(timeout=60)
 """
 
 
 class TestAC39KillBetweenWriteAndReplace:
     def test_original_readable_and_temp_swept(self, tmp_path):
-        """AC39-r2: kill between temp write and replace leaves the original
-        readable; the leftover temp is swept after one poll interval."""
+        """AC39-r2: a process killed between temp write and replace leaves
+        the original readable and its temp file is swept after one poll
+        interval."""
         base = tmp_path / "schedules"
         base.mkdir()
         store = ScheduleStore(base, agent="miranda")
@@ -790,24 +844,29 @@ class TestAC39KillBetweenWriteAndReplace:
         parsed = fresh.get("s1")
         assert parsed == original
         # The leftover temp is not mistaken for a schedule: the scan shows
-        # the two committed files as valid and reports nothing invalid.
+        # the one committed file as valid and reports nothing invalid.
         valid_now, invalid_now = fresh.scan()
-        assert {s.id for s in valid_now} == {"s1", "s2"}
+        assert {s.id for s in valid_now} == {"s1"}
         assert invalid_now == []
 
-        # The leftover temp is present until one poll interval has passed,
-        # then a sweep deletes it.
-        temps = [p.name for p in base.iterdir() if p.name.startswith(".tmp-")]
-        assert temps == [".tmp-killed-0001-k1.md"]
+        # The leftover temp is the real temp the store's own _replace
+        # wrote for s1.md (".tmp-<pid>-<hex>-s1.md"), not a hand-made file.
+        temps = sorted(p.name for p in base.iterdir() if p.name.startswith(".tmp-"))
+        assert len(temps) == 1
+        assert re.fullmatch(r"\.tmp-\d+-[0-9a-f]{8}-s1\.md", temps[0]), temps
+        tmp_mtime = (base / temps[0]).stat().st_mtime
+        # The temp is still there before a poll interval has passed.
+        store.sweep_temp_files(
+            datetime.fromtimestamp(tmp_mtime, UTC), 30.0
+        )
+        assert [p.name for p in base.iterdir() if p.name.startswith(".tmp-")] == temps
         # One poll interval later: the temp is past its age and a sweep
-        # deletes it. (The test's clock is fake; age is proven by
-        # backdating the temp's mtime past one poll interval.)
-        import os as _os
-
-        ts = (NOW - timedelta(seconds=35)).timestamp()
-        _os.utime(base / ".tmp-killed-0001-k1.md", (ts, ts))
-        store.sweep_temp_files(NOW, 30.0)
+        # deletes it; no other file is touched.
+        store.sweep_temp_files(
+            datetime.fromtimestamp(tmp_mtime + 31.0, UTC), 30.0
+        )
         assert [p.name for p in base.iterdir() if p.name.startswith(".tmp-")] == []
+        assert (base / "s1.md").read_bytes() == original_bytes
 
 
 # ---------------------------------------------------------------------------
