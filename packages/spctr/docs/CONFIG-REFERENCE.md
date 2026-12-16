@@ -36,13 +36,13 @@ under a running process would orphan every open conversation.
 
 ### `agent.resume`
 
-SR2 owns conversation history: every Session's SR2 loads its frame's conversation from the shared provenance store and follows updates written by other agents. Keep `provenance_store_path` on persistent storage to retain conversations across restarts; `""` selects a shared in-memory store so all agents in one process still see the same conversation. History is read once per Session load (and re-read when the store head changes), without replaying tools. The restore switch and the marker/template texts live under [`pipeline.history`](#pipelinehistory).
+SR2 restores the conversation for each session ID from the provenance store, including completed tool calls and results. It checks the archive head before each turn and reloads when another instance advances the conversation. Keep `provenance_store_path` on persistent storage for restarts. Setting it to `""` keeps history in memory for the lifetime of the Runtime. Configure restoration and turn markers under [`pipeline.history`](#pipelinehistory).
 
 | Field | Default | Behavior |
 |-------|---------|----------|
 | `agent.resume.restore_failed_notice` | `Earlier context for this conversation could not be restored.` | Prefix of the first reply when the archive cannot be read or no provenance store is configured. Emitted once and excluded from history. |
 
-Changes apply when a Session is created; they do not reload an existing conversation's history mid-turn. Zulip Sessions load on creation; the REPL `/load` and TUI `/load` import a saved transcript through `SR2.import_history`, and REPL takeover rebinds the agent to another session id.
+Zulip restores each topic under the original per-agent ID. When that ID has no archive entries, it imports the platform backlog. The REPL and TUI `/load` commands import a transcript into a fresh conversation through `SR2.import_history`. REPL takeover switches to an existing session ID.
 
 ### `agent.tools` (list[ToolConfig])
 
@@ -268,17 +268,13 @@ Maximum number of LLM → tool → LLM cycles per turn. Prevents infinite tool-u
 
 ### `pipeline.history`
 
-SR2's shared-conversation history behaviour. Every SR2 archives each turn to the provenance store under its session id and loads the same conversation back from it, so several agents on one frame share one transcript.
+The session summarizer records a cumulative checkpoint. SR2 restores the protected opening prompt, the latest valid summary and the remaining messages without executing tools again.
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `restore` | `true` | Load and follow the shared conversation from the provenance store. `false` starts empty, reads no rewind records, and emits no restore-failed notice. Archive writes and turn numbering continue. |
+| `restore` | `true` | Load the conversation from the provenance store. With `false`, start empty and suppress restore notices. Archive writes and turn numbering continue. |
 | `cancelled_marker` | `[This turn was cancelled before it finished.]` | Assistant text appended when a turn is cancelled mid-flight. |
 | `interrupted_marker` | `[This turn was interrupted by a restart before it finished.]` | Assistant text closing a crashed turn found at rebuild (was `agent.resume.interrupted_marker`). |
-| `other_agent_text` | `{author}: {text}` | Render template for another agent's assistant text, replayed as a user message. Placeholders: `{author}`, `{text}`. |
-| `other_agent_tool` | `{author} ran {tool}({input}) -> {result}` | Render template for another agent's tool round. Placeholders: `{author}`, `{tool}`, `{input}`, `{result}`. |
-| `other_agent_tool_input_chars` | `200` | Truncation length for the tool input inside `other_agent_tool`. |
-| `other_agent_tool_result_chars` | `400` | Truncation length for the tool result inside `other_agent_tool`. |
 
 ### `pipeline.layers` (list[LayerConfig])
 
@@ -1148,11 +1144,7 @@ systemctl --user restart sr2-discord@<agent>
   hold a stable LLM handle whose target is swapped underneath them, so you do
   not have to start a new conversation for a corrected `base_url` to take
   effect.
-- **A pipeline edit costs no history.** The conversation transcript lives in
-  the shared provenance store, outside any one SR2 instance, so a rebuilt SR2
-  loads it back on the session's next turn and loses no messages. The rebuild
-  is deferred to that session's next turn, so a reply that is mid-stream is
-  never disturbed.
+- **Pipeline changes apply on the next turn.** With restoration enabled, the rebuilt SR2 loads the conversation from the Runtime’s provenance store. An answer already streaming can finish uninterrupted.
 - **A tool that fails to construct costs you that tool, not the bot.** On
   reload the failure is logged and the previous registration (if any) stays.
   At *startup* the same failure is fatal — a config that cannot build should

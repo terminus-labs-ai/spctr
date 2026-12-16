@@ -128,7 +128,7 @@ def _script(n_tools: int):
     return [_reply_tool(f"tc{i}") for i in range(1, n_tools + 1)] + [_reply_text("Done.")]
 
 
-async def _run(llm: _LoopLLM, pipeline: PipelineConfig) -> None:
+async def _run(llm: _LoopLLM, pipeline: PipelineConfig) -> SR2:
     sr2 = SR2(
         pipeline_config=pipeline,
         llm={"default": llm},
@@ -137,6 +137,7 @@ async def _run(llm: _LoopLLM, pipeline: PipelineConfig) -> None:
     )
     async for _ in sr2.turn(make_user_input(PROMPT)):
         pass
+    return sr2
 
 
 # Expected messages ------------------------------------------------------------
@@ -182,7 +183,7 @@ class TestAC9ToolLoopSummarisation:
     async def test_ac9_r1_request_after_threshold_has_summary_in_place_of_span(self):
         llm = _LoopLLM(_script(3))
 
-        await _run(llm, _pipeline())
+        sr2 = await _run(llm, _pipeline())
 
         assert len(llm.stream_calls) == 4
         # Requests before the threshold are unsummarised.
@@ -199,7 +200,14 @@ class TestAC9ToolLoopSummarisation:
         # summary message (header + "S"), kept window; earlier tool messages gone.
         after = llm.stream_calls[3]
         assert after.system == SYSTEM
-        assert strip_history_pos(after.messages) == [
+        checkpoint, = await sr2.provenance_store.get_session(
+            sr2.session_id, layer="conversation_checkpoint"
+        )
+        assert checkpoint.meta["covers_through"] == [0, 4]
+        assert checkpoint.meta["prompt_position"] == [0, 0]
+        actual = strip_history_pos(after.messages)
+        assert actual[1].content[0].meta.pop("checkpoint_id") == checkpoint.id
+        assert actual == [
             U(PROMPT),
             U("[Summary of 4 earlier messages]\n\nS"),
             A("tc3"),

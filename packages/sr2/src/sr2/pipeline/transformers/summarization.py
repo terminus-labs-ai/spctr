@@ -95,7 +95,7 @@ class SummarizationTransformer:
         self._failed_at_tokens: int | None = None
         # spctr-47 (FR 7): set by the orchestrator on session-layer
         # transformers; invoked after a real summary with
-        # (summarized span, summary text, resulting content).
+        # (summarized span, protected prompt, summary block, resulting content).
         self._checkpoint_sink = None
 
         self.subscriptions: list[EventSubscription] = build_subscriptions(
@@ -143,7 +143,9 @@ class SummarizationTransformer:
         cfg = self._config.config
         strategy = cfg.get("keep_strategy", "keep_last_n")
 
-        if strategy == "keep_within_tokens" and any(isinstance(c, Message) for c in content):
+        if (strategy == "keep_within_tokens" or self._checkpoint_sink is not None) and any(
+            isinstance(c, Message) for c in content
+        ):
             return await self._transform_messages(content, cfg)
 
         if strategy == "keep_within_tokens":
@@ -294,7 +296,10 @@ class SummarizationTransformer:
         return (
             isinstance(item, Message)
             and item.role == "user"
-            and any(isinstance(b, TextBlock) and b.text.strip() for b in item.content)
+            and any(
+                isinstance(b, TextBlock) and "checkpoint_id" not in b.meta and b.text.strip()
+                for b in item.content
+            )
         )
 
     @staticmethod
@@ -304,8 +309,7 @@ class SummarizationTransformer:
         )
 
     def _keep_from(self, content: list, start: int, budget: int) -> int:
-        """Index where the kept window begins: newest items fitting ``budget``,
-        extended back so a tool result never starts the window (FR 9)."""
+        """Index where the newest items fitting ``budget`` begin."""
         k = len(content)
         cumulative = 0
         while k > start:
@@ -313,8 +317,6 @@ class SummarizationTransformer:
             if cumulative + tokens > budget:
                 break
             cumulative += tokens
-            k -= 1
-        while start < k < len(content) and self._has_tool_result(content[k]):
             k -= 1
         return k
 
@@ -349,9 +351,19 @@ class SummarizationTransformer:
 
         prompt_idx = next((i for i, m in enumerate(content) if self._is_user_text(m)), None)
         start = 0 if prompt_idx is None else prompt_idx + 1
-        keep_from = self._keep_from(content, start, cfg.get("keep_tokens", 0))
+        if cfg.get("keep_strategy", "keep_last_n") == "keep_within_tokens":
+            keep_from = self._keep_from(content, start, cfg.get("keep_tokens", 0))
+        else:
+            keep_from = max(start, len(content) - cfg.get("keep_last_n", 3))
+        while start < keep_from < len(content) and self._has_tool_result(content[keep_from]):
+            keep_from -= 1
         span = [m for i, m in enumerate(content[:keep_from]) if i != prompt_idx]
         if not span:
+            return self._noop()
+        if len(span) == 1 and isinstance(span[0], Message) and any(
+            "checkpoint_id" in b.meta for b in span[0].content
+        ):
+            # No new content to fold into this checkpoint.
             return self._noop()
 
         try:
@@ -380,9 +392,7 @@ class SummarizationTransformer:
         if self._checkpoint_sink is not None:
             # FR 7 (spctr-47): record a checkpoint covering the summarized
             # span and shrink the owning resolver's in-memory history.
-            await self._checkpoint_sink(
-                span, summary_msg.content[0].text, new_content
-            )
+            await self._checkpoint_sink(span, prompt, summary_msg.content[0], new_content)
         return TransformationResult(
             transformer_name=self.name,
             source_layer="summarization",

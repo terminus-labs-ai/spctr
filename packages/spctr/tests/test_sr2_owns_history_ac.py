@@ -134,17 +134,17 @@ async def test_ac15_sr2_rebuild_keeps_tool_rounds(store_path, tmp_path):
         _text("continued"),
     )
     agent = _agent(llm, config=_config(provenance_store_path=db))
-    if db:
-        # The persistent store is connected in initialize(); sessions get it
-        # attached there.
-        await agent._runtime.initialize()
-    agent.registry.register(
-        "echo", "echoes", {"type": "object"}, lambda text="": f"echoed:{text}"
-    )
-
-    await agent.handle_user_message("echo hello")
-    agent._session.apply_config(agent.config, rebuild_sr2=True)
-    await agent.handle_user_message("continue")
+    try:
+        if db:
+            await agent._runtime.initialize()
+        agent.registry.register(
+            "echo", "echoes", {"type": "object"}, lambda text="": f"echoed:{text}"
+        )
+        await agent.handle_user_message("echo hello")
+        agent._session.apply_config(agent.config, rebuild_sr2=True)
+        await agent.handle_user_message("continue")
+    finally:
+        await agent.aclose()
 
     request = llm.requests[-1]
     flat = "\n".join(

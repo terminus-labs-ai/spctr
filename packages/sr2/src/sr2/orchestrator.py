@@ -1236,12 +1236,21 @@ class SR2:
         combination crosses the threshold.
         """
 
-        async def _sink(span: list, summary_text: str, new_content: list) -> None:
+        async def _sink(span: list, prompt: list, summary: TextBlock, new_content: list) -> None:
             pos = self._last_history_pos(span)
-            previous = await self._latest_checkpoint_id()
+            if pos is None:
+                return
+            prompt_pos = self._last_history_pos(prompt)
+            # A later append can cover less or be invalid after a rewind.
+            # Link to the summary actually consumed by the model.
+            previous = next((
+                block.meta["checkpoint_id"]
+                for item in span if isinstance(item, Message)
+                for block in item.content if "checkpoint_id" in block.meta
+            ), None)
             entry = Entry(
                 id=str(ULID()),
-                content=TextBlock(text=summary_text),
+                content=TextBlock(text=summary.text),
                 sources=(),
                 origin=EntryOrigin(kind="resolver", name="conversation_checkpoint"),
                 layer=CONVERSATION_CHECKPOINT_LAYER,
@@ -1252,7 +1261,8 @@ class SR2:
                 lifecycle=ContextLifecycle.ARCHIVE,
                 scope=ContextScope(owner_id=self.session_id),
                 meta={
-                    "covers_through": list(pos) if pos is not None else None,
+                    "covers_through": list(pos),
+                    "prompt_position": list(prompt_pos) if prompt_pos is not None else None,
                     "based_on": previous,
                     "author": self._agent_name,
                 },
@@ -1266,6 +1276,7 @@ class SR2:
                 )
                 return
             self._loaded_head = entry.id
+            summary.meta.update(checkpoint_id=entry.id, history_pos=list(pos))
             messages = [m for m in new_content if isinstance(m, Message)]
             for resolver in resolvers:
                 resolver.seed(messages)
@@ -1279,12 +1290,12 @@ class SR2:
         Every resolver-visible block — rebuilt or appended by a live
         turn — carries ``meta["history_pos"]`` with the entry it came
         from, so the position of the LAST message in the span is the
-        answer. The archive-tail fallback only covers a span of entirely
-        unstamped messages (no archive position to name).
+        answer. Never substitute the archive tail for a missing position:
+        it may belong to an unabsorbed question.
         """
         pos: tuple[int, int] | None = None
         for item in span:
-            for block in getattr(item, "content", []) or []:
+            for block in item.content if isinstance(item, Message) else [item]:
                 value = getattr(block, "meta", {}).get("history_pos")
                 if (
                     isinstance(value, (list, tuple))
@@ -1292,17 +1303,7 @@ class SR2:
                     and all(self._is_int(v) for v in value)
                 ):
                     pos = (value[0], value[1])
-        if pos is not None:
-            return pos
-        return self._turn_archivist.last_position
-
-    async def _latest_checkpoint_id(self) -> str | None:
-        entries = await self.provenance_store.get_session(
-            self.session_id, layer=CONVERSATION_CHECKPOINT_LAYER
-        )
-        if not entries:
-            return None
-        return max(entries, key=lambda e: (e.created_at, e.id)).id
+        return pos
 
     async def _complete_under_cancel(self, coro):
         """Await *coro* to completion even while this task is being cancelled."""
