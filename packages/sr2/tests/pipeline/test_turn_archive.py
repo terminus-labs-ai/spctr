@@ -7,7 +7,8 @@ user, assistant, tool-use, and SR2-visible tool-result payloads survive
 store close/reopen and reproduce the turn event sequence exactly, including
 truncation markers").
 
-Case-table rows covered here: AC2-r1, r2, r3, r4, r7, r8, r9.
+Case-table rows covered here: AC2-r1, r2, r3, r4, r7, r8, r9, plus the
+sr2-138 received-payload rows (AC2-r7-recv-r1..r4, TW-r1, RG-r1).
 Rows AC2-r5 (causal fields) and AC2-r6 (lineage) live in
 tests/pipeline/test_provenance_lineage.py.
 
@@ -158,15 +159,25 @@ def _config(**pipeline_kwargs: Any) -> PipelineConfig:
 
 
 def _build_sr2(
-    *, llm, store, tool_executor=None, session_id: str | None = None, **pipeline_kwargs
+    *,
+    llm,
+    store,
+    tool_executor=None,
+    session_id: str | None = None,
+    pipeline_config: PipelineConfig | None = None,
+    **pipeline_kwargs,
 ):
     """SR2 wired to the minimal config; *llm* may be a factory called with
-    the turn's scripted executor (for drivers that build both together)."""
+    the turn's scripted executor (for drivers that build both together).
+
+    ``pipeline_config`` takes precedence over *pipeline_kwargs* when given
+    (needed for fields like ``tripwire`` where a dict through
+    ``model_copy(update=...)`` skips validation and stays a dict)."""
     from sr2.orchestrator import SR2
 
     resolved = llm(tool_executor) if callable(llm) else llm
     return SR2(
-        pipeline_config=_config(**pipeline_kwargs),
+        pipeline_config=pipeline_config if pipeline_config is not None else _config(**pipeline_kwargs),
         llm={"default": resolved},
         token_counter=CharacterTokenCounter(),
         provenance_store=store,
@@ -179,11 +190,14 @@ def _visible_results(events: list[StreamEvent]) -> list[ToolResultBlock]:
     """The SR2-visible tool-result blocks, in occurrence order.
 
     These are the blocks carried on the ``tool_result_received`` StreamEvents
-    — i.e. AFTER ``_stamp_block`` and AFTER ``_RepeatGuard.observe`` may have
-    replaced ``result.content`` with the repeat note (sr2-122/123 both mutate
-    the executor's block in place). AC2 fixes the archive against the
-    *SR2-visible* payload, so this — never the raw executor return object —
-    is the comparison target for a TOOL_RESULT entry.
+    — i.e. AFTER ``_stamp_block``, AFTER ``_RepeatGuard.observe`` may have
+    replaced ``result.content`` with the repeat note, and AFTER the
+    tripwire (spc-1062) may have appended its note (all three mutate the
+    executor's block in place). They are the *model-visible /
+    caller-visible* stream payload. Per the charter ruling on AC2-r7(ii),
+    the ARCHIVE's TOOL_RESULT target is the payload RECEIVED by SR2
+    (FR3: "Exact means the payload received by SR2") — the guard/tripwire
+    note is control substitution, not received payload, and is NOT archived.
     """
     visible: list[ToolResultBlock] = []
     for event in events:
@@ -539,14 +553,22 @@ class TestAC2R7ControlEventsNotArchived:
         _assert_message_text(entries[1], "assistant", "retried answer", where="final ASSISTANT_OUTPUT")
 
     async def test_repeat_guard_stop_archives_executed_calls_and_forced_final(self):
-        """AC2-r7(ii): a repeat-guard stop after identical calls. The
-        repeat_guard / final_answer StreamEvents prove the control path ran;
-        the archive still holds the executed tool calls/results in order and
-        the forced final assistant output — and no entry represents
-        repeat_guard or finish_reason telemetry. Tool results are compared to
-        the SR2-visible blocks (post-stamp, post-guard), so whatever the
-        guard left on the stopping call's result is what the archive must
-        carry."""
+        """AC2-r7(ii) / case rows AC2-r7-recv-r1 + r2 (revised per the
+        charter ruling on the stale "SR2-visible" wording): a repeat-guard
+        stop after identical calls. The repeat_guard / final_answer
+        StreamEvents prove the control path ran; the archive still holds the
+        executed tool calls/results in order and the forced final assistant
+        output — and no entry represents repeat_guard or finish_reason
+        telemetry.
+
+        FR3: "Exact means the payload received by SR2". The guard (sr2-122)
+        mutates the executor's ToolResultBlock in place AFTER execution, so
+        each TOOL_RESULT entry must hold the content SR2 *received* — here
+        "same" for every call, as returned by the executor — and the repeat
+        note is control substitution, NOT archived: no entry may carry the
+        note text, the reason vocabulary stays the four payload reasons, and
+        the caller-visible stream (which keeps the note) is what proves the
+        guard actually substituted."""
         executor = RecordingExecutor({"c1": "same", "c2": "same", "c3": "same"})
         llm = SequentialMockLLM(
             [
@@ -568,11 +590,18 @@ class TestAC2R7ControlEventsNotArchived:
             e.type == "final_answer" and (e.meta or {}).get("reason") == "repeat"
             for e in events
         ), "precondition: the forced final answer (reason=repeat) must have run"
-        # The SR2-visible results, captured from the events the guard path
-        # emitted: the comparison target for the TOOL_RESULT entries, post
-        # _stamp_block and post-guard (sr2-122/123 mutate the executor's
-        # block in place, so the raw return object is not what SR2 saw).
+        # The caller-visible results, as the guard path streamed them:
+        # post-stamp AND post-guard (the guard mutated the executor's block
+        # in place). The visible stream must still carry the repeat note —
+        # the substitution stays out of the archive but not out of the
+        # model-visible stream (spc-959 FR 10 separation).
         visible = _visible_results(events)
+        assert len(visible) == 3, f"precondition: three executed calls, got {visible!r}"
+        assert any("identical to call" in r.content for r in visible), (
+            "precondition: the repeat guard must have substituted the note "
+            f"on the caller-visible stream; visible contents: "
+            f"{[r.content for r in visible]!r}"
+        )
 
         entries = await read_turn_archive(store, sr2.session_id, _TURN0)
         reasons = [e.reason for e in entries]
@@ -584,6 +613,8 @@ class TestAC2R7ControlEventsNotArchived:
         assert reasons[0] == prov.ContextReason.USER_INPUT
         assert reasons[-1] == prov.ContextReason.ASSISTANT_OUTPUT
         _assert_message_text(entries[-1], "assistant", "forced final", where="forced final")
+        # AC2-r7-recv-r1: the executed calls stay archived in order c1, c2,
+        # c3 (USER_INPUT first, forced final last — asserted above).
         assert [r for r in reasons if r in (prov.ContextReason.TOOL_USE, prov.ContextReason.TOOL_RESULT)] == [
             prov.ContextReason.TOOL_USE,
             prov.ContextReason.TOOL_RESULT,
@@ -592,8 +623,9 @@ class TestAC2R7ControlEventsNotArchived:
             prov.ContextReason.TOOL_USE,
             prov.ContextReason.TOOL_RESULT,
         ], f"every executed tool call/result must stay archived in order; got {reasons!r}"
-        # Only the four vocabulary reasons — no control-event encoding
-        # (repeat_guard / iteration_complete / finish_reason / retry).
+        # AC2-r7-recv-r2: the four-reason vocabulary only — no control-event
+        # encoding (repeat_guard / iteration_complete / finish_reason / retry)
+        # and no side channel for the guard note.
         allowed = {
             prov.ContextReason.USER_INPUT,
             prov.ContextReason.ASSISTANT_OUTPUT,
@@ -601,23 +633,300 @@ class TestAC2R7ControlEventsNotArchived:
             prov.ContextReason.TOOL_RESULT,
         }
         assert all(r in allowed for r in reasons), f"unexpected archived reason: {reasons!r}"
-        # Tool payloads verbatim: each TOOL_USE is the call block, each
-        # TOOL_RESULT is the block SR2 received for it (post-stamp,
-        # post-guard — the repeat note included where the guard replaced it).
+        # AC2-r7-recv-r1: each TOOL_RESULT holds the content SR2 RECEIVED
+        # (the executor's returned payload), not the guard's substitution.
         uses = [e.content for e in entries if e.reason == prov.ContextReason.TOOL_USE]
         assert [b.id for b in uses] == ["c1", "c2", "c3"]
         results = [e.content for e in entries if e.reason == prov.ContextReason.TOOL_RESULT]
-        assert len(results) == len(visible) == 3, (
+        assert len(results) == 3, (
             f"each executed call archives one result; archived {len(results)} "
-            f"against {len(visible)} SR2-visible results"
+            f"against 3 received results"
         )
-        for call_id, archived, seen in zip(
-            ("c1", "c2", "c3"), results, visible, strict=True
+        for call_id, archived, returned in zip(
+            ("c1", "c2", "c3"), results, executor.returned, strict=True
         ):
-            assert _content_equal(archived, seen), (
+            assert _content_equal(archived, returned), (
                 f"TOOL_RESULT for {call_id}: archived {archived!r} does not "
-                f"equal the SR2-visible result block {seen!r}"
+                f"equal the received (executor-returned) result block {returned!r}"
             )
+        # AC2-r7-recv-r2: no entry carries the repeat-note text anywhere.
+        for entry in entries:
+            content = entry.content
+            if isinstance(content, ToolResultBlock) and isinstance(
+                content.content, str
+            ):
+                assert "identical to call" not in content.content, (
+                    f"control substitution leaked into the archive: "
+                    f"{content.content!r}"
+                )
+
+
+# ===========================================================================
+# sr2-138 received-payload rows (AC2) — the archive holds what SR2 received,
+# not the guard's/tripwire's control substitution.
+# ===========================================================================
+
+
+class TestAC2R7RecvDurability:
+    async def test_received_payloads_survive_sqlite_close_and_reopen(self, tmp_path):
+        """AC2-r7-recv-r3: the guarded run of AC2-r7-recv-r1 (same driver,
+        guard enabled, stop on the 3rd identical call), but on a SQLite
+        store that is closed and reopened — FR3: "the archive MUST survive
+        process restart". After reopen, every TOOL_RESULT entry still equals
+        the received content "same"; the repeat note never reappears."""
+        from sr2.pipeline.stores.sqlite import SQLiteProvenanceStore
+
+        db_path = tmp_path / "turn_archive_r7recv.db"
+        store = SQLiteProvenanceStore(db_path=str(db_path))
+        await store.connect()
+
+        executor = RecordingExecutor({"c1": "same", "c2": "same", "c3": "same"})
+        llm = SequentialMockLLM(
+            [
+                _iter(None, tool_use_event(tool_use_id="c1")),
+                _iter(None, tool_use_event(tool_use_id="c2")),
+                _iter(None, tool_use_event(tool_use_id="c3")),
+                _text_reply("forced final"),
+            ]
+        )
+        sr2 = _build_sr2(
+            llm=llm, store=store, repeat_guard=_guard(), tool_executor=executor
+        )
+        await _drain(sr2, "go")
+        await sr2.aclose()
+
+        before = await read_turn_archive(store, sr2.session_id, _TURN0)
+        await store.close()
+
+        store2 = SQLiteProvenanceStore(db_path=str(db_path))
+        await store2.connect()
+        try:
+            after = await read_turn_archive(store2, sr2.session_id, _TURN0)
+        finally:
+            await store2.close()
+
+        assert [e.reason for e in after] == [e.reason for e in before], (
+            "reason sequence drifted across close/reopen"
+        )
+        for entry_before, entry_after in zip(before, after, strict=True):
+            assert _content_equal(entry_before.content, entry_after.content), (
+                f"payload did not survive close/reopen unchanged: "
+                f"{entry_before.content!r} vs {entry_after.content!r}"
+            )
+
+        # The received payloads survive reopen: each TOOL_RESULT is still
+        # "same" — what the executor returned — never the repeat note.
+        results = [
+            e.content for e in after if e.reason == prov.ContextReason.TOOL_RESULT
+        ]
+        assert [
+            b.content if isinstance(b.content, str) else None for b in results
+        ] == ["same", "same", "same"], (
+            f"received payloads after reopen: {[b.content for b in results]!r}"
+        )
+        for block in results:
+            assert not isinstance(block.content, str) or (
+                "identical to call" not in block.content
+            ), f"repeat note reappeared after reopen: {block.content!r}"
+
+
+class TestAC2R7RecvNotePath:
+    async def test_note_path_archives_received_content_and_visible_keeps_note(self):
+        """AC2-r7-recv-r4: the guard NOTE path (notes_before_stop=2,
+        identical-call cap 10 — the run stops on the same-result chain,
+        repeat 3, after the note at repeat 1 and the note+warning at
+        repeat 2). FR3 / spc-959 FR 10 separation: the archived TOOL_RESULT
+        entries hold the received content, while the model-visible /
+        caller-visible stream still carries the note substitution."""
+        executor = RecordingExecutor(
+            {"n1": "same", "n2": "same", "n3": "same", "n4": "same"}
+        )
+        llm = SequentialMockLLM(
+            [
+                _iter(None, tool_use_event(tool_use_id="n1")),
+                _iter(None, tool_use_event(tool_use_id="n2")),
+                _iter(None, tool_use_event(tool_use_id="n3")),
+                _iter(None, tool_use_event(tool_use_id="n4")),
+                _text_reply("forced final"),
+            ]
+        )
+        store = prov.InMemoryProvenanceStore()
+        sr2 = _build_sr2(
+            llm=llm,
+            store=store,
+            repeat_guard=_guard(notes_before_stop=2, max_identical_calls=10),
+            tool_executor=executor,
+        )
+        events = [e async for e in sr2.turn(make_user_input("go"), origin="")]
+        assert any(e.type == "repeat_guard" for e in events), (
+            "precondition: the repeat guard must have stopped the run"
+        )
+        assert any(
+            e.type == "final_answer" and (e.meta or {}).get("reason") == "repeat"
+            for e in events
+        ), "precondition: the forced final answer (reason=repeat) must have run"
+
+        # The note path ran on the visible stream: the substituted note
+        # reached the model-visible results.
+        visible = _visible_results(events)
+        assert len(visible) == 4, f"precondition: four executed calls, got {visible!r}"
+        assert any("identical to call" in r.content for r in visible), (
+            "precondition: the guard's NOTE path must have substituted on "
+            f"the caller-visible stream; contents: {[r.content for r in visible]!r}"
+        )
+
+        entries = await read_turn_archive(store, sr2.session_id, _TURN0)
+        uses = [e.content for e in entries if e.reason == prov.ContextReason.TOOL_USE]
+        assert [b.id for b in uses] == ["n1", "n2", "n3", "n4"]
+        results = [e.content for e in entries if e.reason == prov.ContextReason.TOOL_RESULT]
+        assert len(results) == 4, (
+            f"each executed call archives one result; got {len(results)}"
+        )
+        for call_id, archived, returned in zip(
+            ("n1", "n2", "n3", "n4"), results, executor.returned, strict=True
+        ):
+            assert _content_equal(archived, returned), (
+                f"TOOL_RESULT for {call_id}: archived {archived!r} does not "
+                f"equal the received (executor-returned) result block {returned!r}"
+            )
+        for entry in entries:
+            content = entry.content
+            if isinstance(content, ToolResultBlock) and isinstance(
+                content.content, str
+            ):
+                assert "identical to call" not in content.content, (
+                    f"guard note leaked into the archive: {content.content!r}"
+                )
+
+
+_TW_FAILING_ID = "tests/test_x.py::test_a"
+_TW_FAILING_OUTPUT = (
+    "F                                                                        [100%]\n"
+    "E       assert 1 == 2\n"
+    f"FAILED {_TW_FAILING_ID} - assert 1 == 2\n"
+    "1 failed in 0.01s"
+)
+
+
+def _tw_command(i: int) -> dict[str, Any]:
+    return {
+        "command": f"cd /w && pytest tests/test_x.py::test_a -q 2>&1 | tail -5 --run {i}"
+    }
+
+
+class TestTWReceivedPayloadArchived:
+    async def test_tripwire_note_not_archived_received_content_is(self):
+        """TW-r1: tripwire enabled; identical failing test runs so detection
+        1 appends the tripwire note (spc-1062, FR3). The archived TOOL_RESULT
+        entry holds the PRE-note received content, while the
+        caller-visible ``tool_result_received`` stream event still carries
+        the note-appended block — control substitution is visible to the
+        model but absent from the exact turn archive."""
+        contents = {
+            f"c{i}": _TW_FAILING_OUTPUT for i in (1, 2, 3, 4, 5, 6)
+        }
+        executor = RecordingExecutor(contents)
+        sequences = [
+            [
+                tool_use_event(
+                    tool_use_id=f"c{i}", tool_name="terminal", tool_input=_tw_command(i)
+                ),
+                StreamEvent(type="end"),
+            ]
+            for i in (1, 2, 3, 4, 5, 6)
+        ]
+        sequences.append(_text_reply("FINAL"))
+        llm = SequentialMockLLM(sequences)
+        store = prov.InMemoryProvenanceStore()
+        # RepeatGuardConfig / TripwireConfig have no public aliases, so
+        # model_copy(update=dict) would leave the field a plain dict
+        # (validation is skipped) — build the config the way the working
+        # tripwire driver does: dump, edit, re-validate.
+        raw = make_minimal_config().model_dump()
+        raw["max_tool_iterations"] = 50
+        raw["tripwire"] = {
+            "enabled": True,
+            "min_span_calls": 2,
+            "notes_before_stop": 5,
+        }
+        sr2 = _build_sr2(
+            llm=llm,
+            store=store,
+            tool_executor=executor,
+            pipeline_config=PipelineConfig(**raw),
+        )
+        events = [e async for e in sr2.turn(make_user_input("go"), origin="")]
+        assert any(e.type == "end" for e in events), "turn must complete"
+
+        # Precondition: the note path fired and the note appended to the
+        # triggering result on the caller-visible stream (the turn continued
+        # past it — no stop).
+        visible = _visible_results(events)
+        noted = [r for r in visible if isinstance(r.content, str) and r.content.startswith(_TW_FAILING_OUTPUT + "\n\n")]
+        assert noted, (
+            "precondition: the tripwire must have appended its note to a "
+            f"caller-visible result; contents: {[r.content for r in visible]!r}"
+        )
+        noted_id = noted[0].tool_use_id
+        note_text = noted[0].content[len(_TW_FAILING_OUTPUT):]
+        assert note_text.strip().startswith("Harness tripwire:"), (
+            f"note on the visible stream should be the tripwire note: {note_text!r}"
+        )
+
+        entries = await read_turn_archive(store, sr2.session_id, _TURN0)
+        results = [e.content for e in entries if e.reason == prov.ContextReason.TOOL_RESULT]
+        by_id = {b.tool_use_id: b for b in results}
+        assert len(results) == 6, (
+            f"every executed call archives one result; got {len(results)}"
+        )
+        # The triggering call's archived entry holds the received
+        # (pre-note) content — the executor's returned payload, verbatim.
+        received_by_id = {r.tool_use_id: r for r in executor.returned}
+        _assert_payload_equal(
+            by_id[noted_id], received_by_id[noted_id], where="noted TOOL_RESULT"
+        )
+        # Every archived result is the received payload; no entry anywhere
+        # carries the appended note.
+        for b in results:
+            assert not isinstance(b.content, str) or not b.content.endswith(note_text), (
+                f"tripwire note leaked into the archive: {b.content!r}"
+            )
+        # ...while the visible stream kept it (already asserted via ``noted``).
+
+
+class TestRGRegressionNoGuard:
+    async def test_guard_disabled_archive_is_received_payload_unchanged(self):
+        """RG-r1 (regression): guard disabled (the default config) tool turn —
+        nothing mutates the results, so the archive is byte-identical to
+        today: each payload equals what was received, and received ==
+        visible."""
+        executor = RecordingExecutor({"tc_1": "sunny, 15C"})
+        store = prov.InMemoryProvenanceStore()
+        sr2 = _build_sr2(llm=_tool_turn_package, store=store, tool_executor=executor)
+        events = [e async for e in sr2.turn(make_user_input("weather please"), origin="")]
+        assert any(e.type == "end" for e in events), "turn must complete"
+
+        visible = _visible_results(events)
+        entries = await read_turn_archive(store, sr2.session_id, _TURN0)
+        reasons = [e.reason for e in entries]
+        assert reasons == [
+            prov.ContextReason.USER_INPUT,
+            prov.ContextReason.ASSISTANT_OUTPUT,
+            prov.ContextReason.TOOL_USE,
+            prov.ContextReason.TOOL_RESULT,
+            prov.ContextReason.ASSISTANT_OUTPUT,
+        ], f"guard-off archive must be unchanged: {reasons!r}"
+        _assert_payload_equal(entries[3].content, executor.returned[0], where="TOOL_RESULT (received)")
+        # Received == visible with no guard: the visible block (post-stamp)
+        # IS the archived payload.
+        _assert_payload_equal(entries[3].content, visible[0], where="TOOL_RESULT (visible == received)")
+        # The executor's raw return equals the received payload's content;
+        # the archive carries exactly the received content.
+        archived = entries[3].content
+        assert isinstance(archived, ToolResultBlock)
+        assert archived.content == "sunny, 15C", (
+            f"received content must be archived verbatim, got {archived.content!r}"
+        )
 
 
 # ===========================================================================
