@@ -10,10 +10,10 @@ import asyncio
 import inspect
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any, Callable, Literal, TYPE_CHECKING
+from typing import Any, Callable, Literal, TYPE_CHECKING, TypeVar
 
 from ulid import ULID
 
@@ -27,6 +27,7 @@ from sr2.pipeline.provenance import (
     ContextLifecycle,
     ContextReason,
     ContextScope,
+    ConversationIndexEntry,
     Entry,
     EntryOrigin,
     InMemoryProvenanceStore,
@@ -55,6 +56,8 @@ from sr2.protocols.llm import (
 )
 
 logger = logging.getLogger(__name__)
+
+_ArchiveRow = TypeVar("_ArchiveRow", Entry, ConversationIndexEntry)
 
 # FR1: Type alias for the tool executor callable.
 ToolExecutor = Callable[[ToolUseBlock], Awaitable[ToolResultBlock]]
@@ -452,6 +455,7 @@ class _TurnArchivist:
         self._store = store
         self._session_id = session_id
         self._author = author
+        self.can_write = True
         self.turn_seq = -1
         self._seq = 0
         self._prev_id: str | None = None
@@ -479,6 +483,9 @@ class _TurnArchivist:
         entry's id, or None when a best-effort write failed. Only explicit
         imports can require the write to succeed.
         """
+        if not self.can_write:
+            # The load failure was logged. Never guess a position or source.
+            return None
         genesis = self._prev_id is None
         # The store holds copies: the caller's blocks are stamped with
         # their archive position after the write (FR 7), and that stamp is
@@ -857,6 +864,35 @@ class SR2:
         records, self._load_records = self._load_records, []
         return records
 
+    def _invalidate_history(self) -> None:
+        """A missed rewind can invalidate everything, including a checkpoint."""
+        self._loaded = False
+        self._loaded_head = None
+        self._interrupted = False
+        self._engine.seed([])
+        self._conversation_fallback = []
+        self._turn_archivist.can_write = False
+        self._turn_archivist.last_position = None
+        self._turn_archivist._prev_id = None
+        self._turn_archivist._seq = 0
+
+    async def _recover_numbering(self) -> None:
+        """A metadata-only read can authorize appends, never a cache hit."""
+        if self._loaded:
+            self._invalidate_history()
+        try:
+            index = await self.provenance_store.conversation_index(self.session_id)
+            archive = self._ordered_archive(index)
+        except Exception:
+            self._invalidate_history()
+            logger.exception("archive numbering unavailable (session=%s)", self.session_id)
+            return
+        # During a continuous outage only keep turns written since it began,
+        # and only if no append, checkpoint or rewind followed our last write.
+        if not index or index[-1].id != self._turn_archivist._prev_id:
+            self._invalidate_history()
+        self._continue_from(archive)
+
     async def load(self) -> LoadResult:
         """Freshness check plus conditional rebuild (FR 2, FR 10).
 
@@ -878,17 +914,17 @@ class SR2:
                         "turn-numbering seat read failed (session=%s)",
                         self.session_id,
                     )
-            self._loaded = True
+                    await self._recover_numbering()
+            self._loaded = self._turn_archivist.can_write
             return self._current_load()
         if self.provenance_store is None:
-            # No store to read: report failed once (the caller's one-shot
-            # notice consumes it) instead of an AttributeError every turn.
-            if not self._loaded:
+            # A missing store leaves only local turns, with no archive writes.
+            if self._turn_archivist.can_write:
                 logger.warning(
                     "conversation load: no provenance store (session=%s)",
                     self.session_id,
                 )
-                self._loaded = True
+                self._invalidate_history()
             return LoadResult(0, interrupted=False, failed=True)
         try:
             head = await self.provenance_store.conversation_head(self.session_id)
@@ -898,6 +934,7 @@ class SR2:
                 # Nothing in the store: nothing to rebuild — keep whatever
                 # the resolvers already hold (a manually seeded history is
                 # untouched by an empty first load).
+                self._turn_archivist.can_write = True
                 self._loaded = True
                 self._loaded_head = None
                 return self._current_load()
@@ -910,18 +947,16 @@ class SR2:
             logger.exception(
                 "conversation load failed (session=%s)", self.session_id
             )
-            self._loaded = True
+            await self._recover_numbering()
             return LoadResult(0, interrupted=False, failed=True)
 
     async def reset(self) -> None:
         """Drop every turn: append a ``session_rewind`` entry and rebuild (FR 8)."""
-        await self.load()  # seat turn numbering off the archive first
+        if (await self.load()).failed or not self._turn_archivist.can_write:
+            return
         through = self._engine.turn_seq
         entry = self._rewind_entry(-1, through)
         await self._write_rewind(entry)
-        self._loaded = True
-        self._loaded_head = entry.id
-        await self._rebuild("head_changed")
 
     async def retract_last_turn(self) -> list | None:
         """Drop the newest turn and return its user input blocks (FR 8).
@@ -929,9 +964,14 @@ class SR2:
         Returns ``None`` when the conversation has no turn. Image blocks are
         included in the returned blocks.
         """
-        await self.load()
-        entries = await self.provenance_store.get_session(self.session_id)
-        rewound = self._rewind_ranges(entries)
+        if (await self.load()).failed or not self._turn_archivist.can_write:
+            return None
+        try:
+            entries = await self.provenance_store.get_session(self.session_id)
+            rewound = self._rewind_ranges(entries)
+        except Exception:
+            self._invalidate_history()
+            raise
         turns = sorted(
             {
                 entry.meta["turn_seq"]
@@ -957,9 +997,6 @@ class SR2:
                 user_blocks.extend(b.model_copy(deep=True) for b in entry.content.content)
         entry = self._rewind_entry(newest - 1, newest)
         await self._write_rewind(entry)
-        self._loaded = True
-        self._loaded_head = entry.id
-        await self._rebuild("head_changed")
         return user_blocks or None
 
     async def import_history(
@@ -978,6 +1015,7 @@ class SR2:
             raise ConversationNotEmptyError(
                 f"conversation {self.session_id!r} already has entries"
             )
+        self._turn_archivist.can_write = True
         turn_seq = self._engine.turn_seq + 1
         self._turn_archivist.turn_seq = turn_seq
         self._engine.seed_turn_seq(turn_seq)
@@ -1032,6 +1070,11 @@ class SR2:
             logger.exception(
                 "session rewind write failed (session=%s)", self.session_id
             )
+        # A failed or cancelled rebuild must leave no cached pre-rewind text.
+        self._invalidate_history()
+        await self._rebuild("head_changed")
+        self._loaded = True
+        self._loaded_head = entry.id
 
     @staticmethod
     def _rewind_ranges(entries: list[Entry]) -> list[tuple[int, int]]:
@@ -1078,7 +1121,7 @@ class SR2:
                 best = entry
         return best
 
-    def _ordered_archive(self, entries: list[Entry]) -> list[Entry]:
+    def _ordered_archive(self, entries: list[_ArchiveRow]) -> list[_ArchiveRow]:
         """Validate the full archive before rendering any of it.
 
         Legacy rows without a sequence follow the numbered rows of their
@@ -1113,7 +1156,8 @@ class SR2:
         archive.sort(key=self._position)
         return archive
 
-    def _continue_from(self, archive: list[Entry]) -> None:
+    def _continue_from(self, archive: Sequence[Entry | ConversationIndexEntry]) -> None:
+        self._turn_archivist.can_write = True
         if archive:
             last = archive[-1]
             self._engine.seed_turn_seq(last.meta["turn_seq"])
@@ -1142,14 +1186,8 @@ class SR2:
         Writes nothing to the store.
         """
         entries = await self.provenance_store.get_session(self.session_id)
-        try:
-            archive = self._ordered_archive(entries)
-            rendered, interrupted, checkpoint_id = self._render_conversation(entries, archive)
-        except ValueError:
-            # A corrupt rewind could invalidate even the history loaded earlier.
-            self._engine.seed([])
-            self._conversation_fallback = []
-            raise
+        archive = self._ordered_archive(entries)
+        rendered, interrupted, checkpoint_id = self._render_conversation(entries, archive)
         self._continue_from(archive)
         self._engine.seed(rendered)
         self._conversation_fallback = [m.model_copy() for m in rendered]
@@ -1208,7 +1246,7 @@ class SR2:
         return messages, interrupted, checkpoint.id if checkpoint else None
 
     @staticmethod
-    def _position(entry: Entry) -> tuple[int, int]:
+    def _position(entry: Entry | ConversationIndexEntry) -> tuple[int, int]:
         return entry.meta["turn_seq"], entry.meta["seq"]
 
     def _archive_copy(self, entry: Entry):
@@ -1262,6 +1300,9 @@ class SR2:
         """
 
         async def _sink(span: list, prompt: list, summary: TextBlock, new_content: list) -> None:
+            if not self._loaded:
+                # An outage turn alone cannot summarize the missing prefix.
+                return
             pos = self._last_history_pos(span)
             if pos is None:
                 return
@@ -1376,8 +1417,6 @@ class SR2:
         await self._complete_under_cancel(self._engine.end_turn())
         await self._complete_under_cancel(self._turn_archivist.archive_text(marker))
         self._stamp_history_pos([block])
-        if self._turn_archivist._prev_id is not None:
-            self._loaded_head = self._turn_archivist._prev_id
 
     # ------------------------------------------------------------------
     # Tool iteration helpers

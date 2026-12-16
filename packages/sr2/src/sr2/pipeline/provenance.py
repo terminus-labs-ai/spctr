@@ -112,6 +112,15 @@ class SessionSummary:
     last_activity: datetime
 
 
+@dataclass(frozen=True)
+class ConversationIndexEntry:
+    """Conversation ordering metadata, independent of payloads and sources."""
+
+    id: str
+    layer: str
+    meta: dict[str, Any]
+
+
 @runtime_checkable
 class ProvenanceStore(Protocol):
     async def write(self, entry: Entry) -> None: ...
@@ -128,6 +137,9 @@ class ProvenanceStore(Protocol):
     async def conversation_head(self, session_id: str) -> str | None: ...
     """Id of the newest entry in the session's conversation layers
     (turn_archive, conversation_checkpoint, session_rewind), or None."""
+    async def conversation_index(self, session_id: str) -> list[ConversationIndexEntry]:
+        """Read conversation metadata in append order for failed-load recovery."""
+        ...
 
 
 class InMemoryProvenanceStore:
@@ -266,6 +278,13 @@ class InMemoryProvenanceStore:
             if entry.session_id == session_id and entry.layer in CONVERSATION_LAYERS:
                 return entry.id
         return None
+
+    async def conversation_index(self, session_id: str) -> list[ConversationIndexEntry]:
+        return [
+            ConversationIndexEntry(entry.id, entry.layer, entry.meta)
+            for entry in self._store.values()
+            if entry.session_id == session_id and entry.layer in CONVERSATION_LAYERS
+        ]
 
 
 # ---------------------------------------------------------------------------

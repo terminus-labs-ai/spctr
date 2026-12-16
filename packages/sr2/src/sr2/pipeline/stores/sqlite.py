@@ -25,6 +25,7 @@ from sr2.pipeline.provenance import (
     ContextLifecycle,
     ContextReason,
     ContextScope,
+    ConversationIndexEntry,
     Entry,
     EntryOrigin,
     SessionSummary,
@@ -533,6 +534,20 @@ class SQLiteProvenanceStore:
         )
         row = await cursor.fetchone()
         return row[0] if row is not None else None
+
+    async def conversation_index(self, session_id: str) -> list[ConversationIndexEntry]:
+        """Recover ordering without decoding payloads or following source links."""
+        db = self._assert_connected()
+        placeholders = ",".join("?" * len(CONVERSATION_LAYERS))
+        cursor = await db.execute(
+            f"SELECT id, layer, meta_json FROM entries WHERE session_id = ? "
+            f"AND layer IN ({placeholders}) ORDER BY rowid",
+            (session_id, *CONVERSATION_LAYERS),
+        )
+        return [
+            ConversationIndexEntry(entry_id, layer, json.loads(meta) if meta is not None else {})
+            for entry_id, layer, meta in await cursor.fetchall()
+        ]
 
     async def list_sessions(self, layer: str, limit: int) -> list[SessionSummary]:
         """One summary per session holding ``layer`` entries (FR 10).

@@ -208,6 +208,56 @@ async def test_ac16_failing_store_read_emits_notice_once():
     assert notice not in history_flat, "the notice stays out of history"
 
 
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("action", ["reset", "append"])
+@pytest.mark.parametrize("failure", ["conversation_head", "get_session"])
+async def test_ac16_failed_refresh_after_foreign_change(tmp_path, backend, action, failure):
+    """One failed read must neither replay stale text nor hide a missed rebuild."""
+    db = str(tmp_path / "history.db") if backend == "sqlite" else ""
+    prior = ["old", "old answer", "other", "other answer"] if action == "append" else []
+    replies = ["old answer", *prior[3:], "outage answer", "healthy answer"]
+    llm = ScriptedLLM(*(_text(reply) for reply in replies))
+    agent = _agent(llm, config=_config(provenance_store_path=db))
+    try:
+        if db:
+            await agent._runtime.initialize()
+        await agent.handle_user_message("old")
+        other = agent.create_session(agent.session_id)
+        try:
+            if action == "reset":
+                await other.sr2.reset()
+            else:
+                await other.handle_user_message("other")
+        finally:
+            other.close()
+
+        store = agent.provenance_store
+        with patch.object(store, failure, side_effect=OSError("read unavailable")):
+            reply = await agent.handle_user_message("outage")
+        assert _flat_text(llm.requests[-1]) == "outage"
+        assert [b.text for m in agent.history for b in m.content] == ["outage", "outage answer"]
+        assert reply.text == agent.config.agent.resume.restore_failed_notice + "\n\noutage answer"
+
+        assert (await agent.handle_user_message("healthy")).text == "healthy answer"
+        expected = [*prior, "outage", "outage answer", "healthy", "healthy answer"]
+        assert _flat_text(llm.requests[-1]) == "\n".join(expected[:-1])
+        assert [b.text for m in agent.history for b in m.content] == expected
+        fresh = agent.create_session(agent.session_id)
+        try:
+            assert await fresh.restore_history() == LoadResult(len(expected), False, False)
+            assert fresh.history == agent.history
+        finally:
+            fresh.close()
+
+        archive = await store.get_session(agent.session_id, layer="turn_archive")
+        assert [(e.meta["turn_seq"], e.meta["seq"]) for e in archive] == [
+            (i // 2, i) for i in range(6 if action == "reset" else 8)
+        ]
+        assert [e.sources for e in archive] == [(), *((e.id,) for e in archive[:-1])]
+    finally:
+        await agent.aclose()
+
+
 @pytest.mark.parametrize(("layer", "meta"), [
     ("turn_archive", {"turn_seq": True}),
     ("turn_archive", {"turn_seq": "5", "seq": 0}),

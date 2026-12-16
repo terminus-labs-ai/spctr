@@ -238,6 +238,82 @@ async def test_ac3_unchanged_head_skips_the_full_session_read():
     await sr2.aclose()
 
 
+@pytest.mark.parametrize("with_resolver", [True, False])
+async def test_reset_between_failed_reads_invalidates_even_outage_history(monkeypatch, with_resolver):
+    config = make_minimal_config()
+    if not with_resolver:
+        config.layers[1].resolvers = [config.layers[1].resolvers[1]]
+    store = InMemoryProvenanceStore()
+    llm = MockLLM()
+    sr2 = _make_sr2(llm, store=store, config=config)
+    other = _make_sr2(MockLLM(), store=store)
+    outage = AsyncMock(side_effect=OSError("head unavailable"))
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "conversation_head", outage)
+        await _run_turn(sr2, "before reset")
+    await other.reset()
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "conversation_head", outage)
+        assert await sr2.load() == LoadResult(0, interrupted=False, failed=True)
+        assert sr2.conversation() == []
+        await _run_turn(sr2, "after reset")
+    assert [b.text for m in llm.stream_calls[-1].messages for b in m.content] == ["after reset"]
+    assert await sr2.load() == LoadResult(2, interrupted=False, failed=False)
+    assert [b.text for m in sr2.conversation() for b in m.content] == ["after reset", "Hello world"]
+    await other.aclose()
+    await sr2.aclose()
+
+
+async def test_unknown_archive_position_prevents_writes_and_rewinds(monkeypatch):
+    store = InMemoryProvenanceStore()
+    llm = MockLLM()
+    sr2 = _make_sr2(llm, store=store)
+    await _run_turn(sr2, "old")
+    head = await store.conversation_head("s")
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "conversation_head", AsyncMock(side_effect=OSError("head unavailable")))
+        fault.setattr(store, "conversation_index", AsyncMock(side_effect=OSError("tail unavailable")),
+                      raising=False)
+        await _run_turn(sr2, "outage")
+        assert [b.text for m in llm.stream_calls[-1].messages for b in m.content] == ["outage"]
+        assert [b.text for m in sr2.conversation() for b in m.content] == ["outage", "Hello world"]
+        assert await sr2.retract_last_turn() is None
+        await sr2.reset()
+    assert await store.conversation_head("s") == head
+    await _run_turn(sr2, "healthy")
+    assert [b.text for m in llm.stream_calls[-1].messages for b in m.content] == [
+        "old", "Hello world", "healthy"
+    ]
+    entries = await store.get_session("s", layer="turn_archive")
+    assert [(e.meta["turn_seq"], e.meta["seq"]) for e in entries] == [
+        (0, 0), (0, 1), (1, 2), (1, 3)
+    ]
+    await sr2.aclose()
+
+
+@pytest.mark.parametrize("action", ["reset", "retract_last_turn"])
+async def test_failed_rebuild_after_rewind_invalidates_loaded_history(action, monkeypatch):
+    store = InMemoryProvenanceStore()
+    llm = MockLLM()
+    sr2 = _make_sr2(llm, store=store)
+    await _run_turn(sr2, "rewound")
+    read_session = store.get_session
+
+    async def fail_after_rewind(session):
+        if await read_session(session, layer=SESSION_REWIND_LAYER):
+            raise OSError("rewind refresh unavailable")
+        return await read_session(session)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "get_session", fail_after_rewind)
+        with pytest.raises(OSError, match="rewind refresh unavailable"):
+            await getattr(sr2, action)()
+    assert sr2.conversation() == []
+    await _run_turn(sr2, "healthy")
+    assert [b.text for m in llm.stream_calls[-1].messages for b in m.content] == ["healthy"]
+    await sr2.aclose()
+
+
 # ---------------------------------------------------------------------------
 # AC4 — native messages and post-failure provider requests
 # ---------------------------------------------------------------------------
