@@ -217,6 +217,18 @@ class ToolIterationResult:
     ``turn()`` runs the forced final answer with reason ``repeat`` from it
     (spec spc-959 FR 11), regardless of ``final_answer.enabled``."""
 
+    received_result_blocks: "dict[str, ToolResultBlock] | None" = None
+    """sr2-138: the received tool-result blocks (FR3, AC2) — a copy of each
+    executed result block taken at execution time, before the repeat guard
+    or the tripwire replaces or appends to the live block's content in
+    place. Maps ``tool_use_id -> snapshot``. Each snapshot is a separate
+    block whose ``content`` field was bound to the received value at
+    capture time (a list content gets its own list), so no later rebinding
+    or in-place list mutation on the live block can reach it. Empty/None
+    for iterations with no executed calls; synthesized results (malformed
+    calls, forced-answer ``not_run``) are never mutated by the guard or
+    tripwire and need no snapshot."""
+
 
 # Plugin registries (entry-point based, lazy discovery).
 # object is used as the protocol to skip isinstance class-level validation —
@@ -786,10 +798,8 @@ class SR2:
         ``archive_text`` re-wraps text into a new block, so the block the
         session resolver keeps is not the object the archive holds —
         stamping it here gives live history the same ``history_pos``
-        metadata a rebuilt history carries (FR 7). Every other block type
-        shares its object with the archive and is stamped by the
-        archivist itself; stamping those early would both misplace them
-        and leak the bookkeeping into the stored payload copy.
+        metadata a rebuilt history carries (FR 7). Tool blocks take their
+        positions from their own archive writes.
         """
         pos = self._turn_archivist.last_position
         if pos is None:
@@ -1914,6 +1924,40 @@ class SR2:
         if tool_use_blocks:
             tool_result_blocks.extend(await self._execute_tools(tool_use_blocks, origin))
 
+        # sr2-138 (spec FR3, AC2): snapshot the RECEIVED payload of each
+        # executed result before anything substitutes it. The guard walk
+        # below and the tripwire note in turn() mutate these blocks'
+        # content in place (sr2-122 / spc-1062); the archive must hold the
+        # payload SR2 received, not the control substitution (FR3: "Exact
+        # means the payload received by SR2"). The snapshot is a separate
+        # shallow copy of the block: its ``content`` field is bound to the
+        # received value NOW — strings are immutable, and a list content
+        # gets its own fresh list — so a later rebinding of
+        # ``result_block.content`` (what both the guard and the tripwire
+        # do) cannot reach the archived copy, and neither can the
+        # tripwire's list-append form, which would otherwise mutate the
+        # shared list in place.
+        # Malformed-call results are not in tool_use_blocks and are never
+        # mutated by the guard or the tripwire, so they are absent here and
+        # archive unchanged.
+        received_result_blocks: dict[str, ToolResultBlock] = {}
+        if tool_use_blocks and len(tool_result_blocks) >= len(tool_use_blocks):
+            # tool_result_blocks holds the malformed results first, then one
+            # result per executed block in tool_use_blocks order (the same
+            # pairing the guard walk relies on).
+            for result_block in tool_result_blocks[-len(tool_use_blocks):]:
+                received_result_blocks[result_block.tool_use_id] = (
+                    result_block.model_copy(
+                        update={
+                            "content": (
+                                list(result_block.content)
+                                if isinstance(result_block.content, list)
+                                else result_block.content
+                            )
+                        }
+                    )
+                )
+
         # sr2-122 (spec spc-959 FR 7-17): the repeat guard walks the executed
         # calls in assistant order after execution (FR 9 — including calls of
         # the same message). Malformed calls are not in tool_use_blocks, so
@@ -1952,6 +1996,7 @@ class SR2:
             raw_events=raw_events,
             repeat_guard_event=repeat_guard_event,
             repeat_guard_stop=repeat_guard_stop,
+            received_result_blocks=received_result_blocks,
         )
 
     # ------------------------------------------------------------------
@@ -2289,10 +2334,18 @@ class SR2:
             )
             # sr2-93 (FR3/AC2): append this iteration's SR2-visible payload
             # items in occurrence order — the iteration's text (when any),
-            # then each tool call, then each result exactly as received
-            # (post-stamp, post-guard blocks; truncation markers included).
+            # then each tool call, then each result.
+            # sr2-138: TOOL_RESULT entries archive the content RECEIVED by
+            # SR2 (FR3) — the pre-substitution snapshot taken at execution
+            # — because the guard/tripwire note above is control
+            # substitution: model-visible, but not received payload, and
+            # never archived. Blocks without a snapshot entry
+            # (malformed-call results) were never mutated and archive
+            # unchanged. The live blocks below keep carrying the note for
+            # the bus events, the streamed events and the next request.
             await self._turn_archivist.archive_text(iteration.text)
             self._stamp_history_pos(intermediate_response.content)
+            received_by_id = iteration.received_result_blocks or {}
             for block in tool_use_blocks_for_bus:
                 await self._turn_archivist.archive(
                     block,
@@ -2300,11 +2353,15 @@ class SR2:
                     ContextAuthority.AGENT_TENTATIVE,
                 )
             for block in tool_result_blocks:
-                await self._turn_archivist.archive(
-                    block,
+                archive_block = received_by_id.get(block.tool_use_id, block)
+                stored_id = await self._turn_archivist.archive(
+                    archive_block,
                     ContextReason.TOOL_RESULT,
                     ContextAuthority.AGENT_TENTATIVE,
                 )
+                if stored_id and block is not archive_block:
+                    # The resolver sees the live result, not the snapshot.
+                    block.meta["history_pos"] = archive_block.meta["history_pos"]
             self._engine.bus.queue(
                 Event(
                     name="assistant_iteration_response",

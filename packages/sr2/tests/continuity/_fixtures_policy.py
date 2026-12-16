@@ -24,12 +24,19 @@ BEHAVIOR does not. The first name that exists wins, so a richer earlier name
 shadows a fallback:
 
 ``make_retrieval_policy``  / ``RetrievalPolicyEngine`` / ``PolicyEngine``
-    ``factory(profile=<typed profile>, suppressed_ids=<tuple[str, ...]>)``
-    -> policy implementing ``evaluate(record, context) -> RetrievalDecision``.
+    ``factory(profile=<typed profile>, suppressed_ids=<tuple[str, ...]>,
+    views=<ledger mapping> | None)`` -> policy implementing
+    ``evaluate(record, context) -> RetrievalDecision``.
         ``profile`` is always the typed profile config
         (:func:`coding_profile`); ``suppressed_ids`` names the record ids an
         operator has suppressed, so ONE gate covers a derived record and the
-        raw episode behind it.
+        raw episode behind it. ``views`` (sr2-147, AC13-r7) is the
+        ledger-DERIVED suppression state — the ``dict[subject_id,
+        ContinuityView]`` mapping ``ContinuityStore.current_views()`` /
+        ``compute_views`` returns — handed over verbatim instead of being
+        hand-transcribed into ``suppressed_ids``. It is passed by name only
+        when a caller supplies it, so the pre-sr2-147 call shape stays
+        byte-identical for every older row.
 
 One consequence worth naming: the policy under test is an INPUT to the three
 assembly surfaces, so ``filter_allowed`` / ``expand_sources`` /
@@ -170,7 +177,7 @@ AMBIGUITY CAGES BUILT INTO THE FIXTURE DATA
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import yaml
 
@@ -579,16 +586,31 @@ def make_policy(
     *,
     profile: Any | None = None,
     suppressed_ids: Sequence[str] = (),
+    views: Mapping[str, ContinuityView] | None = None,
 ) -> Any:
-    """Build the policy under test from the typed profile + suppressed ids.
+    """Build the policy under test from the typed profile + suppression state.
 
     The two inputs the case table needs (which profile, what has been
     forgotten) are named; how the implementation stores them is free.
+
+    ``views`` (sr2-147, AC13-r7) is the ledger-derived suppression state: the
+    ``dict[subject_id, ContinuityView]`` mapping
+    ``ContinuityStore.current_views()`` / ``compute_views`` returns, handed to
+    the factory verbatim so a row can drive forget from the ledger's own
+    projection instead of a hand-written id set. It is passed to the located
+    factory BY NAME and only when provided, so callers that never pass it keep
+    the exact pre-sr2-147 call shape.
     """
     factory = located(module, _POLICY_FACTORY_NAMES, "the policy factory")
+    if views is None:
+        return factory(
+            profile=coding_profile() if profile is None else profile,
+            suppressed_ids=tuple(suppressed_ids),
+        )
     return factory(
         profile=coding_profile() if profile is None else profile,
         suppressed_ids=tuple(suppressed_ids),
+        views=views,
     )
 
 

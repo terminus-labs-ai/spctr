@@ -9,10 +9,15 @@ fixed by the spec:
    no allow or boost is considered, and the decision weight stays ``1.0``.
 2. **Suppression.** A record the operator suppressed (an immutable
    SUPPRESSED event in the continuity ledger, sr2-95) is denied. Suppression
-   state is an *input* to the policy: the caller reads the ledger and hands
-   over the suppressed record ids. Suppression is not a profile rule, so it
-   matches no rule id, and it is non-destructive — nothing here deletes or
-   rewrites history.
+   state is an *input* to the policy, never re-derived here: the canonical
+   input is the ledger projection itself — the ``dict[subject_id,
+   ContinuityView]`` mapping ``ContinuityStore.current_views()`` /
+   ``compute_views`` returns (sr2-147) — passed as ``views``, whose status
+   ``"suppressed"`` already folds SUPPRESSED / UNSUPPRESSED events in append
+   order. The ``suppressed_ids`` keyword remains a back-compat convenience
+   for callers holding only a record-id set. Suppression is not a profile
+   rule, so it matches no rule id, and it is non-destructive — nothing here
+   deletes or rewrites history.
 3. **Allow, then boosts.** At least one matching allow rule admits the
    record; every applicable boost rule then multiplies the weight. A
    boost-only match is never an allow.
@@ -33,6 +38,7 @@ behind it are the same scope gate, never a text match.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Protocol, Sequence, runtime_checkable
 
@@ -168,21 +174,34 @@ def _default_decides(
 
 
 class ContinuityRetrievalPolicy:
-    """Deterministic, LLM-free policy over a typed profile + suppression set.
+    """Deterministic, LLM-free policy over a typed profile + suppression state.
 
-    ``suppressed_ids`` names the record ids an operator has suppressed
-    (SUPPRESSED events without a later UNSUPPRESSED one). One gate covers
-    both a derived record and the raw episode behind it: a view is denied
-    when its id is in the set or its projection status is ``"suppressed"``.
+    The suppression state is the ledger's own projection (sr2-147): ``views``
+    is the ``dict[subject_id, ContinuityView]`` mapping
+    ``ContinuityStore.current_views()`` / ``compute_views`` returns, whose
+    ``"suppressed"`` status already folds SUPPRESSED / UNSUPPRESSED events in
+    append order. ``suppressed_ids`` remains a back-compat convenience naming
+    record ids directly (SUPPRESSED events without a later UNSUPPRESSED one).
+    One gate covers both a derived record and the raw episode behind it: a
+    view is denied when its id is in the set, its projection status is
+    ``"suppressed"``, or the ledger view for its subject is ``"suppressed"``.
     """
 
     def __init__(
         self,
         profile: RetrievalProfileConfig,
+        views: Mapping[str, ContinuityView] | None = None,
         suppressed_ids: Sequence[str] = (),
     ) -> None:
         self._profile = profile
         self._suppressed = frozenset(suppressed_ids)
+        #: Ledger projection snapshot (``current_views()`` / ``compute_views``).
+        #: Held as a tuple of pairs so the caller's mapping cannot mutate the
+        #: policy's suppression state after construction; ``None`` means no
+        #: ledger state was supplied.
+        self._views: tuple[tuple[str, ContinuityView], ...] | None = (
+            None if views is None else tuple(views.items())
+        )
 
     @property
     def profile(self) -> RetrievalProfileConfig:
@@ -194,7 +213,14 @@ class ContinuityRetrievalPolicy:
 
     def is_suppressed(self, view: ContinuityView) -> bool:
         record_id = view.current_record.id
-        return record_id in self._suppressed or view.status == "suppressed"
+        if record_id in self._suppressed or view.status == "suppressed":
+            return True
+        if self._views is None:
+            return False
+        for subject_id, subject_view in self._views:
+            if subject_id == view.current_record.subject_id:
+                return subject_view.status == "suppressed"
+        return False
 
     def evaluate(
         self,
@@ -290,10 +316,19 @@ class ContinuityRetrievalPolicy:
 
 def make_retrieval_policy(
     profile: RetrievalProfileConfig,
+    views: Mapping[str, ContinuityView] | None = None,
     suppressed_ids: Sequence[str] = (),
 ) -> ContinuityRetrievalPolicy:
-    """Build the policy engine for a typed profile in a suppression state."""
-    return ContinuityRetrievalPolicy(profile=profile, suppressed_ids=suppressed_ids)
+    """Build the policy engine for a typed profile in a suppression state.
+
+    ``views`` is the canonical ledger-derived suppression state: the mapping
+    ``ContinuityStore.current_views()`` / ``compute_views`` returns (sr2-147).
+    ``suppressed_ids`` stays as a back-compat convenience for callers that
+    only hold record ids.
+    """
+    return ContinuityRetrievalPolicy(
+        profile=profile, views=views, suppressed_ids=suppressed_ids
+    )
 
 
 # ---------------------------------------------------------------------------
