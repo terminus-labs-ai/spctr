@@ -700,14 +700,25 @@ class Session:
     async def handle_user_message(
         self, text: str, images: list[ContentBlock] | None = None
     ) -> TurnResult:
-        """Process a user message and return a TurnResult."""
+        """Process a user message and return a TurnResult.
+
+        ``TurnResult.text`` is the agent's final message: the text produced
+        after the last tool result of the turn. Narration emitted before or
+        between tool calls is working monologue, not part of the message —
+        dispatch envelopes and chat replies deliver this text verbatim. If
+        the turn ends on a tool result with no closing text, the full turn
+        text is the best available message.
+        """
         text_parts: list[str] = []
+        all_parts: list[str] = []
         total = 0
         async for ev in self.stream_message(text, images):
             if isinstance(ev, AgentTextDelta):
                 text_parts.append(ev.text)
+                all_parts.append(ev.text)
+            elif isinstance(ev, AgentToolResult):
+                text_parts.clear()
             elif isinstance(ev, AgentDone):
                 total = ev.tool_calls_executed
-        return TurnResult(
-            text="".join(text_parts), tool_calls_executed=total
-        )
+        text = "".join(text_parts) or "".join(all_parts)
+        return TurnResult(text=text, tool_calls_executed=total)

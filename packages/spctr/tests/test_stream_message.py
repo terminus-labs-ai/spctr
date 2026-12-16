@@ -881,6 +881,83 @@ class TestHandleUserMessageOnStreamMessage:
         assert isinstance(result, TurnResult)
         assert result.tool_calls_executed == 1
 
+    @pytest.mark.asyncio
+    async def test_final_message_excludes_narration_before_tool_calls(self):
+        """TurnResult.text is only the segment after the last tool result.
+
+        Narration between tool calls is working monologue; the envelope and
+        chat replies deliver TurnResult.text verbatim, so it must carry only
+        the final message (spctr schedules posted the whole monologue).
+        """
+        mock_sr2 = _mock_sr2_with_rounds([
+            StreamEvent(type="text", text="Let me look that up."),
+            StreamEvent(
+                type="tool_use_emitted",
+                tool_uses=[ToolUseBlock(id="tu1", name="calc", input={})],
+            ),
+            StreamEvent(
+                type="tool_result_received",
+                tool_results=[ToolResultBlock(tool_use_id="tu1", content="42")],
+            ),
+            StreamEvent(type="iteration_complete", iteration=0),
+            StreamEvent(type="text", text="Digest audit: 12 entities."),
+            StreamEvent(type="end"),
+        ])
+        agent = _make_agent(mock_sr2)
+
+        result = await agent.handle_user_message("calc")
+        assert result.text == "Digest audit: 12 entities."
+
+    @pytest.mark.asyncio
+    async def test_final_message_is_last_of_multiple_segments(self):
+        """With several narration segments, only the last one is the message."""
+        mock_sr2 = _mock_sr2_with_rounds([
+            StreamEvent(type="text", text="First hypothesis."),
+            StreamEvent(
+                type="tool_use_emitted",
+                tool_uses=[ToolUseBlock(id="tu1", name="calc", input={})],
+            ),
+            StreamEvent(
+                type="tool_result_received",
+                tool_results=[ToolResultBlock(tool_use_id="tu1", content="1")],
+            ),
+            StreamEvent(type="text", text="Second hypothesis."),
+            StreamEvent(
+                type="tool_use_emitted",
+                tool_uses=[ToolUseBlock(id="tu2", name="calc", input={})],
+            ),
+            StreamEvent(
+                type="tool_result_received",
+                tool_results=[ToolResultBlock(tool_use_id="tu2", content="2")],
+            ),
+            StreamEvent(type="text", text="Final answer."),
+            StreamEvent(type="end"),
+        ])
+        agent = _make_agent(mock_sr2)
+
+        result = await agent.handle_user_message("calc")
+        assert result.text == "Final answer."
+
+    @pytest.mark.asyncio
+    async def test_final_message_falls_back_when_no_text_after_last_tool(self):
+        """A turn ending on a tool result keeps the full turn text."""
+        mock_sr2 = _mock_sr2_with_rounds([
+            StreamEvent(type="text", text="Checking now."),
+            StreamEvent(
+                type="tool_use_emitted",
+                tool_uses=[ToolUseBlock(id="tu1", name="calc", input={})],
+            ),
+            StreamEvent(
+                type="tool_result_received",
+                tool_results=[ToolResultBlock(tool_use_id="tu1", content="42")],
+            ),
+            StreamEvent(type="end"),
+        ])
+        agent = _make_agent(mock_sr2)
+
+        result = await agent.handle_user_message("calc")
+        assert result.text == "Checking now."
+
 
 # ---------------------------------------------------------------------------
 # I. Multi-round ordering
