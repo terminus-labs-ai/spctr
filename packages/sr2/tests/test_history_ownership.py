@@ -12,6 +12,7 @@ read back from the code under test.
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import sqlite3
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock
@@ -116,7 +117,12 @@ def _block_types(message: Message) -> list[str]:
 
 async def test_ac1_second_turn_request_replays_first_turn_tool_rounds():
     """AC1-r1: two tool rounds in turn 1 replay verbatim into turn 2."""
-    llm = _tool_turn_llm()
+    llm = SequentialMockLLM([
+        [tool_use_event("tu1", "alpha")],
+        [tool_use_event("tu2", "beta")],
+        _text_events("done"),
+        _text_events("continued"),
+    ])
     sr2 = _make_sr2(llm)
 
     await _run_turn(sr2, "first")
@@ -138,6 +144,10 @@ async def test_ac1_second_turn_request_replays_first_turn_tool_rounds():
     ]
     assert [b.id for b in tool_uses] == ["tu1", "tu2"]
     assert [b.tool_use_id for b in tool_results] == ["tu1", "tu2"]
+    assert [b.content for b in tool_results] == ["result_for_alpha", "result_for_beta"]
+    assert [m.role for m in messages] == [
+        "user", "assistant", "user", "assistant", "user", "assistant", "user"
+    ]
     assert not hasattr(sr2, "seed_session"), "the seed seam must be gone"
     await sr2.aclose()
 
@@ -147,39 +157,37 @@ async def test_ac1_second_turn_request_replays_first_turn_tool_rounds():
 # ---------------------------------------------------------------------------
 
 
-async def test_ac2_new_instance_replays_turns_and_continues_numbering():
-    """AC2-r1: SR2 B holds A's turns in order and seats turn_seq above A's."""
-    store = InMemoryProvenanceStore()
-    llm_a = _tool_turn_llm()
-    a = _make_sr2(llm_a, store=store)
-    for text in ("one", "two", "three"):
-        await _run_turn(a, text)
-    await a.aclose()
+async def test_ac2_new_instance_replays_turns_and_continues_numbering(tmp_path):
+    """A second SQLite connection after restart reads complete turns in order."""
+    path = tmp_path / "history.db"
+    store = SQLiteProvenanceStore(db_path=path)
+    await store.connect()
+    try:
+        a = _make_sr2(_tool_turn_llm(), store=store)
+        for text in ("one", "two", "three"):
+            await _run_turn(a, text)
+        await a.aclose()
+    finally:
+        await store.close()
 
-    llm_b = MockLLM()
-    b = _make_sr2(llm_b, store=store)
-    await _run_turn(b, "four")
-
-    request = llm_b.stream_calls[-1]
-    messages = _request_messages(request)
-    tool_results = [
-        block
-        for message in messages
-        for block in message.content
-        if isinstance(block, ToolResultBlock)
-    ]
-    # Turn 0 scripted two tool rounds; turns 1-2 were plain text. All of
-    # A's turns replay into B's request in order.
-    assert [b.tool_use_id for b in tool_results] == ["tu1", "tu2"]
-    flat = "\n".join(
-        getattr(b2, "text", "") for m in messages for b2 in m.content
-    )
-    assert flat.index("one") < flat.index("two") < flat.index("three")
-    # B's turn is archived above A's highest turn_seq.
-    entries = await store.get_session("s", layer="turn_archive")
-    max_turn = max(e.meta["turn_seq"] for e in entries)
-    assert max_turn == 3  # A wrote turns 0-2; B's fresh entries are turn 3
-    await b.aclose()
+    reopened = SQLiteProvenanceStore(db_path=path)
+    await reopened.connect()
+    try:
+        llm = MockLLM()
+        b = _make_sr2(llm, store=reopened)
+        await _run_turn(b, "four")
+        messages = llm.stream_calls[-1].messages
+        assert [m.role for m in messages] == ["user", "assistant"] * 4 + ["user"]
+        assert [block.id for block in messages[1].content] == ["tu1", "tu2"]
+        assert [block.tool_use_id for block in messages[2].content] == ["tu1", "tu2"]
+        assert [block.text for m in messages for block in m.content if isinstance(block, TextBlock)] == [
+            "one", "final answer", "two", "final answer", "three", "final answer", "four"
+        ]
+        entries = await reopened.get_session("s", layer="turn_archive")
+        assert [e.meta["turn_seq"] for e in entries] == [0] * 6 + [1, 1, 2, 2, 3, 3]
+        await b.aclose()
+    finally:
+        await reopened.close()
 
 
 # ---------------------------------------------------------------------------
@@ -565,7 +573,7 @@ async def test_ac7_summarize_appends_one_checkpoint_entry():
     # turn_end summarize writes the checkpoint.
     await _run_turn(sr2, "turn-0 " + "x" * 60)
     await _run_turn(sr2, "turn-1 " + "x" * 60)
-    before = {e.id: e for e in await store.get_session("s")}
+    before = {e.id: deepcopy(e) for e in await store.get_session("s")}
     await _run_turn(sr2, "turn-2 " + "x" * 60)
 
     after = await store.get_session("s")
@@ -582,7 +590,8 @@ async def test_ac7_summarize_appends_one_checkpoint_entry():
     assert len(checkpoint_entries) == 1
     cp = checkpoint_entries[0]
     assert cp.meta["author"] == "miranda"
-    assert cp.meta.get("based_on") is None
+    assert cp.meta["based_on"] is None
+    assert cp.meta["prompt_position"] == [0, 0]
 
     # covers_through is the position of the LAST message in the
     # summarized span — here the turn-1 user input: the 30-token kept
@@ -685,10 +694,15 @@ async def test_ac11_import_on_empty_then_refused_on_non_empty():
     # Imported assistant text is rendered as own — no author prefix.
     assert "miranda: backlog-a" not in flat
 
+    before = await store.get_session("s")
+    assert [e.meta["author"] for e in before if e.layer == "turn_archive"] == [
+        "user", "miranda", "user", "miranda"
+    ]
     with pytest.raises(ConversationNotEmptyError):
         await sr2.import_history([
             Message(role="user", content=[TextBlock(text="late")])
         ])
+    assert await store.get_session("s") == before
     assert "late" not in "\n".join(
         getattr(b, "text", "")
         for m in sr2.conversation() for b in m.content
@@ -800,11 +814,12 @@ async def _ac13_body(db, a, b, statements):
 
     await a.write(_entry("e1", "turn_archive", 0))
     await b.write(_entry("e2", "turn_archive", 1))
-    await b.write(_entry("e3", CONVERSATION_CHECKPOINT_LAYER, 2))
+    await b.write(_entry("a3", CONVERSATION_CHECKPOINT_LAYER, 2))
+    await a.write(_entry("z4", "unrelated", 3))
 
     head = await a.conversation_head("s")
-    assert head == "e3", "conversation_head is the newest conversation-layer id"
-    assert (await a.get_session("s")) is not None
+    assert head == "a3", "conversation_head follows append order at equal timestamps"
+    assert [e.id for e in await a.get_session("s")] == ["e1", "e2", "a3", "z4"]
 
 
 # ---------------------------------------------------------------------------
@@ -831,10 +846,13 @@ class _RecordingSummaryLLM(_SummaryLLM):
         return make_completion_response(self.summary)
 
 
-async def test_ac8_live_and_rebuilt_requests_keep_prompt_summary_and_tail_once():
+@pytest.mark.parametrize("strategy", ["keep_within_tokens", "keep_last_n"])
+async def test_ac8_live_and_rebuilt_requests_keep_prompt_summary_and_tail_once(strategy):
     store = InMemoryProvenanceStore()
     llm = _RecordingSummaryLLM("a" * 180, "answer")
-    live = _make_sr2(llm, store=store, agent_name="miranda", config=_pressure_config())
+    config = _pressure_config()
+    config.layers[1].transformers[0].config.update(keep_strategy=strategy, keep_last_n=1)
+    live = _make_sr2(llm, store=store, agent_name="miranda", config=config)
     await _run_turn(live, "prompt")
     await _run_turn(live, "b" * 60)
     assert len(llm.summary_inputs) == 1
@@ -852,7 +870,7 @@ async def test_ac8_live_and_rebuilt_requests_keep_prompt_summary_and_tail_once()
     await live.aclose()
 
     second = _RecordingSummaryLLM("reply")
-    fresh = _make_sr2(second, store=store, agent_name="miranda", config=_pressure_config())
+    fresh = _make_sr2(second, store=store, agent_name="miranda", config=config)
     await _run_turn(fresh, "next")
     assert second.summary_inputs == []
     assert [(m.role, b.text) for m in second.stream_calls[-1].messages for b in m.content] == (
@@ -929,7 +947,7 @@ async def test_ac9_further_checkpoint_wins_and_rewound_one_is_skipped():
     assert "CP cp-late" not in flat
     await tied.aclose()
 
-    # Retract turn 1: cp-tie and cp-late cover a rewound turn and are
+    # Retract turn 1: both tied checkpoints cover a rewound turn and are
     # skipped for the earlier one.
     sr2b = _make_sr2(MockLLM(), store=store, agent_name="miranda")
     await sr2b.load()
