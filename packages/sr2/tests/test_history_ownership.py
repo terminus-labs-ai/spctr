@@ -306,16 +306,21 @@ async def test_ac4_rebuild_renders_other_agent_text_and_tools_by_template():
         roles[i] != roles[i + 1] for i in range(len(roles) - 1)
     ), f"adjacent same-role messages in rebuilt history: {roles}"
 
-    # The same alternation must hold over the rebuilt span inside the
-    # compiled next request; the fresh input rides as its own message
-    # after that span (input resolver), so only the prefix is checked.
+    # The same alternation must hold over the WHOLE compiled request —
+    # the fresh input continues the rebuilt span's trailing user-side
+    # message instead of riding as a second adjacent user message —
+    # and over conversation() afterwards (AC 4, dec-1227 item 9).
     await _run_turn(mine, "fresh input")
     request_roles = [m.role for m in llm.stream_calls[-1].messages]
-    rebuilt_roles = request_roles[:-1]
     assert all(
-        rebuilt_roles[i] != rebuilt_roles[i + 1]
-        for i in range(len(rebuilt_roles) - 1)
+        request_roles[i] != request_roles[i + 1]
+        for i in range(len(request_roles) - 1)
     ), f"adjacent same-role messages in request: {request_roles}"
+    convo_roles = [m.role for m in mine.conversation()]
+    assert all(
+        convo_roles[i] != convo_roles[i + 1]
+        for i in range(len(convo_roles) - 1)
+    ), f"adjacent same-role messages in conversation(): {convo_roles}"
     await mine.aclose()
 
 
@@ -757,7 +762,15 @@ async def test_ac13_sqlite_store_wal_index_head_and_two_writers(
     await a.connect()
     b = SQLiteProvenanceStore(path=db)
     await b.connect()
+    try:
+        await _ac13_body(db, a, b, statements)
+    finally:
+        # sr2-199: a failing assertion must not leak the connections.
+        await a.close()
+        await b.close()
 
+
+async def _ac13_body(db, a, b, statements):
     # WAL is persisted — visible from any connection.
     conn = sqlite3.connect(db)
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
@@ -800,8 +813,6 @@ async def test_ac13_sqlite_store_wal_index_head_and_two_writers(
     head = await a.conversation_head("s")
     assert head == "e3", "conversation_head is the newest conversation-layer id"
     assert (await a.get_session("s")) is not None
-    await a.close()
-    await b.close()
 
 
 # ---------------------------------------------------------------------------

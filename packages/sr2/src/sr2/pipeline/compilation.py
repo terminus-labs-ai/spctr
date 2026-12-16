@@ -104,19 +104,33 @@ class _MessagesCollector:
         msgs: list[Message] = []
         raw_blocks: list[ContentBlock] = []
 
+        def _push(message: Message) -> None:
+            # FR 4: no two adjacent messages share a role. A resolver's
+            # trailing user-side message followed by the input resolver's
+            # user message (or any other same-role boundary) compiles as
+            # one message. The tail is rebuilt, never mutated — the items
+            # are shared with the layer's content across compiles.
+            if msgs and msgs[-1].role == message.role:
+                msgs[-1] = Message(
+                    role=message.role,
+                    content=list(msgs[-1].content) + list(message.content),
+                )
+            else:
+                msgs.append(message)
+
         for item in content:
             if isinstance(item, Message):
                 # Flush any accumulated raw blocks first
                 if raw_blocks:
-                    msgs.append(Message(role="user", content=raw_blocks))
+                    _push(Message(role="user", content=raw_blocks))
                     raw_blocks = []
-                msgs.append(item)
+                _push(item)
             else:
                 raw_blocks.append(item)
 
         # Flush trailing raw blocks
         if raw_blocks:
-            msgs.append(Message(role="user", content=raw_blocks))
+            _push(Message(role="user", content=raw_blocks))
 
         messages.extend(msgs)
 

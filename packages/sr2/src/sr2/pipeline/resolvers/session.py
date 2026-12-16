@@ -92,6 +92,25 @@ class SessionResolver:
         """The resolver's current in-memory history (spctr-47: SR2 owns it)."""
         return self._history
 
+    def _append_user_input(self, blocks: list[ContentBlock]) -> None:
+        """Fold fresh user input into a trailing user message (FR 4).
+
+        A takeover whose newest archived turn rendered on the user side
+        leaves the history tail at role ``user``; the fresh input must
+        continue that message, not start a second adjacent user message.
+        The tail Message is REPLACED rather than mutated — resolve()
+        already emitted the pre-append snapshot, and that snapshot shares
+        the object, so mutating it would smuggle the input into the
+        rebuilt span the request already carries.
+        """
+        last = self._history[-1] if self._history else None
+        if last is not None and last.role == "user":
+            self._history[-1] = Message(
+                role="user", content=list(last.content) + blocks
+            )
+        else:
+            self._history.append(Message(role="user", content=list(blocks)))
+
     async def resolve(self, events: list[Event]) -> ResolvedContent:
         self.execution_count += 1
 
@@ -118,7 +137,7 @@ class SessionResolver:
             if event.name == "user_input":
                 data: list[ContentBlock] | None = event.data
                 if data:
-                    self._history.append(Message(role="user", content=list(data)))
+                    self._append_user_input(list(data))
 
             elif event.name == "assistant_response":
                 response: CompletionResponse | None = event.data

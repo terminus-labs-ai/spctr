@@ -199,9 +199,16 @@ class TestAC9ToolLoopSummarisation:
         # summary message (header + "S"), kept window; earlier tool messages gone.
         after = llm.stream_calls[3]
         assert after.system == SYSTEM
+        # The summary is user-side: adjacent to the prompt it merges into
+        # ONE user message (FR 4), then the kept tool round follows.
         assert strip_history_pos(after.messages) == [
-            U(PROMPT),
-            U("[Summary of 4 earlier messages]\n\nS"),
+            Message(
+                role="user",
+                content=[
+                    TextBlock(text=PROMPT),
+                    TextBlock(text="[Summary of 4 earlier messages]\n\nS"),
+                ],
+            ),
             A("tc3"),
             R("tc3"),
         ]

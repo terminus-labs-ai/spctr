@@ -702,9 +702,22 @@ class SR2:
             data = event.data
             if event.name == "user_input":
                 if data:
-                    self._conversation_fallback.append(
-                        Message(role="user", content=list(data))
+                    # FR 4: fresh input continues a trailing user-side
+                    # message instead of opening a second adjacent one.
+                    last = (
+                        self._conversation_fallback[-1]
+                        if self._conversation_fallback
+                        else None
                     )
+                    if last is not None and last.role == "user":
+                        self._conversation_fallback[-1] = Message(
+                            role="user",
+                            content=list(last.content) + list(data),
+                        )
+                    else:
+                        self._conversation_fallback.append(
+                            Message(role="user", content=list(data))
+                        )
             elif event.name in (
                 "assistant_response",
                 "assistant_iteration_response",

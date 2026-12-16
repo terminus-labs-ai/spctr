@@ -290,6 +290,14 @@ async def test_ac17_zulip_topic_shared_conversation_renders_for_the_other_agent(
     assert "miranda ran echo(" in flat, (
         "edi's first request must carry miranda's compact tool line: "
         f"{flat!r}")
+    # AC 4 / dec-1227 item 9: no two adjacent messages share a role over
+    # the WHOLE request — miranda's turn renders user-side, and edi's
+    # fresh input must continue it, not ride as a second user message.
+    request_roles = [m.role for m in first_request.messages]
+    assert all(
+        request_roles[i] != request_roles[i + 1]
+        for i in range(len(request_roles) - 1)
+    ), f"adjacent same-role messages in edi's first request: {request_roles}"
     await edi.aclose()
 
 
@@ -303,10 +311,19 @@ async def test_ac19_discord_channels_stay_separate_across_restart_retry_cancel(t
     interleaved tool rounds stay separate; a fresh Runtime on the same
     store (restart) restores each; /retry re-runs the retracted input
     including an ImageBlock; a cancel leaves the marker."""
+    db = str(tmp_path / "prov.db")
+    agents: list = []
+    try:
+        await _ac19_body(db, agents)
+    finally:
+        # spctr-53: a failing assertion must not leak the agents.
+        for agent in agents:
+            await agent.aclose()
+
+
+async def _ac19_body(db: str, agents: list) -> None:
     import asyncio
     from sr2.models import ImageBlock
-
-    db = str(tmp_path / "prov.db")
 
     llm = ScriptedLLM(
         [_tool_call("t1", "echo", text="chan-1")],
@@ -317,6 +334,7 @@ async def test_ac19_discord_channels_stay_separate_across_restart_retry_cancel(t
         _text("chan-2 again"),
     )
     agent = _agent(llm, config=_config(provenance_store_path=db))
+    agents.append(agent)
     await agent._runtime.initialize()
     agent.registry.register(
         "echo", "echoes", {"type": "object"}, lambda text="": f"echoed:{text}"
@@ -342,6 +360,7 @@ async def test_ac19_discord_channels_stay_separate_across_restart_retry_cancel(t
     # Restart: a fresh Agent on the same store restores each channel.
     llm2 = ScriptedLLM(_text("after restart"))
     agent2 = _agent(llm2, config=_config(provenance_store_path=db))
+    agents.append(agent2)
     await agent2._runtime.initialize()
     r1 = agent2.create_session("discord:chan-1")
     r2 = agent2.create_session("discord:chan-2")
@@ -427,6 +446,7 @@ async def test_ac19_discord_channels_stay_separate_across_restart_retry_cancel(t
 
     hang = _HangingLLM()
     agent3 = _agent(hang, config=_config(provenance_store_path=db))
+    agents.append(agent3)
     await agent3._runtime.initialize()
     agent3.registry.register(
         "echo", "echoes", {"type": "object"}, lambda text="": f"echoed:{text}"
@@ -454,9 +474,6 @@ async def test_ac19_discord_channels_stay_separate_across_restart_retry_cancel(t
     )
     assert "[This turn was cancelled before it finished.]" in flat4, (
         "the cancelled marker must close the interrupted turn")
-    await agent.aclose()
-    await agent2.aclose()
-    await agent3.aclose()
 
 
 async def test_ac19_retry_reruns_imageblock_through_discord_interface(tmp_path):
@@ -474,25 +491,26 @@ async def test_ac19_retry_reruns_imageblock_through_discord_interface(tmp_path):
     )
     agent = _agent(llm, config=_config(provenance_store_path=db))
     await agent._runtime.initialize()
+    try:
+        interface = DiscordInterface(DiscordConfig())
+        interface._agent = agent
+        interface._adapter = _make_mock_adapter()
 
-    interface = DiscordInterface(DiscordConfig())
-    interface._agent = agent
-    interface._adapter = _make_mock_adapter()
+        channel_id = 910
+        img = ImageBlock(data="aGk=", media_type="image/png")
+        await interface._run_agent("look at this", channel_id, [img])
 
-    channel_id = 910
-    img = ImageBlock(data="aGk=", media_type="image/png")
-    await interface._run_agent("look at this", channel_id, [img])
+        # /retry through the text-command path: retract + re-run the turn.
+        await interface._handle_command("retry", "", channel_id)
 
-    # /retry through the text-command path: retract the turn, re-run it.
-    await interface._handle_command("retry", "", channel_id)
-
-    assert len(llm.requests) == 2, "the retry must re-run the agent once"
-    images = [
-        b
-        for m in llm.requests[-1].messages for b in m.content
-        if isinstance(b, ImageBlock)
-    ]
-    assert any(
-        b.data == "aGk=" and b.media_type == "image/png" for b in images
-    ), "the retried request must carry the original ImageBlock verbatim"
-    await agent.aclose()
+        assert len(llm.requests) == 2, "the retry must re-run the agent once"
+        images = [
+            b
+            for m in llm.requests[-1].messages for b in m.content
+            if isinstance(b, ImageBlock)
+        ]
+        assert any(
+            b.data == "aGk=" and b.media_type == "image/png" for b in images
+        ), "the retried request must carry the original ImageBlock verbatim"
+    finally:
+        await agent.aclose()
