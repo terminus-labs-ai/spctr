@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from spctr.tools.builtins.path_lock import path_lock
+from spctr.tools.workspace_floor import parse_workspace_roots
 
 
 class EditTool:
@@ -58,8 +59,10 @@ class EditTool:
                 (back-compat for standalone runs without SR2_WORKSPACE).
         """
         if workspace_root is not None:
-            self.workspace_root: Path | None = Path(workspace_root).resolve()
+            self.workspace_roots: list[Path] = parse_workspace_roots(workspace_root)
+            self.workspace_root: Path | None = self.workspace_roots[0]
         else:
+            self.workspace_roots = []
             self.workspace_root = None
 
     async def __call__(
@@ -105,13 +108,13 @@ class EditTool:
 
         resolved = Path(self._resolve_path(path)).resolve()
 
-        try:
-            resolved.relative_to(self.workspace_root)
-        except ValueError:
-            raise ValueError(
-                f"Path {resolved} is outside workspace {self.workspace_root}. "
-                f"All file edits must be within the workspace root."
-            )
+        if any(resolved.is_relative_to(root) for root in self.workspace_roots):
+            return
+        named = ", ".join(str(root) for root in self.workspace_roots)
+        raise ValueError(
+            f"Path {resolved} is outside workspace {named}. "
+            f"All file edits must be within the workspace root."
+        )
 
 
 def _edit_file(
