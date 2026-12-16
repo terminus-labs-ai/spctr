@@ -240,7 +240,8 @@ async def test_ac3_unchanged_head_skips_the_full_session_read():
 # ---------------------------------------------------------------------------
 
 
-async def test_ac4_native_and_legacy_messages_retain_order_and_boundaries():
+@pytest.mark.parametrize("with_sequence", [True, False])
+async def test_ac4_native_and_legacy_messages_retain_order_and_boundaries(with_sequence):
     store = InMemoryProvenanceStore()
     inputs = [
         Message(role="user", content=[TextBlock(text="first")]),
@@ -254,7 +255,7 @@ async def test_ac4_native_and_legacy_messages_retain_order_and_boundaries():
             origin=EntryOrigin(kind="resolver", name="turn_archivist"),
             layer="turn_archive", session_id="s",
             created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
-            meta={"turn_seq": 0, "seq": seq},
+            meta={"turn_seq": 0, "seq": seq} if with_sequence else {"turn_seq": 0},
         ))
     first = _make_sr2(_tool_turn_llm(), store=store, agent_name="miranda")
     await _run_turn(first, "look up")

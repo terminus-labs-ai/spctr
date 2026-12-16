@@ -11,7 +11,7 @@ import inspect
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, TYPE_CHECKING
 
@@ -1036,8 +1036,9 @@ class SR2:
                 continue
             keep = entry.meta.get("keep_through_turn_seq")
             through = entry.meta.get("through_turn_seq")
-            if SR2._is_int(keep) and SR2._is_int(through):
-                ranges.append((keep, through))
+            if not (SR2._is_int(keep) and SR2._is_int(through) and -1 <= keep <= through):
+                raise ValueError("Invalid archive rewind bounds")
+            ranges.append((keep, through))
         return ranges
 
     @staticmethod
@@ -1072,6 +1073,43 @@ class SR2:
                 best = entry
         return best
 
+    def _ordered_archive(self, entries: list[Entry]) -> list[Entry]:
+        """Validate the full archive before rendering any of it.
+
+        Legacy rows without a sequence follow the numbered rows of their
+        turn in append order. Assign positions on copies for checkpointing.
+        """
+        archive = []
+        unnumbered = []
+        for entry in entries:
+            if entry.layer != TURN_ARCHIVE_LAYER:
+                continue
+            turn = entry.meta.get("turn_seq")
+            if not self._is_int(turn) or turn < 0:
+                raise ValueError("Invalid archive turn_seq")
+            seq = entry.meta.get("seq")
+            if seq is None:
+                unnumbered.append(entry)
+            elif self._is_int(seq):
+                archive.append(entry)
+            else:
+                raise ValueError("Invalid archive seq")
+        if unnumbered:
+            start = max((e.meta["seq"] for e in archive), default=-1) + 1
+            for seq, entry in enumerate(unnumbered, start):
+                archive.append(replace(entry, meta={**entry.meta, "seq": seq}))
+        archive.sort(key=self._position)
+        return archive
+
+    def _continue_from(self, archive: list[Entry]) -> None:
+        if archive:
+            last = archive[-1]
+            self._engine.seed_turn_seq(last.meta["turn_seq"])
+            self._turn_archivist._prev_id = last.id
+            self._turn_archivist._seq = max(
+                self._turn_archivist._seq, last.meta["seq"] + 1
+            )
+
     async def _seat_turn_numbering(self) -> None:
         """Seat the engine's turn numbering off the archive, rendering nothing.
 
@@ -1079,24 +1117,7 @@ class SR2:
         not rebuilt, but the next turn must number above the archived max.
         """
         entries = await self.provenance_store.get_session(self.session_id)
-        archive = [
-            e
-            for e in entries
-            if e.layer == TURN_ARCHIVE_LAYER
-            and self._is_int(e.meta.get("turn_seq"))
-        ]
-        if not archive:
-            return
-        last = max(
-            archive,
-            key=lambda e: (e.meta["turn_seq"], e.meta.get("seq", -1)),
-        )
-        self._engine.seed_turn_seq(last.meta["turn_seq"])
-        self._turn_archivist._prev_id = last.id
-        if self._is_int(last.meta.get("seq")):
-            self._turn_archivist._seq = max(
-                self._turn_archivist._seq, last.meta["seq"] + 1
-            )
+        self._continue_from(self._ordered_archive(entries))
         self._loaded_head = await self.provenance_store.conversation_head(
             self.session_id
         )
@@ -1109,29 +1130,17 @@ class SR2:
         Writes nothing to the store.
         """
         entries = await self.provenance_store.get_session(self.session_id)
-        rendered, interrupted, checkpoint_id = self._render_conversation(entries)
+        try:
+            archive = self._ordered_archive(entries)
+            rendered, interrupted, checkpoint_id = self._render_conversation(entries, archive)
+        except ValueError:
+            # A corrupt rewind could invalidate even the history loaded earlier.
+            self._engine.seed([])
+            self._conversation_fallback = []
+            raise
+        self._continue_from(archive)
         self._engine.seed(rendered)
         self._conversation_fallback = [m.model_copy() for m in rendered]
-
-        # Turn numbering continues from the highest archived turn; the
-        # archivist's lineage and append order continue from the tail entry.
-        archive = [
-            e
-            for e in entries
-            if e.layer == TURN_ARCHIVE_LAYER
-            and self._is_int(e.meta.get("turn_seq"))
-        ]
-        if archive:
-            last = max(
-                archive,
-                key=lambda e: (e.meta["turn_seq"], e.meta.get("seq", -1)),
-            )
-            self._engine.seed_turn_seq(last.meta["turn_seq"])
-            self._turn_archivist._prev_id = last.id
-            if self._is_int(last.meta.get("seq")):
-                self._turn_archivist._seq = max(
-                    self._turn_archivist._seq, last.meta["seq"] + 1
-                )
 
         result = LoadResult(len(rendered), interrupted=interrupted, failed=False)
         self._last_load = result
@@ -1145,7 +1154,7 @@ class SR2:
         return result
 
     def _render_conversation(
-        self, entries: list[Entry]
+        self, entries: list[Entry], archive: list[Entry]
     ) -> tuple[list[Message], bool, str | None]:
         """Render stored entries into request-order messages (FR 3, 4, 6).
 
@@ -1157,13 +1166,9 @@ class SR2:
         checkpoint = self._select_checkpoint(entries)
         archive = [
             e
-            for e in entries
-            if e.layer == TURN_ARCHIVE_LAYER
-            and self._is_int(e.meta.get("turn_seq"))
-            and self._is_int(e.meta.get("seq"))
-            and not self._is_rewound(e.meta["turn_seq"], ranges)
+            for e in archive
+            if not self._is_rewound(e.meta["turn_seq"], ranges)
         ]
-        archive.sort(key=self._position)
         messages: list[Message] = []
         if checkpoint is not None:
             covers = tuple(checkpoint.meta["covers_through"])

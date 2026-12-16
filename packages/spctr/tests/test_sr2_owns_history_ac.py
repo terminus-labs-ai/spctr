@@ -7,13 +7,15 @@ only the LLM call is faked (the required real-producer seam).
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, AsyncIterator
 from unittest.mock import patch
 
 import pytest
 
-from sr2.models import ToolResultBlock, ToolUseBlock
+from sr2 import LoadResult
+from sr2.models import Message, TextBlock, ToolResultBlock, ToolUseBlock
 from sr2.protocols.llm import CompletionRequest, StreamEvent
 
 from spctr.agent import Agent
@@ -186,6 +188,39 @@ async def test_ac16_failing_store_read_emits_notice_once():
         for m in session.history for b in m.content
     )
     assert notice not in history_flat, "the notice stays out of history"
+
+
+@pytest.mark.parametrize(("layer", "meta"), [
+    ("turn_archive", {"turn_seq": True}),
+    ("turn_archive", {"turn_seq": "5", "seq": 0}),
+    ("turn_archive", {"seq": 0}),
+    ("session_rewind", {"keep_through_turn_seq": False, "through_turn_seq": 1}),
+    ("session_rewind", {"keep_through_turn_seq": -1, "through_turn_seq": None}),
+    ("session_rewind", {"keep_through_turn_seq": 2, "through_turn_seq": 1}),
+])
+async def test_malformed_archive_metadata_fails_without_partial_history(layer, meta, caplog):
+    llm = ScriptedLLM(_text("reply-1"), _text("reply-2"))
+    agent = _agent(llm)
+    await agent.import_history([
+        Message(role="user", content=[TextBlock(text="old question")]),
+        Message(role="assistant", content=[TextBlock(text="old answer")]),
+    ])
+    store = agent.provenance_store
+    original = await store.get_session(agent.session_id, layer="turn_archive")
+    await store.write(replace(original[0], id="bad", layer=layer, meta=meta))
+    assert (await agent.restore_history()).failed
+    assert agent.history == []
+    session = agent.create_session(agent.session_id)
+    assert await session.restore_history() == LoadResult(0, interrupted=False, failed=True)
+    assert session.history == []
+    assert f"session={agent.session_id}" in caplog.text
+    first = await session.handle_user_message("new question")
+    second = await session.handle_user_message("another")
+    assert _flat_text(llm.requests[0]) == "new question"
+    notice = agent.config.agent.resume.restore_failed_notice
+    assert first.text == notice + "\n\nreply-1"
+    assert second.text == "reply-2"
+    await agent.aclose()
 
 
 # ---------------------------------------------------------------------------
