@@ -818,6 +818,97 @@ async def test_ac13_r6_operator_inspection_returns_to_active(tmp_path):
         await store.close()
 
 
+async def test_ac13_r7_ledger_driven_forget_and_restore(tmp_path):
+    """AC13-r7 — the policy's suppression state is DERIVED from the ledger:
+    ``make_retrieval_policy`` accepts the mapping
+    ``ContinuityStore.current_views()`` returns (no hand-written
+    ``suppressed_ids``), and every AC13 behaviour follows from it.
+
+    Pinned from AC13 ("A suppression request prevents matching derived
+    records and raw-source expansion from future retrieval, leaves all
+    provenance intact, appears in operator inspection, and can be reversed
+    only by a new unsuppression event") and FR28 ("The operator can inspect
+    and reverse a suppression by appending a new policy event"):
+
+    * state 1 — after appending SUPPRESSED, a policy built from that
+      snapshot denies: ``evaluate`` says ``allowed=False``,
+      ``filter_allowed`` drops the record, and source expansion returns
+      ``[]``, while operator inspection (``current_views``) reports status
+      ``"suppressed"`` and the record id is still in ``history_ids``;
+    * state 2 — after appending UNSUPPRESSED, a policy rebuilt from the
+      fresh snapshot allows again: ``allowed=True``, the record survives
+      ``filter_allowed``, its episode expands, status back to ``"active"``;
+    * the pre-event-snapshot policy still denies at the end — the reversal
+      came from the event and not from time or a mutation (r5's pattern);
+    * provenance ids are unchanged after BOTH events (r3's invariants), so
+      forget stayed non-destructive in both directions.
+    """
+    record = suppressed_record()
+    sources = [
+        entry_for(
+            SUPPRESSED_EPISODE_ID,
+            text="EPISODE-AC13-RAW",
+            scope=ContextScope(
+                owner_id="diego",
+                agent_id=AGENT_CODING_ID,
+                topics=("coding-style",),
+            ),
+        )
+    ]
+    store = await open_store(tmp_path, "ac13-r7.db")
+    try:
+        await store.append(record)
+        await store.append(suppression_event(record.id))
+
+        # State 1: the ledger's own projection IS the suppression input.
+        suppressed_snapshot = await store.current_views()
+        assert suppressed_snapshot[SUBJECT_AC13].status == "suppressed"
+        assert record.id in suppressed_snapshot[SUBJECT_AC13].history_ids
+
+        suppressed_policy = make_policy(policy_module, views=suppressed_snapshot)
+        assert suppressed_policy.evaluate(ac13_view(), CONTEXT_CODING).allowed is False
+        assert filter_allowed(suppressed_policy, [ac13_view()], CONTEXT_CODING) == []
+        assert expand(suppressed_policy, ac13_view(), CONTEXT_CODING, sources) == []
+
+        # Provenance intact after the forget event (r3's invariant).
+        after_forget = await store.get_events()
+        assert [e.id for e in after_forget] == [record.id, f"ev-suppressed-{record.id}"]
+        assert after_forget[0].provenance_ids == (SUPPRESSED_EPISODE_ID,)
+
+        # State 2: reversed ONLY by appending a new unsuppression event and
+        # rebuilding the policy from the ledger again.
+        await store.append(unsuppression_event(record.id))
+        restored_snapshot = await store.current_views()
+        assert restored_snapshot[SUBJECT_AC13].status == "active"
+        assert record.id in restored_snapshot[SUBJECT_AC13].history_ids
+
+        restored = make_policy(policy_module, views=restored_snapshot)
+        assert restored.evaluate(ac13_view(), CONTEXT_CODING).allowed is True
+        assert len(filter_allowed(restored, [ac13_view()], CONTEXT_CODING)) == 1
+        assert entry_ids(expand(restored, ac13_view(), CONTEXT_CODING, sources)) == [
+            SUPPRESSED_EPISODE_ID
+        ]
+
+        # Provenance intact after the restore event too, and nothing was
+        # rewritten anywhere along the way (r3's invariant again).
+        after_restore = await store.get_events()
+        assert [e.id for e in after_restore] == [
+            record.id,
+            f"ev-suppressed-{record.id}",
+            f"ev-unsuppressed-{record.id}",
+        ]
+        assert after_restore[0].provenance_ids == (SUPPRESSED_EPISODE_ID,)
+        assert after_restore[0].model_dump_json() == record.model_dump_json()
+
+        # "Reversed only by a new unsuppression event": the pre-event
+        # snapshot policy (still an accurate view of the ledger up to that
+        # point) denies it even now, so the reversal came from the event and
+        # not from time, cache expiry or a mutation (r5's pattern).
+        assert suppressed_policy.evaluate(ac13_view(), CONTEXT_CODING).allowed is False
+    finally:
+        await store.close()
+
+
 # ---------------------------------------------------------------------------
 # Mechanism guard for the AC13 rows (asserts nothing about the policy itself)
 # ---------------------------------------------------------------------------
