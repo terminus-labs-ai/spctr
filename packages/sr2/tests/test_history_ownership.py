@@ -241,7 +241,10 @@ async def test_ac3_unchanged_head_skips_the_full_session_read():
 
 
 @pytest.mark.parametrize("with_resolver", [True, False])
-async def test_reset_between_failed_reads_invalidates_even_outage_history(monkeypatch, with_resolver):
+@pytest.mark.parametrize("unreadable_tail", [True, False])
+async def test_reset_between_failed_reads_invalidates_even_outage_history(
+    monkeypatch, with_resolver, unreadable_tail
+):
     config = make_minimal_config()
     if not with_resolver:
         config.layers[1].resolvers = [config.layers[1].resolvers[1]]
@@ -252,6 +255,8 @@ async def test_reset_between_failed_reads_invalidates_even_outage_history(monkey
     outage = AsyncMock(side_effect=OSError("head unavailable"))
     with monkeypatch.context() as fault:
         fault.setattr(store, "conversation_head", outage)
+        if unreadable_tail:
+            fault.setattr(store, "conversation_index", AsyncMock(side_effect=OSError("no tail")))
         await _run_turn(sr2, "before reset")
     await other.reset()
     with monkeypatch.context() as fault:
@@ -290,6 +295,20 @@ async def test_unknown_archive_position_prevents_writes_and_rewinds(monkeypatch)
     assert [(e.meta["turn_seq"], e.meta["seq"]) for e in entries] == [
         (0, 0), (0, 1), (1, 2), (1, 3)
     ]
+    await sr2.aclose()
+
+
+async def test_retry_does_not_return_input_when_rewind_cannot_be_written(monkeypatch):
+    store = InMemoryProvenanceStore()
+    sr2 = _make_sr2(MockLLM(), store=store)
+    await _run_turn(sr2, "old")
+    head = await store.conversation_head("s")
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "write", AsyncMock(side_effect=OSError("rewind write failed")))
+        with pytest.raises(OSError, match="rewind write failed"):
+            await sr2.retract_last_turn()
+    assert await store.conversation_head("s") == head
+    assert await sr2.load() == LoadResult(2, False, False)
     await sr2.aclose()
 
 

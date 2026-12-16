@@ -258,16 +258,26 @@ async def test_ac16_failed_refresh_after_foreign_change(tmp_path, backend, actio
         await agent.aclose()
 
 
-async def test_pending_reset_survives_unreadable_archive_until_recovery():
+@pytest.mark.parametrize("failure", ["read", "write"])
+async def test_pending_reset_survives_archive_failure_until_recovery(failure):
     llm = ScriptedLLM(_text("old answer"), _text("fresh answer"))
     agent = _agent(llm)
     try:
         await agent.handle_user_message("old")
         agent.new_session(agent.session_id)
         store = agent.provenance_store
-        with patch.object(store, "conversation_head", side_effect=OSError("unavailable")), \
-                patch.object(store, "conversation_index", side_effect=OSError("unavailable")):
-            with pytest.raises(RuntimeError, match="reset"):
+        if failure == "read":
+            with (
+                patch.object(store, "conversation_head", side_effect=OSError("unavailable")),
+                patch.object(store, "conversation_index", side_effect=OSError("unavailable")),
+                pytest.raises(RuntimeError, match="reset"),
+            ):
+                await agent.handle_user_message("blocked")
+        else:
+            with (
+                patch.object(store, "write", side_effect=OSError("rewind write failed")),
+                pytest.raises(OSError, match="rewind write failed"),
+            ):
                 await agent.handle_user_message("blocked")
         assert len(llm.requests) == 1
         assert await store.get_session(agent.session_id, layer="session_rewind") == []

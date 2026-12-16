@@ -882,7 +882,8 @@ class SR2:
 
     async def _recover_numbering(self) -> None:
         """A metadata-only read can authorize appends, never a cache hit."""
-        if self._loaded:
+        verify_outage_write = not self._loaded and self._turn_archivist.last_position is not None
+        if not verify_outage_write:
             self._invalidate_history()
         try:
             index = await self.provenance_store.conversation_index(self.session_id)
@@ -893,7 +894,7 @@ class SR2:
             return
         # During a continuous outage only keep turns written since it began,
         # and only if no append, checkpoint or rewind followed our last write.
-        if self._turn_archivist.can_write and (
+        if verify_outage_write and (
             not index or index[-1].id != self._turn_archivist._prev_id
         ):
             self._invalidate_history()
@@ -1073,14 +1074,16 @@ class SR2:
         )
 
     async def _write_rewind(self, entry: Entry) -> None:
+        # A failed or cancelled rewind must leave no cached pre-rewind text.
+        self._invalidate_history()
         try:
             await self.provenance_store.write(entry)
         except Exception:
             logger.exception(
                 "session rewind write failed (session=%s)", self.session_id
             )
-        # A failed or cancelled rebuild must leave no cached pre-rewind text.
-        self._invalidate_history()
+            # Unlike normal turn appends this write is the requested operation.
+            raise
         await self._rebuild("head_changed")
         self._loaded = True
         self._loaded_head = entry.id
