@@ -26,3 +26,12 @@ from contextvars import ContextVar
 current_session_id: ContextVar[str | None] = ContextVar(
     "spctr_session_id", default=None
 )
+
+# This turn's interface name (e.g. "discord", "zulip", "repl"): set by
+# Session at turn start from the run context, so tools and resolvers read
+# the interface of the turn that is running (spctr-38). None outside a
+# turn or when no run context is set — consumers then treat it as "no
+# interface" (generic delivery instruction, no interface guidance).
+current_interface: ContextVar[str | None] = ContextVar(
+    "spctr_interface", default=None
+)

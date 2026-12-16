@@ -32,6 +32,7 @@ plan = "spctr.planning.resolver:PlanResolver"
 mode_guidance = "spctr.pipeline.mode_guidance_resolver:ModeGuidanceResolver"
 topic_area = "spctr.pipeline.topic_area_resolver:TopicAreaResolver"
 skill_catalog = "spctr.pipeline.skill_catalog_resolver:SkillCatalogResolver"
+self_identity = "spctr.pipeline.self_identity_resolver:SelfIdentityResolver"
 
 [project.entry-points."sr2.transformers"]
 step_compaction = "spctr.planning.transformer:StepCompactionTransformer"
