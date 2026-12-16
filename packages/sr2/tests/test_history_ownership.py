@@ -395,13 +395,20 @@ async def test_ac5_cancel_mid_tool_loop_closes_with_marker():
     assert [m.role for m in marker_messages] == ["assistant"]
 
     entries = await sr2.provenance_store.get_session("s", layer="turn_archive")
-    marker_entries = [
-        e for e in entries
-        if isinstance(e.content, Message)
-        and any(getattr(b, "text", "") == marker for b in e.content.content)
+    assert [(e.meta["turn_seq"], e.meta["seq"]) for e in entries] == [
+        (0, 0), (0, 1), (0, 2), (0, 3)
     ]
-    assert [e.content.role for e in marker_entries] == ["assistant"], (
-        "the archived marker entry is an assistant-role message")
+    user = Message(role="user", content=[TextBlock(text="go")])
+    use = ToolUseBlock(id="tu1", name="lookup", input={"q": "x"})
+    result = ToolResultBlock(tool_use_id="tu1", content="result_for_lookup")
+    cancelled = Message(role="assistant", content=[TextBlock(text=marker)])
+    assert [e.content for e in entries] == [user, use, result, cancelled]
+    assert strip_history_pos(history) == [
+        user,
+        Message(role="assistant", content=[use]),
+        Message(role="user", content=[result]),
+        cancelled,
+    ]
 
     # The next request must not run two user messages together.
     await _run_turn(sr2, "after")
@@ -412,7 +419,8 @@ async def test_ac5_cancel_mid_tool_loop_closes_with_marker():
     await sr2.aclose()
 
 
-async def test_ac5_cancel_before_input_archived_writes_nothing():
+@pytest.mark.parametrize("stage", ["head", "archive"])
+async def test_ac5_cancel_before_input_archived_writes_nothing(stage, monkeypatch):
     """AC5-r2 (spctr-47 corrective): a cancel landing before this turn's
     user input reached the archive closes nothing — appending the marker
     would corrupt the previous turn with a second assistant message."""
@@ -427,23 +435,25 @@ async def test_ac5_cancel_before_input_archived_writes_nothing():
         for m in sr2.conversation()
     ]
 
-    # Turn 2's archive write never lands: CancelledError reaches turn()'s
-    # handler while nothing of this turn is in the archive yet.
-    original = sr2._turn_archivist.archive
+    entered = asyncio.Event()
 
-    async def _cancelled_archive(*args, **kwargs):
-        raise asyncio.CancelledError
+    async def pause(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
 
-    sr2._turn_archivist.archive = _cancelled_archive
-    try:
+    with monkeypatch.context() as scoped:
+        if stage == "head":
+            scoped.setattr(store, "conversation_head", pause)
+        else:
+            scoped.setattr(store, "write", pause)
+        task = asyncio.create_task(_collect(sr2.turn(make_user_input("never archived"))))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            async for _ in sr2.turn(make_user_input("never archived")):
-                pass
-    finally:
-        sr2._turn_archivist.archive = original
+            await task
 
     archived_after = await store.get_session("s", layer="turn_archive")
-    assert [e.id for e in archived_after] == [e.id for e in archived_before], (
+    assert archived_after == archived_before, (
         "no marker entry and no partial turn may reach the archive")
     history_after = [
         (m.role, [getattr(b, "text", "") for b in m.content])
@@ -451,6 +461,10 @@ async def test_ac5_cancel_before_input_archived_writes_nothing():
     ]
     assert history_after == history_before, (
         "the cancelled marker must not appear after the previous turn")
+    await _run_turn(sr2, "next")
+    assert [(m.role, m.content[0].text) for m in llm.stream_calls[-1].messages] == [
+        ("user", "done turn"), ("assistant", "Hello world"), ("user", "next")
+    ]
     await sr2.aclose()
 
 

@@ -664,6 +664,7 @@ class SR2:
         self._turn_archivist = _TurnArchivist(
             resolved_provenance_store, self.session_id, author=self._agent_name
         )
+        self._turn_open = False
 
         # FR 2: conversation load state. ``_loaded_head``
         # is the conversation-head id this instance last loaded or wrote;
@@ -1337,11 +1338,7 @@ class SR2:
         would corrupt the previous turn (two assistant messages in a
         row). In that case nothing is written or queued.
         """
-        last = self._turn_archivist.last_position
-        if (
-            last is None
-            or last[0] != self._turn_archivist.turn_seq
-        ):
+        if not self._turn_open:
             return
         marker = self._history.cancelled_marker
         await self._complete_under_cancel(self._engine.run_loop())
@@ -1891,6 +1888,8 @@ class SR2:
         except asyncio.CancelledError:
             await self._close_cancelled_turn(origin)
             raise
+        finally:
+            self._turn_open = False
 
     async def _turn_impl(self, user_input: list, *, origin: str = "") -> AsyncIterator[StreamEvent]:
         """Async generator: runs the pipeline and streams LLM events.
@@ -1969,12 +1968,13 @@ class SR2:
             # sr2-93 (FR3/AC2): archive the user input payload — one
             # Message(role="user") per event, the turn's genesis entry —
             # before anything the model produces.
-            await self._turn_archivist.archive(
+            input_id = await self._turn_archivist.archive(
                 Message(role="user", content=list(user_input)),
                 ContextReason.USER_INPUT,
                 ContextAuthority.USER,
                 author="user",
             )
+            self._turn_open = input_id is not None
             await self._engine.run_loop()
             in_band_errors.extend(self._engine.bus.get_errors())
 
@@ -2409,6 +2409,9 @@ class SR2:
         consumer break does not silently skip session-history capture or
         memory extraction.
         """
+        # The final answer is already archived. A cancellation while draining
+        # its events must not append another ending to this turn.
+        self._turn_open = False
         # Queue assistant_response on the engine bus so session resolver captures it.
         self._engine.bus.queue(
             Event(
