@@ -220,16 +220,18 @@ def _text_reply(text: str) -> list[StreamEvent]:
 
 
 def _guard(**overrides: Any):
-    """Enabled repeat guard that stops via max_identical_calls on the 3rd
-    identical call whatever the results (notes_before_stop=1 keeps the
-    same-result note path out of the picture). RepeatGuardConfig instance —
-    model_copy(update=...) bypasses validation, so pass the real model, not
-    a dict."""
+    """Enabled repeat guard as a RepeatGuardConfig instance (pass the real
+    model, not a dict; model_copy(update=...) bypasses validation).
+
+    Defaults are ``notes_before_stop=1`` and ``max_identical_calls=3``, so
+    the guard stops via max_identical_calls on the 3rd identical call
+    whatever the results. Each keyword argument overrides the matching
+    default."""
     from sr2.config.models import RepeatGuardConfig
 
-    return RepeatGuardConfig(
-        enabled=True, notes_before_stop=1, max_identical_calls=3, **overrides
-    )
+    params = {"enabled": True, "notes_before_stop": 1, "max_identical_calls": 3}
+    params.update(overrides)
+    return RepeatGuardConfig(**params)
 
 
 class RecordingExecutor:
