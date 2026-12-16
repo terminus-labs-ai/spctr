@@ -861,7 +861,7 @@ class TestPipelineEngineSeedMethod:
 class TestSR2SeedSessionNoPrivateAccess:
     @pytest.mark.asyncio
     async def test_seed_session_delegates_to_engine_seed(self):
-        """SR2.seed_session() must delegate to engine.seed(), not access _layers directly."""
+        """Import delegates to engine.seed with positioned copies of the input."""
         from unittest.mock import patch
         from sr2.orchestrator import SR2
 
@@ -874,7 +874,10 @@ class TestSR2SeedSessionNoPrivateAccess:
         messages = [make_user_message("public path")]
         with patch.object(sr2._engine, "seed") as mock_seed:
             await sr2.import_history(messages)
-            mock_seed.assert_called_once_with(messages)
+            expected = make_user_message("public path")
+            expected.content[0].meta["history_pos"] = [0, 0]
+            mock_seed.assert_called_once_with([expected])
+            assert messages == [make_user_message("public path")]
 
     @pytest.mark.asyncio
     async def test_seed_session_does_not_directly_mutate_resolver_history(self):
