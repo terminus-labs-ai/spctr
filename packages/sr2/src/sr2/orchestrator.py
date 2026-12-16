@@ -191,6 +191,17 @@ class ToolIterationResult:
     ``turn()`` runs the forced final answer with reason ``repeat`` from it
     (spec spc-959 FR 11), regardless of ``final_answer.enabled``."""
 
+    received_result_blocks: "dict[str, ToolResultBlock] | None" = None
+    """sr2-138: the received tool-result blocks (FR3, AC2) — a copy of each
+    executed result block taken at execution time, before the repeat guard
+    or the tripwire replaces or appends to the live block's content in
+    place. Maps ``tool_use_id -> snapshot``. The snapshot is a copy, not
+    the live block: both mutations rebind ``content``, so the value bound
+    at capture time is what the archive holds. Empty/None for iterations
+    with no executed calls; synthesized results (malformed calls,
+    forced-answer ``not_run``) are never mutated by the guard or tripwire
+    and need no snapshot."""
+
 
 # Plugin registries (entry-point based, lazy discovery).
 # object is used as the protocol to skip isinstance class-level validation —
@@ -1098,6 +1109,37 @@ class SR2:
         if tool_use_blocks:
             tool_result_blocks.extend(await self._execute_tools(tool_use_blocks, origin))
 
+        # sr2-138 (spec FR3, AC2): snapshot the RECEIVED payload of each
+        # executed result before anything substitutes it. The guard walk
+        # below and the tripwire note in turn() mutate these blocks'
+        # content in place (sr2-122 / spc-1062); the archive must hold the
+        # payload SR2 received, not the control substitution (FR3: "Exact
+        # means the payload received by SR2"). The snapshot is a separate
+        # block whose ``content`` is bound to the received value here —
+        # strings are immutable and a list content is copied — and, like
+        # _RepeatGuard.observe's FR 15 capture, it is taken before the
+        # guard walk. Both mutations rebind ``result.content`` rather than
+        # modifying the value in place, so the value captured above is what
+        # the archive holds no matter what the live block becomes.
+        # Malformed-call results are not in tool_use_blocks and are never
+        # mutated by the guard or the tripwire, so they are absent here and
+        # archive unchanged.
+        received_result_blocks: dict[str, ToolResultBlock] = {}
+        if tool_use_blocks and len(tool_result_blocks) >= len(tool_use_blocks):
+            # tool_result_blocks holds the malformed results first, then one
+            # result per executed block in tool_use_blocks order (the same
+            # pairing the guard walk relies on).
+            for result_block in tool_result_blocks[-len(tool_use_blocks):]:
+                # Deliberately NOT a deep copy: the snapshot reuses the
+                # received content value (and the executed block's own meta
+                # dict, so the frame stamp stays in place) while being a
+                # separate block — the guard's note replacement and the
+                # tripwire's note append both rebind ``content`` on the
+                # live block, which cannot reach the value bound here.
+                received_result_blocks[result_block.tool_use_id] = (
+                    result_block.model_copy()
+                )
+
         # sr2-122 (spec spc-959 FR 7-17): the repeat guard walks the executed
         # calls in assistant order after execution (FR 9 — including calls of
         # the same message). Malformed calls are not in tool_use_blocks, so
@@ -1136,6 +1178,7 @@ class SR2:
             raw_events=raw_events,
             repeat_guard_event=repeat_guard_event,
             repeat_guard_stop=repeat_guard_stop,
+            received_result_blocks=received_result_blocks,
         )
 
     # ------------------------------------------------------------------
@@ -1454,7 +1497,16 @@ class SR2:
             # items in occurrence order — the iteration's text (when any),
             # then each tool call, then each result exactly as received
             # (post-stamp, post-guard blocks; truncation markers included).
+            # sr2-138: TOOL_RESULT entries archive the content RECEIVED by
+            # SR2 (FR3), recovered from the pre-substitution snapshot — the
+            # guard/tripwire note above is control substitution, visible to
+            # the model but not part of the received payload, and is never
+            # archived. Blocks without a snapshot entry (malformed-call
+            # results) were never mutated and archive unchanged. The copy
+            # leaves meta (incl. the frame stamp) and block identity
+            # untouched for the model-facing consumers below.
             await self._turn_archivist.archive_text(iteration.text)
+            received_by_id = iteration.received_result_blocks or {}
             for block in tool_use_blocks_for_bus:
                 await self._turn_archivist.archive(
                     block,
@@ -1462,8 +1514,9 @@ class SR2:
                     ContextAuthority.AGENT_TENTATIVE,
                 )
             for block in tool_result_blocks:
+                archive_block = received_by_id.get(block.tool_use_id, block)
                 await self._turn_archivist.archive(
-                    block,
+                    archive_block,
                     ContextReason.TOOL_RESULT,
                     ContextAuthority.AGENT_TENTATIVE,
                 )
