@@ -92,9 +92,12 @@ import asyncio
 import collections
 import enum
 import logging
+import os
+import tempfile
 import time
 import urllib.parse
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from spctr.core import RunContext, RunMode
@@ -1019,8 +1022,8 @@ class ZulipInterface:
         (``_active_model_override``) and re-applied after every
         whole-config reload, so the next batch's ``apply_config`` of the
         on-disk config (which carries the file's own ``active_model``)
-        never clobbers the switch. Restart clears the override; no
-        pointer file is written from this interface.
+        never clobbers the switch. On restart the CLI reads the saved
+        selection when SR2_ACTIVE_MODEL_FILE is configured.
         """
         name = parse_model_command(content)
         texts = self._config
@@ -1040,14 +1043,30 @@ class ZulipInterface:
                 texts.model_unknown_message.format(name=name, names=names),
             )
             return
+        pointer = os.environ.get("SR2_ACTIVE_MODEL_FILE")
+        if pointer:
+            path = Path(pointer)
+            try:
+                # Publish a complete selection or leave the old one intact.
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=path.parent, delete_on_close=False
+                ) as pending:
+                    pending.write(f"{name}\n")
+                    pending.close()
+                    os.replace(pending.name, path)
+            except OSError:
+                logger.warning("Could not save Zulip model selection", exc_info=True)
+                await self._send_reply(channel_id, topic, texts.model_save_failed_message)
+                return
         current = self._agent.config
         self._agent.apply_config(
             current.model_copy(update={"active_model": name})
         )
         self._active_model_override = name
-        await self._send_reply(
-            channel_id, topic, texts.model_switched_message.format(name=name)
-        )
+        reply = texts.model_switched_message.format(name=name)
+        if not pointer:
+            reply += "\n" + texts.model_temporary_message
+        await self._send_reply(channel_id, topic, reply)
 
     async def _owned_stop(
         self, channel_id: int, topic: str, content: Any

@@ -116,6 +116,8 @@ class ZulipConfig(BaseModel):
         model_unknown_message: ``!model`` reply for an unknown profile;
             ``{name}`` and ``{names}``.
         model_switched_message: ``!model`` reply after a switch; ``{name}``.
+        model_temporary_message: Warning appended for an unsaved switch.
+        model_save_failed_message: Reply when saving the switch fails.
         idle_ttl: Stream mode (spc-1136, FR35): seconds after which the
             interface stops the process with exit 0 when no admitted
             inbound message arrived and no turn ran the whole time (a
@@ -179,6 +181,8 @@ class ZulipConfig(BaseModel):
     model_list_message: str = "Available models: {names}"
     model_unknown_message: str = "Unknown model '{name}'. Available: {names}"
     model_switched_message: str = "Switched to model '{name}'."
+    model_temporary_message: str = "SR2_ACTIVE_MODEL_FILE is unset. Restarting will undo this switch."
+    model_save_failed_message: str = "Could not save the model selection. Model unchanged."
     # Ephemeral chat instance (spc-1136, FR35/FR36): settable `zulip` block
     # fields, read once at startup (the startup block is pinned for the life
     # of the process) and therefore needing a restart to change. The CLI

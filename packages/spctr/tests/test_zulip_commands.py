@@ -16,6 +16,9 @@ import asyncio
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
+from spctr.cli import resolve_config
 from spctr.events import AgentTextDelta
 from spctr.interfaces.zulip import ZulipConfig, ZulipInterface
 from spctr.interfaces.zulip.client import ZulipCredentials
@@ -197,13 +200,63 @@ def test_parse_model_command_extracts_and_lowers():
 # ---------------------------------------------------------------------------
 
 
-async def test_ac1_valid_profile_switches_model():
+@pytest.fixture(autouse=True)
+def pointer(tmp_path, monkeypatch):
+    path = tmp_path / "agent.active_model"
+    monkeypatch.setenv("SR2_ACTIVE_MODEL_FILE", str(path))
+    return path
+
+
+async def test_ac1_valid_profile_switches_model(pointer):
     iface, agent = _iface()
     await _send(iface, "!model coding")
 
     assert agent.config.active_model == "coding"
     assert _reply(iface._client) == "Switched to model 'coding'."
     assert agent.creations == 0 and agent.turns == []
+    assert pointer.read_text() == "coding\n"
+    config = pointer.parent / "agent.yaml"
+    config.write_text(
+        "agent: {name: test}\nmodels: {default: {model: a}, coding: {model: b}}\n"
+        "pipeline: {layers: []}\nactive_model: default\n"
+    )
+    env = {"SR2_HOME": str(pointer.parent), "SR2_ACTIVE_MODEL_FILE": str(pointer)}
+    assert resolve_config(config, cwd=pointer.parent, env=env).active_model == "coding"
+
+
+async def test_unset_pointer_warns_and_switches(monkeypatch):
+    monkeypatch.delenv("SR2_ACTIVE_MODEL_FILE")
+    iface, agent = _iface()
+    await _send(iface, "!model coding")
+    assert agent.config.active_model == "coding"
+    assert "Restarting will undo this switch" in _reply(iface._client)
+
+
+async def test_failed_save_preserves_profile_and_pointer(pointer, monkeypatch):
+    pointer.write_text("default\n")
+    def fail_replace(src, dest):
+        raise PermissionError
+
+    monkeypatch.setattr("os.replace", fail_replace)
+    iface, agent = _iface()
+    await _send(iface, "!model coding")
+    assert _reply(iface._client) == iface._config.model_save_failed_message
+    assert agent.config.active_model == "default"
+    assert iface._active_model_override is None
+    assert pointer.read_text() == "default\n"
+    assert list(pointer.parent.iterdir()) == [pointer]
+
+
+@pytest.mark.parametrize("command,sender", [
+    ("!model", DIEGO_ID), ("!model invalid", DIEGO_ID), ("!model coding", DIEGO_ID + 1),
+])
+async def test_non_switch_preserves_pointer(pointer, command, sender):
+    pointer.write_text("default\n")
+    iface, agent = _iface()
+    await iface._handle_message(_msg(command, sender), reload=False)
+    await _settle(iface)
+    assert pointer.read_text() == "default\n"
+    assert agent.config.active_model == "default"
 
 
 # ---------------------------------------------------------------------------

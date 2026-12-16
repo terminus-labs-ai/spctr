@@ -259,6 +259,8 @@ pipeline:
 #   model_list_message: "Available models: {names}"
 #   model_unknown_message: "Unknown model '{name}'. Available: {names}"
 #   model_switched_message: "Switched to model '{name}'."
+#   model_temporary_message: "SR2_ACTIVE_MODEL_FILE is unset. Restarting will undo this switch."
+#   model_save_failed_message: "Could not save the model selection. Model unchanged."
 
 # Direct-mode alternative: replace the Zulip block above; --interface zulip selects it.
 # Example peer 8 is a placeholder: use the intended human's user ID.

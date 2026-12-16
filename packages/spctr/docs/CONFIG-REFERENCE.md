@@ -643,6 +643,8 @@ zulip:
   model_list_message: "Available models: {names}"
   model_unknown_message: "Unknown model '{name}'. Available: {names}"
   model_switched_message: "Switched to model '{name}'."
+  model_temporary_message: "SR2_ACTIVE_MODEL_FILE is unset. Restarting will undo this switch."
+  model_save_failed_message: "Could not save the model selection. Model unchanged."
 ```
 
 | Field | Type | Default | Description |
@@ -680,6 +682,8 @@ zulip:
 | `model_list_message` | str | `"Available models: {names}"` | Reply to a bare `!model`; `{names}` is the comma-separated profile names in declaration order |
 | `model_unknown_message` | str | `"Unknown model '{name}'. Available: {names}"` | Reply to `!model <name>` when no profile has that name; `{name}` is the requested name and `{names}` the profile list |
 | `model_switched_message` | str | `"Switched to model '{name}'."` | Reply after `!model <name>` switches the active profile; `{name}` is the new profile |
+| `model_temporary_message` | str | `"SR2_ACTIVE_MODEL_FILE is unset. Restarting will undo this switch."` | Appended when no pointer path is configured. The switch applies across topics until restart. |
+| `model_save_failed_message` | str | `"Could not save the model selection. Model unchanged."` | A configured pointer could not be replaced. Use a writable directory for the agent's `SR2_ACTIVE_MODEL_FILE`. On startup the CLI reads the saved profile. |
 
 For direct mode, replace the Zulip block with a minimal configuration like this example, substituting the intended human's user ID for `8`:
 
