@@ -290,34 +290,16 @@ class TripwireConfig(BaseModel):
 
 
 class HistoryConfig(BaseModel):
-  """Shared-conversation history behaviour for one pipeline.
-
-  ``restore`` controls whether SR2 loads the conversation from the
-  provenance store (it replaces spctr's ``ResumeConfig.enabled``); the
-  markers and the other-agent rendering templates are the texts SR2 uses
-  when it rebuilds or closes a conversation, all YAML parameters.
-  """
+  """Conversation history and turn markers for one pipeline."""
 
   restore: bool = True
-  """Load and follow the shared conversation from the provenance store."""
+  """Load and follow the conversation from the provenance store."""
 
   cancelled_marker: str = "[This turn was cancelled before it finished.]"
   """Assistant text appended when a turn is cancelled mid-flight."""
 
   interrupted_marker: str = "[This turn was interrupted by a restart before it finished.]"
   """Assistant text closing a crashed turn found at rebuild."""
-
-  other_agent_text: str = "{author}: {text}"
-  """Render template for another agent's assistant text. ``{author}``, ``{text}``."""
-
-  other_agent_tool: str = "{author} ran {tool}({input}) -> {result}"
-  """Render template for another agent's tool round. ``{author}``, ``{tool}``, ``{input}``, ``{result}``."""
-
-  other_agent_tool_input_chars: int = 200
-  """Truncation length for the tool input inside ``other_agent_tool``."""
-
-  other_agent_tool_result_chars: int = 400
-  """Truncation length for the tool result inside ``other_agent_tool``."""
 
 
 class EmbeddingIndexConfig(BaseModel):

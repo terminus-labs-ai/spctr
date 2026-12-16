@@ -24,6 +24,7 @@ from conftest import (
     SequentialMockLLM,
     make_minimal_config,
     make_user_input,
+    strip_history_pos,
     stub_executor,
     tool_use_event,
 )
@@ -32,8 +33,10 @@ from sr2.config.models import (
     LayerConfig,
     PipelineConfig,
     ResolverConfig,
+    ToolLoopLimitError,
     TransformerConfig,
 )
+from sr2.integrations.litellm import LiteLLMCallable
 from sr2.models import Message, TextBlock, ToolResultBlock, ToolUseBlock
 from sr2.orchestrator import (
     CONVERSATION_CHECKPOINT_LAYER,
@@ -180,11 +183,11 @@ async def test_ac2_new_instance_replays_turns_and_continues_numbering():
 
 
 # ---------------------------------------------------------------------------
-# AC3 — cross-agent append + head-only freshness check
+# AC3 — another instance advances the same conversation
 # ---------------------------------------------------------------------------
 
 
-async def test_ac3_foreign_turn_reaches_the_next_request_via_rebuild():
+async def test_ac3_second_instance_reaches_the_next_request_via_rebuild():
     """AC3-r1: B's appended turn lands in A's next compiled request."""
     store = InMemoryProvenanceStore()
     llm_a = MockLLM()
@@ -192,7 +195,7 @@ async def test_ac3_foreign_turn_reaches_the_next_request_via_rebuild():
     await _run_turn(a, "a-one")
 
     llm_b = MockLLM()
-    b = _make_sr2(llm_b, store=store, agent_name="edi")
+    b = _make_sr2(llm_b, store=store, agent_name="miranda")
     await _run_turn(b, "b-one")
     await b.aclose()
 
@@ -202,8 +205,7 @@ async def test_ac3_foreign_turn_reaches_the_next_request_via_rebuild():
         for message in llm_a.stream_calls[-1].messages
         for block in message.content
     )
-    assert "edi" in final_text, "B's turn must be attributed to its author"
-    assert "b-one" in final_text
+    assert final_text == "a-one Hello world b-one Hello world a-two"
     await a.aclose()
 
 
@@ -226,102 +228,92 @@ async def test_ac3_unchanged_head_skips_the_full_session_read():
 
 
 # ---------------------------------------------------------------------------
-# AC4 — rendering: own native, other-agent per templates, unauthored as own
+# AC4 — native messages and post-failure provider requests
 # ---------------------------------------------------------------------------
 
 
-async def test_ac4_rebuild_renders_other_agent_text_and_tools_by_template():
-    """AC4-r1: a rebuild renders each authorship class in its own shape."""
+async def test_ac4_native_and_legacy_messages_retain_order_and_boundaries():
     store = InMemoryProvenanceStore()
-    other = _make_sr2(MockLLM(), store=store, agent_name="edi")
-    await _run_turn(other, "edi-user")
-    await other.aclose()
-
-    # Handcraft a complete turn 1: an unauthored user+assistant pair and an
-    # edi-authored tool round, closed by edi's assistant text. Text entries
-    # archive as Message payloads; tool rounds archive as bare blocks.
-    def _entry(entry_id, content, seq, author=None, origin="resolver",
-               sources=()):
-        meta = {"turn_seq": 1, "seq": seq}
-        if author is not None:
-            meta["author"] = author
-        return Entry(
-            id=entry_id,
-            content=content,
-            sources=sources,
-            origin=EntryOrigin(kind=origin, name="turn_archivist"),
-            layer="turn_archive",
-            session_id="s",
-            created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
-            meta=meta,
-        )
-
-    def _msg(role: str, text: str) -> Message:
-        return Message(role=role, content=[TextBlock(text=text)])
-
-    await store.write(_entry("u1", _msg("user", "hand-typed"), 0))
-    await store.write(_entry("orphan", _msg("assistant", "orphan reply"), 1))
-    await store.write(_entry(
-        "edi-tool", ToolUseBlock(id="tx", name="search", input={"q": "xyzw"}),
-        2, author="edi"))
-    await store.write(_entry(
-        "edi-result", ToolResultBlock(tool_use_id="tx", content="found x"),
-        3, author="edi", origin="transformer", sources=("edi-tool",)))
-    await store.write(_entry(
-        "edi-close", _msg("assistant", "done"), 4, author="edi"))
-
-    # Non-default templates + truncation lengths small enough to bite:
-    # json.dumps({"q": "xyzw"})[:5] == '{"q":' and "found x"[:4] == "foun".
-    config = make_minimal_config().model_copy(
-        update={"history": HistoryConfig(
-            other_agent_text="##{author} says: {text}##",
-            other_agent_tool="@@{author}::{tool} in={input} out={result}@@",
-            other_agent_tool_input_chars=5,
-            other_agent_tool_result_chars=4,
-        )}
-    )
-    llm = MockLLM()
-    mine = _make_sr2(llm, store=store, agent_name="miranda", config=config)
-    await mine.load()
-    history = mine.conversation()
-
-    texts = [
-        block.text
-        for message in history
-        for block in message.content
-        if isinstance(block, TextBlock)
+    inputs = [
+        Message(role="user", content=[TextBlock(text="first")]),
+        Message(role="user", content=[TextBlock(text="next")]),
+        Message(role="assistant", content=[TextBlock(text="one")]),
+        Message(role="assistant", content=[TextBlock(text="two")]),
     ]
-    text_blob = "\n".join(texts)
-    # edi's own turn 0 renders foreign to miranda through the text template.
-    assert "##edi says: Hello world##" in text_blob
-    # The handcrafted foreign tool round and closing text, exact strings.
-    assert '@@edi::search in={"q": out=foun@@' in text_blob
-    assert "##edi says: done##" in text_blob
-    assert "orphan reply" in text_blob, "unauthored entries render as own"
-    # No two adjacent messages share a role: turn 0 packs a foreign text
-    # line between two user-role blocks, which only merge away cleanly if
-    # the adjacent same-role merge runs.
-    roles = [m.role for m in history]
-    assert all(
-        roles[i] != roles[i + 1] for i in range(len(roles) - 1)
-    ), f"adjacent same-role messages in rebuilt history: {roles}"
+    for seq, message in enumerate(inputs):
+        await store.write(Entry(
+            id=str(seq), content=message, sources=(),
+            origin=EntryOrigin(kind="resolver", name="turn_archivist"),
+            layer="turn_archive", session_id="s",
+            created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            meta={"turn_seq": 0, "seq": seq},
+        ))
+    first = _make_sr2(_tool_turn_llm(), store=store, agent_name="miranda")
+    await _run_turn(first, "look up")
+    assert strip_history_pos(first.conversation()[:4]) == inputs
+    entries = await store.get_session("s", layer="turn_archive")
+    assert [e.meta["author"] for e in entries[4:]] == ["user"] + ["miranda"] * 5
+    await first.aclose()
 
-    # The same alternation must hold over the WHOLE compiled request —
-    # the fresh input continues the rebuilt span's trailing user-side
-    # message instead of riding as a second adjacent user message —
-    # and over conversation() afterwards (AC 4, dec-1227 item 9).
-    await _run_turn(mine, "fresh input")
-    request_roles = [m.role for m in llm.stream_calls[-1].messages]
-    assert all(
-        request_roles[i] != request_roles[i + 1]
-        for i in range(len(request_roles) - 1)
-    ), f"adjacent same-role messages in request: {request_roles}"
-    convo_roles = [m.role for m in mine.conversation()]
-    assert all(
-        convo_roles[i] != convo_roles[i + 1]
-        for i in range(len(convo_roles) - 1)
-    ), f"adjacent same-role messages in conversation(): {convo_roles}"
-    await mine.aclose()
+    llm = MockLLM()
+    fresh = _make_sr2(llm, store=store, agent_name="miranda")
+    await _run_turn(fresh, "again")
+    messages = strip_history_pos(llm.stream_calls[-1].messages)
+    assert messages[:4] == inputs
+    assert [m.role for m in messages[4:]] == ["user", "assistant", "user", "assistant", "user"]
+    assert [b.id for b in messages[5].content] == ["tu1", "tu2"]
+    assert [(b.tool_use_id, b.content) for b in messages[6].content] == [
+        ("tu1", "result_for_lookup"), ("tu2", "result_for_lookup")
+    ]
+    assert [messages[i].content[0].text for i in (4, 7, 8)] == [
+        "look up", "final answer", "again"
+    ]
+    await fresh.aclose()
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, TimeoutError, ToolLoopLimitError])
+async def test_ac4_next_question_reaches_litellm_after_tool_work(failure):
+    class ScriptedModel:
+        def __init__(self):
+            self.requests = []
+
+        async def stream(self, request):
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                yield tool_use_event("first", "alpha")
+                yield tool_use_event("second", "beta")
+            elif len(self.requests) == 2:
+                if failure is RuntimeError:
+                    raise RuntimeError("model unavailable")
+                if failure is TimeoutError:
+                    await asyncio.Event().wait()
+                yield tool_use_event("never-ran", "over-limit")
+            else:
+                yield StreamEvent(type="text", text="resumed")
+            yield StreamEvent(type="end")
+
+    model = ScriptedModel()
+    config = make_minimal_config()
+    config.llm_timeout_seconds = 0.1
+    config.max_tool_iterations = 1
+    sr2 = _make_sr2(model, config=config)
+    try:
+        with pytest.raises(failure):
+            await _run_turn(sr2, "run tools")
+        await _run_turn(sr2, "fresh question")
+        wire = LiteLLMCallable("test")._build_messages(model.requests[2])
+        assert [m["role"] for m in wire] == [
+            "system", "user", "assistant", "tool", "tool", "user"
+        ]
+        assert [call["id"] for call in wire[2]["tool_calls"]] == ["first", "second"]
+        assert wire[3:] == [
+            {"role": "tool", "tool_call_id": "first", "content": "result_for_alpha"},
+            {"role": "tool", "tool_call_id": "second", "content": "result_for_beta"},
+            {"role": "user", "content": "fresh question"},
+        ]
+        assert strip_history_pos(sr2.conversation())[-2].content == make_user_input("fresh question")
+    finally:
+        await sr2.aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -816,77 +808,57 @@ async def _ac13_body(db, a, b, statements):
 
 
 # ---------------------------------------------------------------------------
-# AC8 — a stored checkpoint leads the next request and survives instances
+# AC8 — live and restored requests reuse the same protected prompt and summary
 # ---------------------------------------------------------------------------
 
 
-async def test_ac8_checkpoint_leads_request_and_fresh_instance_reuses_it():
-    """AC8-r1: after a checkpoint the next request leads with the summary
-    then the kept tail then the new input; a below-threshold turn makes NO
-    summarization call; a fresh instance (other agent_name) rebuilds the
-    same checkpoint plus the same tail — including messages the
-    never-rebuilt first instance had kept live."""
+def _pressure_config():
+    config = _summarizing_config(token_budget=110, keep_tokens=36)
+    config.layers[1].transformers[0].subscriptions[0].event = "token_threshold"
+    return config
+
+
+class _RecordingSummaryLLM(_SummaryLLM):
+    def __init__(self, *answers, summary="summary one"):
+        super().__init__([_text_events(a) for a in answers], repeat_last=True)
+        self.summary = summary
+        self.summary_inputs = []
+
+    async def complete(self, request):
+        from conftest import make_completion_response
+
+        self.summary_inputs.append(request.messages[0].content[0].text)
+        return make_completion_response(self.summary)
+
+
+async def test_ac8_live_and_rebuilt_requests_keep_prompt_summary_and_tail_once():
     store = InMemoryProvenanceStore()
-
-    class _CountingLLM(_SummaryLLM):
-        def __init__(self, seqs, **kw):
-            super().__init__(seqs, **kw)
-            self.complete_calls = 0
-
-        async def complete(self, request):
-            self.complete_calls += 1
-            return await super().complete(request)
-
-    llm = _CountingLLM([_text_events("a1")], repeat_last=True)
-    sr2 = _make_sr2(llm, store=store, agent_name="miranda",
-                    config=_summarizing_config(token_budget=2000))
-
-    for i in range(4):
-        await _run_turn(sr2, f"turn-{i} " + "x" * 300)
-    cps = [e for e in await store.get_session("s", layer=CONVERSATION_CHECKPOINT_LAYER)]
-    assert cps, "expected a checkpoint before the consume assertions"
-
-    # A short turn stays under threshold: no summarize() call at all.
-    calls_before = llm.complete_calls
-    await _run_turn(sr2, "q?")
-    assert llm.complete_calls == calls_before, (
-        "a below-threshold turn must not call the summarization LLM")
-
-    # The request's message sequence is exactly: prompt, the checkpoint
-    # summary, the kept tail, the new input — nothing else.
-    request = llm.stream_calls[-1]
-    texts = [
-        getattr(b, "text", "")
-        for m in request.messages for b in m.content
-        if isinstance(b, TextBlock)
+    llm = _RecordingSummaryLLM("a" * 180, "answer")
+    live = _make_sr2(llm, store=store, agent_name="miranda", config=_pressure_config())
+    await _run_turn(live, "prompt")
+    await _run_turn(live, "b" * 60)
+    assert len(llm.summary_inputs) == 1
+    expected = [
+        ("user", "prompt"),
+        ("user", "[Summary of 1 earlier messages]\n\nsummary one"),
+        ("user", "b" * 60),
+        ("assistant", "answer"),
     ]
-    assert texts == [
-        "turn-0 " + "x" * 300,
-        "[Summary of 3 earlier messages]\n\nSUMMARY TEXT",
-        "a1",
-        "q?",
-    ], f"request sequence must be summary + kept tail + input: {texts!r}"
+    await _run_turn(live, "short")
+    assert len(llm.summary_inputs) == 1
+    assert [(m.role, b.text) for m in llm.stream_calls[-1].messages for b in m.content] == (
+        expected + [("user", "short")]
+    )
+    await live.aclose()
 
-    # The kept tail of this never-rebuilt instance is a live message
-    # (the turn-3 answer) the checkpoint does NOT cover: a fresh
-    # instance must still see it (covers_through is the last
-    # *summarized* message, not the archive tail).
-    fresh = _make_sr2(MockLLM(), store=store, agent_name="edi")
-    await fresh.load()
-    fresh_texts = [
-        getattr(b, "text", "")
-        for m in fresh.conversation() for b in m.content
-        if isinstance(b, TextBlock)
-    ]
-    assert fresh_texts[0] == (
-        "[Summary of 3 earlier messages]\n\nSUMMARY TEXT"
-    ), "a fresh instance starts with the same checkpoint text"
-    assert fresh_texts[1] == "miranda: a1", (
-        "the kept tail the first instance never rebuilt must follow "
-        "the checkpoint — here rendered for edi as other-agent text")
-    assert "q?" in fresh_texts
+    second = _RecordingSummaryLLM("reply")
+    fresh = _make_sr2(second, store=store, agent_name="miranda", config=_pressure_config())
+    await _run_turn(fresh, "next")
+    assert second.summary_inputs == []
+    assert [(m.role, b.text) for m in second.stream_calls[-1].messages for b in m.content] == (
+        expected + [("user", "short"), ("assistant", "answer"), ("user", "next")]
+    )
     await fresh.aclose()
-    await sr2.aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -946,15 +918,14 @@ async def test_ac9_further_checkpoint_wins_and_rewound_one_is_skipped():
 
     # A tie on covers_through: the most recently appended wins.
     await store.write(_checkpoint(
-        "cp-tie", (1, 1), based_on="cp-early",
-        created_at=datetime(2026, 1, 2, tzinfo=timezone.utc)))
+        "cp-first-alphabetically", (1, 1), based_on="cp-early"))
     tied = _make_sr2(MockLLM(), store=store, agent_name="miranda")
     await tied.load()
     flat = "\n".join(
         getattr(b, "text", "")
         for m in tied.conversation() for b in m.content
     )
-    assert "CP cp-tie" in flat, "the newest of tied checkpoints wins"
+    assert "CP cp-first-alphabetically" in flat, "latest append wins even at equal timestamps"
     assert "CP cp-late" not in flat
     await tied.aclose()
 
@@ -969,47 +940,52 @@ async def test_ac9_further_checkpoint_wins_and_rewound_one_is_skipped():
     )
     assert "CP cp-early" in flat, "the rewound-covering checkpoint is skipped"
     assert "CP cp-late" not in flat
-    assert "CP cp-tie" not in flat
+    assert "CP cp-first-alphabetically" not in flat
     await sr2b.aclose()
 
 
-async def test_ac9_second_checkpoint_is_built_on_the_first():
-    """AC9-r2: a second checkpoint's ``based_on`` is the first checkpoint's
-    id, and the summarizer's input for it contains the first checkpoint's
-    summary text."""
+async def test_ac9_second_checkpoint_after_restart_uses_actual_parent():
+    from dataclasses import replace
+
     store = InMemoryProvenanceStore()
+    llm = _RecordingSummaryLLM("a" * 180, "tail")
+    first = _make_sr2(llm, store=store, agent_name="miranda", config=_pressure_config())
+    await _run_turn(first, "prompt")
+    await _run_turn(first, "b" * 60)
+    await first.aclose()
+    parent, = await store.get_session("s", layer=CONVERSATION_CHECKPOINT_LAYER)
+    assert parent.meta["covers_through"] == [0, 1]
+    # Latest append covers less, so it must neither render nor become the parent.
+    await store.write(replace(
+        parent, id="shorter", created_at=datetime.now(timezone.utc),
+        content=TextBlock(text="shorter summary"),
+        meta={**parent.meta, "covers_through": [0, 0]},
+    ))
+    restart = _RecordingSummaryLLM("answer", summary="summary two")
+    second = _make_sr2(restart, store=store, agent_name="miranda", config=_pressure_config())
+    await _run_turn(second, "c" * 144)
+    assert restart.summary_inputs == [
+        "user: [Summary of 1 earlier messages]\n\nsummary one\n\nuser: " +
+        "b" * 60 + "\n\nassistant: tail"
+    ]
+    checkpoints = await store.get_session("s", layer=CONVERSATION_CHECKPOINT_LAYER)
+    assert len(checkpoints) == 3
+    assert checkpoints[-1].meta["based_on"] == parent.id
+    assert checkpoints[-1].meta["covers_through"] == [1, 3]
+    await second.aclose()
 
-    class _RecordingLLM(_SummaryLLM):
-        def __init__(self, seqs, **kw):
-            super().__init__(seqs, **kw)
-            self.complete_requests: list[CompletionRequest] = []
-
-        async def complete(self, request):
-            self.complete_requests.append(request)
-            return await super().complete(request)
-
-    llm = _RecordingLLM([_text_events("a1")], repeat_last=True)
-    sr2 = _make_sr2(llm, store=store, agent_name="miranda",
-                    config=_summarizing_config())
-
-    for i in range(4):
-        await _run_turn(sr2, f"turn-{i} " + "x" * 60)
-
-    cps = await store.get_session("s", layer=CONVERSATION_CHECKPOINT_LAYER)
-    assert len(cps) == 2, "four 60-char turns produce two checkpoints"
-    first, second = cps
-    assert second.meta["based_on"] == first.id, (
-        "the second checkpoint is based_on the first")
-
-    assert len(llm.complete_requests) == 2
-    second_input = "\n".join(
-        getattr(b, "text", "")
-        for m in llm.complete_requests[1].messages
-        for b in m.content
-    )
-    assert "SUMMARY TEXT" in second_input, (
-        "the second summarize call receives the first checkpoint's text")
-    await sr2.aclose()
+    last = _RecordingSummaryLLM("done")
+    third = _make_sr2(last, store=store, agent_name="miranda", config=_pressure_config())
+    await _run_turn(third, "?")
+    assert last.summary_inputs == []
+    assert [(m.role, b.text) for m in last.stream_calls[-1].messages for b in m.content] == [
+        ("user", "prompt"),
+        ("user", "[Summary of 3 earlier messages]\n\nsummary two"),
+        ("user", "c" * 144),
+        ("assistant", "answer"),
+        ("user", "?"),
+    ]
+    await third.aclose()
 
 
 async def test_ac9_checkpoint_cut_never_splits_a_tool_pair():

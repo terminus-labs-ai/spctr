@@ -339,19 +339,13 @@ class TestAC5RequestsEqualHandBuilt:
         await _drive(sr2, "go")
 
         assert len(llm.stream_calls) == 4
-        # The turn's compiled prefix: the clock text block and the input
-        # land in ONE user message (FR 4 — no two adjacent messages share
-        # a role). The clock renders once, at the turn's compile.
+        # The turn's compiled prefix: [clock, input]. The clock renders once,
+        # at the turn's compile; its value is whatever that render produced.
         first = llm.stream_calls[0]
-        assert len(first.messages) == 1
+        assert len(first.messages) == 2
         clock_text = first.messages[0].content[0].text
         assert clock_text.startswith("CLOCK ")
-        prefix = [
-            Message(
-                role="user",
-                content=[TextBlock(text=clock_text), TextBlock(text="go")],
-            )
-        ]
+        prefix = [U(clock_text), U("go")]
 
         _assert_request(llm.stream_calls[0], prefix)
         _assert_request(llm.stream_calls[1], prefix + [A("tc1", text="One."), R("tc1")])

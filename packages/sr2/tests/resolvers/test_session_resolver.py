@@ -488,14 +488,10 @@ class TestSessionResolverEdgeCases:
         # Mutate the returned list
         result1.content.clear()
 
-        # Internal history should be unaffected: consecutive user inputs
-        # merge into ONE trailing user message (FR 4).
+        # Internal history should be unaffected
         result2 = await resolver.resolve([make_user_input_event("turn 3")])
-        assert len(result2.content) == 1
-        assert [b.text for b in result2.content[0].content] == [
-            "persistent",
-            "turn 2",
-        ]
+        assert len(result2.content) == 2
+        assert result2.content[0].content[0].text == "persistent"
 
 
 # ---------------------------------------------------------------------------

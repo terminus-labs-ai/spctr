@@ -143,26 +143,16 @@ async def _drive_turn(sr2: SR2, text: str) -> None:
 
 
 def _assert_clock_between_history_and_input(messages: list[Message]) -> None:
-    """Exactly one clock block, after all history, directly before the input
-    echo — inside the SAME user message (FR 4 merges the adjacent
-    user-side pieces into one)."""
-    clock_positions = [
-        (i, j)
-        for i, m in enumerate(messages)
-        for j, b in enumerate(m.content)
-        if isinstance(b, TextBlock) and b.text.startswith("CLOCK ")
-    ]
-    assert len(clock_positions) == 1
-    msg_idx, block_idx = clock_positions[0]
-    assert msg_idx > 0, "history compiles before the clock"
-    assert msg_idx == len(messages) - 1, (
-        "clock compiles directly before the new input — same message"
-    )
-    tail = messages[msg_idx].content
-    assert block_idx == len(tail) - 2, "input block follows the clock block"
-    assert isinstance(tail[-1], TextBlock) and not tail[-1].text.startswith(
-        "CLOCK "
-    )
+    """Exactly one clock block, after all history, directly before the input echo."""
+    clocks = _clock_indices(messages)
+    assert len(clocks) == 1
+    clock_idx = clocks[0]
+    assert clock_idx > 0, "history compiles before the clock"
+    assert clock_idx == len(messages) - 2, "clock compiles before the new input"
+    assert _text_of(messages[-1]) and not _text_of(messages[-1]).startswith("CLOCK ")
+    # Consecutive user messages (clock block then input) are expected.
+    assert messages[clock_idx].role == "user"
+    assert messages[clock_idx + 1].role == "user"
 
 
 class TestClockPlacementCompiledOncePerTurn:
@@ -179,7 +169,7 @@ class TestClockPlacementCompiledOncePerTurn:
         messages = llm.stream_calls[1].messages
         assert [_text_of(m) for m in messages[:2]] == ["turn one", "Ack one."]
         _assert_clock_between_history_and_input(messages)
-        assert messages[-1].content[-1].text == "turn two"
+        assert _text_of(messages[-1]) == "turn two"
 
     @pytest.mark.asyncio
     async def test_clock_before_input_on_historyless_first_turn(self, stepping_clock):
@@ -190,10 +180,9 @@ class TestClockPlacementCompiledOncePerTurn:
         await _drive_turn(sr2, "first question")
 
         messages = llm.stream_calls[0].messages
-        # Clock block and input merge into ONE user message (FR 4).
-        assert len(messages) == 1
-        assert messages[0].content[0].text.startswith("CLOCK ")
-        assert messages[0].content[-1].text == "first question"
+        assert len(messages) == 2
+        assert _text_of(messages[0]).startswith("CLOCK ")
+        assert _text_of(messages[1]) == "first question"
 
 
 class TestClockOnToolLoopIterations:
@@ -231,13 +220,9 @@ class TestClockOnToolLoopIterations:
         )
         clock_idx = clocks[0]
         assert clock_idx > 1, "clock sits after history on the tool-loop iteration"
-        # The compiled prefix [hist, hist, merged clock+input] is preserved,
-        # and the input echo keeps its place directly after the clock block.
-        tail = second[clock_idx].content
-        clock_block_idx = next(
-            j for j, b in enumerate(tail) if b.text.startswith("CLOCK ")
-        )
-        assert tail[clock_block_idx + 1].text == "run a tool"
+        # The compiled prefix [hist, hist, clock] is preserved verbatim, and
+        # the input echo keeps its place directly after the clock.
+        assert _text_of(second[clock_idx + 1]) == "run a tool"
         tool_uses = [
             b for m in second for b in m.content if isinstance(b, ToolUseBlock)
         ]

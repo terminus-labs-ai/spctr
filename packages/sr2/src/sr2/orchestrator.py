@@ -99,7 +99,7 @@ FinalAnswerReason = Literal["limit", "repeat"]
 
 @dataclass(frozen=True)
 class LoadResult:
-    """Outcome of ``SR2.load()`` (shared-history spec, spec FR 10)."""
+    """Outcome of ``SR2.load()`` (FR 10)."""
 
     messages: int
     """Rendered messages in the loaded conversation (0 on empty/failed)."""
@@ -115,10 +115,10 @@ class ConversationNotEmptyError(Exception):
     """``import_history()`` refused: the conversation already has entries."""
 
 
-#: The shared-conversation layer holding checkpoint entries (shared-history spec, FR 7).
+#: The conversation layer holding checkpoint entries (FR 7).
 CONVERSATION_CHECKPOINT_LAYER = "conversation_checkpoint"
 
-#: The shared-conversation layer holding rewind entries (shared-history spec, FR 8).
+#: The conversation layer holding rewind entries (FR 8).
 SESSION_REWIND_LAYER = "session_rewind"
 
 
@@ -461,7 +461,7 @@ class _TurnArchivist:
         self.last_position: tuple[int, int] | None = None
         """(turn_seq, seq) of the most recently archived entry, or None."""
         self.on_write: Callable[[str], None] | None = None
-        """Optional hook invoked with each stored entry's id (shared-history spec)."""
+        """Optional hook invoked with each stored entry's id."""
 
     async def archive(
         self,
@@ -473,7 +473,7 @@ class _TurnArchivist:
     ) -> str | None:
         """Append one SR2-visible payload item, stamped with turn/seq order.
 
-        ``meta["author"]`` (shared-history spec, FR 1) is ``author`` when given (``"user"``
+        ``meta["author"]`` (FR 1) is ``author`` when given (``"user"``
         for user input) else this archivist's agent name. Returns the stored
         entry's id, or None when the write failed (logged and swallowed, as
         before — the archive must never crash a turn).
@@ -525,7 +525,7 @@ class _TurnArchivist:
         self._prev_id = entry.id
         self.last_position = (self.turn_seq, self._seq)
         self._seq += 1
-        # shared-history spec (FR 7): stamp the caller's blocks with their
+        # FR 7: stamp the caller's blocks with their
         # exact archive position. Live history shares these objects, so a
         # later summarize can map each message to its position without a
         # rebuild.
@@ -602,8 +602,7 @@ class SR2:
         self._repeat_guard: RepeatGuardConfig = pipeline_config.repeat_guard
         # spc-1062: same-failure tripwire (state itself is per turn).
         self._tripwire: TripwireConfig = pipeline_config.tripwire
-        # shared-history spec (FR 1): conversation history is shared — every appended
-        # entry is attributed to this agent's name.
+        # FR 1: record the author even when a later reader has no agent name.
         self._agent_name = agent_name
         self._history = pipeline_config.history
         self.session_id = session_id if session_id is not None else str(ULID())
@@ -662,7 +661,7 @@ class SR2:
             resolved_provenance_store, self.session_id, author=self._agent_name
         )
 
-        # shared-history spec (FR 2): shared-conversation load state. ``_loaded_head``
+        # FR 2: conversation load state. ``_loaded_head``
         # is the conversation-head id this instance last loaded or wrote;
         # its own appends move it forward so they never trigger a rebuild.
         self._loaded = False
@@ -714,22 +713,9 @@ class SR2:
             data = event.data
             if event.name == "user_input":
                 if data:
-                    # FR 4: fresh input continues a trailing user-side
-                    # message instead of opening a second adjacent one.
-                    last = (
-                        self._conversation_fallback[-1]
-                        if self._conversation_fallback
-                        else None
+                    self._conversation_fallback.append(
+                        Message(role="user", content=list(data))
                     )
-                    if last is not None and last.role == "user":
-                        self._conversation_fallback[-1] = Message(
-                            role="user",
-                            content=list(last.content) + list(data),
-                        )
-                    else:
-                        self._conversation_fallback.append(
-                            Message(role="user", content=list(data))
-                        )
             elif event.name in (
                 "assistant_response",
                 "assistant_iteration_response",
@@ -737,11 +723,6 @@ class SR2:
                 if data is not None:
                     self._conversation_fallback.append(
                         Message(role="assistant", content=list(data.content))
-                    )
-            elif event.name == "tool_use_emitted":
-                if data:
-                    self._conversation_fallback.append(
-                        Message(role="assistant", content=list(data))
                     )
             elif event.name == "tool_result_received":
                 if data:
@@ -753,7 +734,6 @@ class SR2:
             "user_input",
             "assistant_response",
             "assistant_iteration_response",
-            "tool_use_emitted",
             "tool_result_received",
         ):
             bus.subscribe(name, _mirror)
@@ -766,7 +746,7 @@ class SR2:
     def _install_checkpoint_sinks(self) -> None:
         """Wire checkpoint writes into summarize transformers on session layers.
 
-        FR 7 (shared-history spec): a summarize firing on a layer holding a session
+        FR 7: a summarize firing on a layer holding a session
         resolver appends a ``conversation_checkpoint`` and shrinks that
         resolver's in-memory history to the checkpoint plus the kept tail.
         The sink is installed here — the one place holding the store, the
@@ -836,7 +816,7 @@ class SR2:
         return self._engine.bus
 
     # ------------------------------------------------------------------
-    # Conversation history (shared-history spec — SR2 owns history)
+    # Conversation history
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -860,7 +840,7 @@ class SR2:
         history = (
             resolvers[0].history if resolvers else self._conversation_fallback
         )
-        return [m.model_copy() for m in history]
+        return [m.model_copy(deep=True) for m in history]
 
     def drain_load_records(self) -> list[dict]:
         """Pop the rebuild events recorded since the last drain (observability NFR)."""
@@ -990,29 +970,23 @@ class SR2:
         turn_seq = self._engine.turn_seq + 1
         self._turn_archivist.turn_seq = turn_seq
         self._engine.seed_turn_seq(turn_seq)
-        for message in messages:
+        seeded = [m.model_copy(deep=True) for m in messages]
+        for message in seeded:
             if message.role == "user":
                 await self._turn_archivist.archive(
-                    Message(
-                        role="user",
-                        content=[b.model_copy() for b in message.content],
-                    ),
+                    message,
                     ContextReason.USER_INPUT,
                     ContextAuthority.USER,
                     author="user",
                 )
             else:
                 await self._turn_archivist.archive(
-                    Message(
-                        role="assistant",
-                        content=[b.model_copy() for b in message.content],
-                    ),
+                    message,
                     ContextReason.ASSISTANT_OUTPUT,
                     ContextAuthority.AGENT_TENTATIVE,
                 )
         self._loaded = True
         self._loaded_head = self._turn_archivist._prev_id
-        seeded = [m.model_copy() for m in messages]
         self._engine.seed(seeded)
         self._conversation_fallback = seeded
 
@@ -1061,51 +1035,33 @@ class SR2:
     def _is_rewound(turn_seq: int, ranges: list[tuple[int, int]]) -> bool:
         return any(keep < turn_seq <= through for keep, through in ranges)
 
-    def _select_checkpoint(
-        self, entries: list[Entry], ranges: list[tuple[int, int]]
-    ) -> "Entry | None":
-        """The valid checkpoint: greatest ``covers_through``, newest wins ties.
-
-        A checkpoint is skipped when a rewind written after it drops a turn
-        inside its span — it absorbed content that no longer belongs (FR 7).
-        """
-        candidates: list[Entry] = []
-        rewinds = [e for e in entries if e.layer == SESSION_REWIND_LAYER]
-        for entry in entries:
+    def _select_checkpoint(self, entries: list[Entry]) -> Entry | None:
+        """Pick furthest valid coverage. Reverse append order resolves ties."""
+        best = None
+        earliest_drop = None
+        for entry in reversed(entries):
+            if entry.layer == SESSION_REWIND_LAYER:
+                keep = entry.meta.get("keep_through_turn_seq")
+                through = entry.meta.get("through_turn_seq")
+                if self._is_int(keep) and self._is_int(through) and keep < through:
+                    if earliest_drop is None or keep + 1 < earliest_drop:
+                        earliest_drop = keep + 1
+                continue
             if entry.layer != CONVERSATION_CHECKPOINT_LAYER:
                 continue
             covers = entry.meta.get("covers_through")
             if not (
-                isinstance(covers, (list, tuple))
+                isinstance(entry.content, TextBlock)
+                and isinstance(covers, (list, tuple))
                 and len(covers) == 2
                 and all(self._is_int(v) for v in covers)
             ):
                 continue
-            stale = any(
-                (rw.created_at, rw.id) > (entry.created_at, entry.id)
-                and self._is_int(rw.meta.get("keep_through_turn_seq"))
-                and self._is_int(rw.meta.get("through_turn_seq"))
-                and any(
-                    t <= covers[0]
-                    for t in range(
-                        rw.meta["keep_through_turn_seq"] + 1,
-                        rw.meta["through_turn_seq"] + 1,
-                    )
-                )
-                for rw in rewinds
-            )
-            if not stale:
-                candidates.append(entry)
-        if not candidates:
-            return None
-        return max(
-            candidates,
-            key=lambda e: (
-                tuple(e.meta["covers_through"]),
-                e.created_at,
-                e.id,
-            ),
-        )
+            if earliest_drop is not None and earliest_drop <= covers[0]:
+                continue
+            if best is None or tuple(covers) > tuple(best.meta["covers_through"]):
+                best = entry
+        return best
 
     async def _seat_turn_numbering(self) -> None:
         """Seat the engine's turn numbering off the archive, rendering nothing.
@@ -1189,176 +1145,87 @@ class SR2:
         the checkpoint entry used, if any.
         """
         ranges = self._rewind_ranges(entries)
-        checkpoint = self._select_checkpoint(entries, ranges)
-        covers: tuple[int, int] | None = (
-            tuple(checkpoint.meta["covers_through"]) if checkpoint is not None else None
-        )
+        checkpoint = self._select_checkpoint(entries)
         archive = [
             e
             for e in entries
             if e.layer == TURN_ARCHIVE_LAYER
             and self._is_int(e.meta.get("turn_seq"))
             and self._is_int(e.meta.get("seq"))
+            and not self._is_rewound(e.meta["turn_seq"], ranges)
         ]
-        archive.sort(key=lambda e: (e.meta["turn_seq"], e.meta["seq"]))
-        tail = [
-            e
-            for e in archive
-            if not self._is_rewound(e.meta["turn_seq"], ranges)
-            and (covers is None or (e.meta["turn_seq"], e.meta["seq"]) > covers)
-        ]
+        archive.sort(key=self._position)
+        messages: list[Message] = []
+        if checkpoint is not None:
+            covers = tuple(checkpoint.meta["covers_through"])
+            prompt_pos = checkpoint.meta.get("prompt_position")
+            if prompt_pos is not None:
+                prompt = next(
+                    (e for e in archive if list(self._position(e)) == prompt_pos), None
+                )
+                if prompt is not None and isinstance(prompt.content, Message):
+                    messages.append(self._archive_copy(prompt))
+            summary = checkpoint.content.model_copy(deep=True)
+            summary.meta.update(checkpoint_id=checkpoint.id, history_pos=list(covers))
+            messages.append(Message(role="user", content=[summary]))
+            archive = [
+                e for e in archive
+                if self._position(e) > covers and list(self._position(e)) != prompt_pos
+            ]
 
-        items: list[tuple[str, list, tuple[int, int] | None]] = []
-        if checkpoint is not None and isinstance(checkpoint.content, TextBlock):
-            items.append(("user", [checkpoint.content], covers))
-
-        # Per-turn render; the archive interleaves turns monotonically.
         turns: dict[int, list[Entry]] = {}
-        for entry in tail:
+        for entry in archive:
             turns.setdefault(entry.meta["turn_seq"], []).append(entry)
         interrupted = False
-        ordered_turns = sorted(turns)
-        for index, turn_seq in enumerate(ordered_turns):
-            turn_items, turn_interrupted = self._render_turn(turns[turn_seq])
-            if turn_interrupted and index == len(ordered_turns) - 1:
-                interrupted = True
-            items.extend(turn_items)
-
-        # Merge adjacent same-role items so no two messages share a role (FR 4).
-        messages: list[Message] = []
-        for role, content, pos in items:
-            if messages and messages[-1].role == role:
-                messages[-1].content.extend(content)
-                if pos is not None:
-                    for block in content:
-                        block.meta["history_pos"] = list(pos)
-            else:
-                messages.append(Message(role=role, content=list(content)))
-                if pos is not None:
-                    for block in content:
-                        block.meta["history_pos"] = list(pos)
-        return messages, interrupted, (
-            checkpoint.id if checkpoint is not None else None
-        )
-
-    def _own_author(self, author: Any) -> bool:
-        """True when an entry's author renders as this agent's own (FR 4)."""
-        return author in (None, "") or author == self._agent_name
-
-    def _render_other_text(self, author: str, text: str) -> str:
-        return self._history.other_agent_text.format(author=author, text=text)
-
-    def _render_other_tool(self, author: str, name: str, tool_input: Any, result_text: str) -> str:
-        limit_in = self._history.other_agent_tool_input_chars
-        limit_out = self._history.other_agent_tool_result_chars
-        input_text = json.dumps(tool_input)[:limit_in]
-        return self._history.other_agent_tool.format(
-            author=author, tool=name, input=input_text, result=result_text[:limit_out]
-        )
-
-    def _render_turn(
-        self, turn_entries: list[Entry]
-    ) -> tuple[list[tuple[str, list, tuple[int, int] | None]], bool]:
-        """Render one archived turn: native own entries, compact foreign (FR 4).
-
-        A turn whose archive does not end with assistant text is a crashed
-        turn (FR 6): unpaired tool calls are dropped and the turn is closed
-        with the interrupted marker. Returns ``(items, interrupted)``.
-        """
-        use_ids = {
-            entry.content.id
-            for entry in turn_entries
-            if isinstance(entry.content, ToolUseBlock)
-        }
-        result_ids = {
-            entry.content.tool_use_id
-            for entry in turn_entries
-            if isinstance(entry.content, ToolResultBlock)
-        }
-        last = turn_entries[-1]
-        closed = isinstance(last.content, Message) and last.content.role == "assistant"
-
-        items: list[tuple[str, list, tuple[int, int] | None]] = []
-        pending_other: dict[str, tuple[str, str, Any]] = {}
-        last_pos = (last.meta["turn_seq"], last.meta["seq"])
-        for entry in turn_entries:
-            content = entry.content
-            author = entry.meta.get("author")
-            pos = (entry.meta["turn_seq"], entry.meta["seq"])
-            if isinstance(content, Message):
-                if content.role == "user":
-                    # User input renders unchanged whoever asked (FR 4).
-                    items.append(("user", [b.model_copy() for b in content.content], pos))
-                elif self._own_author(author):
-                    items.append(("assistant", [b.model_copy() for b in content.content], pos))
-                else:
-                    text = "".join(
-                        b.text for b in content.content if isinstance(b, TextBlock)
-                    )
-                    items.append((
-                        "user",
-                        [TextBlock(text=self._render_other_text(str(author), text))],
-                        pos,
-                    ))
-            elif isinstance(content, ToolUseBlock):
-                if content.id not in result_ids:
-                    continue  # unanswered call: dropped (FR 6)
-                if self._own_author(author):
-                    items.append(("assistant", [content.model_copy()], pos))
-                else:
-                    pending_other[content.id] = (str(author), content.name, content.input)
-            elif isinstance(content, ToolResultBlock):
-                if content.tool_use_id not in use_ids:
-                    continue  # result without its call: dropped
-                if self._own_author(author):
-                    items.append(("user", [content.model_copy()], pos))
-                else:
-                    tool_author, name, tool_input = pending_other.pop(
-                        content.tool_use_id, (str(author) if author else "?", "tool", {})
-                    )
-                    result_text = (
-                        content.content
-                        if isinstance(content.content, str)
-                        else "\n".join(b.text for b in content.content)
-                    )
-                    items.append((
-                        "user",
-                        [TextBlock(text=self._render_other_tool(
-                            tool_author, name, tool_input, result_text
-                        ))],
-                        pos,
-                    ))
-
-        interrupted = False
-        if not closed:
-            marker = self._history.interrupted_marker
-            marker_author = next(
-                (
-                    entry.meta.get("author")
-                    for entry in reversed(turn_entries)
-                    if self._is_assistant_side(entry)
-                ),
-                self._agent_name,
-            )
-            if self._own_author(marker_author):
-                items.append(("assistant", [TextBlock(text=marker)], last_pos))
-            else:
-                items.append((
-                    "user",
-                    [TextBlock(text=self._render_other_text(str(marker_author), marker))],
-                    last_pos,
-                ))
-            interrupted = True
-        return items, interrupted
+        for turn in turns.values():
+            rendered, interrupted = self._render_turn(turn)
+            messages.extend(rendered)
+        return messages, interrupted, checkpoint.id if checkpoint else None
 
     @staticmethod
-    def _is_assistant_side(entry: Entry) -> bool:
-        content = entry.content
-        return (
-            isinstance(content, Message)
-            and content.role == "assistant"
-            or isinstance(content, (ToolUseBlock, ToolResultBlock))
-        )
+    def _position(entry: Entry) -> tuple[int, int]:
+        return entry.meta["turn_seq"], entry.meta["seq"]
+
+    def _archive_copy(self, entry: Entry):
+        """Attach resolver bookkeeping only to a detached copy."""
+        content = entry.content.model_copy(deep=True)
+        for block in content.content if isinstance(content, Message) else [content]:
+            block.meta["history_pos"] = list(self._position(entry))
+        return content
+
+    def _render_turn(self, turn: list[Entry]) -> tuple[list[Message], bool]:
+        """Retain every native Message, rebuilding only the bare tool blocks."""
+        use_ids = {e.content.id for e in turn if isinstance(e.content, ToolUseBlock)}
+        result_ids = {
+            e.content.tool_use_id for e in turn if isinstance(e.content, ToolResultBlock)
+        }
+        messages: list[Message] = []
+        for entry in turn:
+            content = self._archive_copy(entry)
+            if isinstance(content, Message):
+                messages.append(content)
+            elif isinstance(content, ToolUseBlock) and content.id in result_ids:
+                # Text (if any) and parallel calls form one assistant iteration.
+                if not messages or messages[-1].role != "assistant":
+                    messages.append(Message(role="assistant", content=[]))
+                messages[-1].content.append(content)
+            elif isinstance(content, ToolResultBlock) and content.tool_use_id in use_ids:
+                # Only results from the same round share this user message.
+                if not messages or not any(
+                    isinstance(b, ToolResultBlock) for b in messages[-1].content
+                ):
+                    messages.append(Message(role="user", content=[]))
+                messages[-1].content.append(content)
+
+        last = turn[-1]
+        closed = isinstance(last.content, Message) and last.content.role == "assistant"
+        if not closed:
+            marker = TextBlock(
+                text=self._history.interrupted_marker,
+                meta={"history_pos": list(self._position(last))},
+            )
+            messages.append(Message(role="assistant", content=[marker]))
+        return messages, not closed
 
     def _make_checkpoint_sink(self, resolvers: list):
         """The callback a session-layer summarize fires after a real summary.
@@ -2007,7 +1874,7 @@ class SR2:
         """Async generator: runs the pipeline and streams LLM events.
 
         Wraps ``_turn_impl``: a cancelled turn is closed in history and
-        archive with the configured cancelled marker (shared-history spec, FR 5).
+        archive with the configured cancelled marker (FR 5).
         """
         try:
             async for event in self._turn_impl(user_input, origin=origin):
@@ -2060,7 +1927,7 @@ class SR2:
         for transformer in self._episode_transformers:
             transformer.consume_observed_events()
 
-        # shared-history spec (FR 2): load the shared conversation — one
+        # FR 2: load the conversation — one
         # conversation_head check per turn; rebuild only on a head change.
         await self.load()
 

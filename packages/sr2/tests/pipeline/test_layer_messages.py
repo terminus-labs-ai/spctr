@@ -195,8 +195,7 @@ class TestLayerRawContentBlockBackwardCompat:
 
     def test_mixed_raw_blocks_and_messages(self):
         """When content has both raw ContentBlocks and Messages,
-        raw blocks are grouped into user Messages — and adjacent
-        user-side pieces merge into one message (FR 4)."""
+        raw blocks are grouped into user Messages and Messages pass through."""
         layer = make_messages_layer()
 
         layer.add_content(ResolvedContent(
@@ -210,12 +209,13 @@ class TestLayerRawContentBlockBackwardCompat:
         ))
 
         compiled = layer.compile()
-        # All three pieces are user-side and adjacent — FR 4 merges them
-        # into ONE user message, order preserved.
-        assert len(compiled) == 1
+        assert len(compiled) == 3
+        # raw block -> wrapped in Message(role="user")
         assert compiled[0].role == "user"
-        assert [b.text for b in compiled[0].content] == [
-            "preamble",
-            "question",
-            "epilogue",
-        ]
+        assert compiled[0].content[0].text == "preamble"
+        # Message passes through
+        assert compiled[1].role == "user"
+        assert compiled[1].content[0].text == "question"
+        # raw block -> wrapped in Message(role="user")
+        assert compiled[2].role == "user"
+        assert compiled[2].content[0].text == "epilogue"
