@@ -358,6 +358,22 @@ def topic_frame_id(agent_name: str, origin: str, channel_id: int, topic: str) ->
     return f"zulip:{agent_name}:{origin}#{channel_id}#{escaped}"
 
 
+def agent_agnostic_frame_id(frame_id: str, agent_names: set[str]) -> str | None:
+    """The spctr-47 form of a legacy per-agent Zulip frame id, or None.
+
+    Legacy ids are ``zulip:{agent}:{origin}#{channel}#{topic}``; the new
+    form drops the agent segment. Returns ``target`` when *frame_id* is a
+    legacy id naming one of *agent_names*, else None — the caller skips it.
+    """
+    if not frame_id.startswith("zulip:"):
+        return None
+    rest = frame_id[len("zulip:"):]
+    head, sep, tail = rest.partition(":")
+    if sep and head in agent_names and "#" in tail:
+        return f"zulip:{tail}"
+    return None
+
+
 class TopicOwner(enum.Enum):
     """Who owns one Zulip topic under ``topic_owner_routing`` (spc-1071)."""
 
