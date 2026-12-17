@@ -251,23 +251,35 @@ class RecordingExecutor:
     guard (sr2-122) and tripwire (spc-1062) mutate in place, so it proves
     the executor ran and backs the guard-off rows where pristine ==
     returned.
+
+    sr2-201: the scripted value may also be a ``list[TextBlock]`` — the
+    list branch of ``ToolResultBlock.content``. For a list payload the
+    pristine block gets its OWN rebuilt list (never the object handed to
+    SR2), so an in-place append on the live block's list stays visible to
+    the pristine/returned comparison — a shared list would hide it. ``str``
+    scripts behave exactly as before; strings are immutable.
     """
 
-    def __init__(self, contents: dict[str, str]) -> None:
+    def __init__(self, contents: dict[str, str | list[TextBlock]]) -> None:
         self._contents = contents
         self.returned: list[ToolResultBlock] = []
         self.pristine: list[ToolResultBlock] = []
 
     async def __call__(self, block: ToolUseBlock) -> ToolResultBlock:
-        result = ToolResultBlock(tool_use_id=block.id, content=self._contents[block.id])
+        content = self._contents[block.id]
+        result = ToolResultBlock(tool_use_id=block.id, content=content)
         self.returned.append(result)
         # A separate block from ``result``: the recorded value must not share
         # the object SR2 is handed, or the fixture would reintroduce the
-        # aliasing defect the production snapshot rejects. No ``meta`` copy —
-        # RecordingExecutor has no frame to model (``_stamp_block`` is a no-op
-        # without an active-frame provider).
+        # aliasing defect the production snapshot rejects. A list payload is
+        # rebuilt per call so pristine never aliases the live list. No
+        # ``meta`` copy — RecordingExecutor has no frame to model
+        # (``_stamp_block`` is a no-op without an active-frame provider).
+        pristine_content = (
+            [TextBlock(text=b.text) for b in content] if isinstance(content, list) else content
+        )
         self.pristine.append(
-            ToolResultBlock(tool_use_id=block.id, content=self._contents[block.id])
+            ToolResultBlock(tool_use_id=block.id, content=pristine_content)
         )
         return result
 
@@ -745,6 +757,242 @@ class TestAC2R7RecvDurability:
             assert not isinstance(block.content, str) or (
                 "identical to call" not in block.content
             ), f"repeat note reappeared after reopen: {block.content!r}"
+
+
+# ===========================================================================
+# sr2-201 — list-content tool results (AC2). The list branch of
+# ToolResultBlock.content is pinned by exactly the same three rows as the
+# string branch: (LC-r1) the guard-off archive holds the received list
+# payload verbatim, block-for-block; (LC-r2) the tripwire note path does
+# not leak the note into the archived list content while the
+# caller-visible stream keeps it; (LC-r3) the list payload survives SQLite
+# close/reopen with content and order intact.
+# ===========================================================================
+
+
+def _lc_list_payload() -> list[TextBlock]:
+    """The scripted list payload for the LC rows: two TextBlocks, order
+    significant (LC-r3 asserts the order survives the round-trip)."""
+    return [TextBlock(text="first line"), TextBlock(text="second line")]
+
+
+def _lc_tool_turn_package(tool_executor):
+    """LLM script for one tool-loop turn with tool_use_id='lc_1' (the
+    LC rows use 'lc_1' so the executor can key on it)."""
+    return SequentialMockLLM(
+        [_iter("Let me check", tool_use_event(tool_use_id="lc_1")), _text_reply("All sunny.")]
+    )
+
+
+class TestLCListContentReceivedPayload:
+    async def test_list_content_guard_off_archived_received_verbatim(self):
+        """LC-r1: one tool-loop turn with a list-valued result and the
+        default (guard-off) config. The archive reproduces the turn
+        sequence exactly, and its TOOL_RESULT content is the ToolResultBlock
+        whose content list equals the received list exactly — the same
+        TextBlocks in the same order — with received == visible (nothing
+        mutates the result when the guard is off)."""
+        executor = RecordingExecutor({"lc_1": _lc_list_payload()})
+        store = prov.InMemoryProvenanceStore()
+        sr2 = _build_sr2(llm=_lc_tool_turn_package, store=store, tool_executor=executor)
+        events = [e async for e in sr2.turn(make_user_input("weather please"), origin="")]
+        assert any(e.type == "end" for e in events), "turn must complete"
+
+        visible = _visible_results(events)
+        assert len(visible) == 1, f"one tool call, one visible result: {visible!r}"
+        assert visible[0].tool_use_id == "lc_1"
+
+        entries = await read_turn_archive(store, sr2.session_id, _TURN0)
+        reasons = [e.reason for e in entries]
+        assert reasons == [
+            prov.ContextReason.USER_INPUT,
+            prov.ContextReason.ASSISTANT_OUTPUT,
+            prov.ContextReason.TOOL_USE,
+            prov.ContextReason.TOOL_RESULT,
+            prov.ContextReason.ASSISTANT_OUTPUT,
+        ], f"guard-off archive must reproduce the turn sequence: {reasons!r}"
+
+        archived = entries[3].content
+        assert isinstance(archived, ToolResultBlock), (
+            f"TOOL_RESULT entry must hold the ToolResultBlock, got {archived!r}"
+        )
+        # Content verbatim: the exact two TextBlocks, in the received order.
+        assert isinstance(archived.content, list), (
+            f"list content must round-trip as a list, got {archived.content!r}"
+        )
+        assert [b.text for b in archived.content] == ["first line", "second line"], (
+            f"archived content list must equal the received list verbatim: "
+            f"{[getattr(b, 'text', b) for b in archived.content]!r}"
+        )
+        # Block-for-block against the received payload, and with the guard
+        # off, received == visible.
+        _assert_payload_equal(archived, executor.returned[0], where="TOOL_RESULT (received)")
+        _assert_payload_equal(archived, visible[0], where="TOOL_RESULT (visible == received)")
+
+    async def test_list_content_tripwire_note_not_archived(self):
+        """LC-r2: the TW-r1 tripwire config (enabled, min_span_calls=2,
+        notes_before_stop=5, max_tool_iterations=50) with a list-valued
+        result per call. The tripwire keys on the command, not the result
+        shape, so the first same-failure detection appends its note to the
+        list content of the triggering caller-visible result. The archived
+        TOOL_RESULT for the noted call still equals the pristine received
+        list payload block-for-block, and no archived entry carries the
+        note text — while the visible stream kept it.
+
+        The list content here is a two-TextBlock payload whose second block
+        carries the failing test-run output (the same shape the tripwire
+        needs to detect a same-failure run), so the tripwire fires on the
+        same command pattern as TW-r1."""
+        # Each call returns a list of two TextBlocks; the second one carries
+        # the pytest failing output so the tripwire can match it.
+        lc_payload = lambda: [
+            TextBlock(text="first line"),
+            TextBlock(text=_TW_FAILING_OUTPUT),
+        ]
+        contents = {f"lc{i}": lc_payload() for i in range(1, 7)}
+        executor = RecordingExecutor(contents)
+        sequences = [
+            [
+                tool_use_event(
+                    tool_use_id=f"lc{i}", tool_name="terminal", tool_input=_tw_command(i)
+                ),
+                StreamEvent(type="end"),
+            ]
+            for i in range(1, 7)
+        ]
+        sequences.append(_text_reply("FINAL"))
+        llm = SequentialMockLLM(sequences)
+        store = prov.InMemoryProvenanceStore()
+        raw = make_minimal_config().model_dump()
+        raw["max_tool_iterations"] = 50
+        raw["tripwire"] = {
+            "enabled": True,
+            "min_span_calls": 2,
+            "notes_before_stop": 5,
+        }
+        sr2 = _build_sr2(
+            llm=llm,
+            store=store,
+            tool_executor=executor,
+            pipeline_config=PipelineConfig(**raw),
+        )
+        events = [e async for e in sr2.turn(make_user_input("go"), origin="")]
+        assert any(e.type == "end" for e in events), "turn must complete"
+
+        # Precondition: the note path fired on the caller-visible stream —
+        # the tripwire appended its note as a new TextBlock to the
+        # triggering result's list content.
+        visible = _visible_results(events)
+        noted = [
+            r
+            for r in visible
+            if isinstance(r.content, list)
+            and len(r.content) == 3
+            and any(isinstance(b, TextBlock) and "Harness tripwire:" in b.text for b in r.content)
+        ]
+        assert noted, (
+            "precondition: the tripwire must have appended its note to the "
+            "list content of a caller-visible result; contents: "
+            f"{[r.content for r in visible]!r}"
+        )
+        noted_id = noted[0].tool_use_id
+
+        entries = await read_turn_archive(store, sr2.session_id, _TURN0)
+        results = [e.content for e in entries if e.reason == prov.ContextReason.TOOL_RESULT]
+        by_id = {b.tool_use_id: b for b in results}
+        assert len(results) == 6, (
+            f"every executed call archives one result; got {len(results)}"
+        )
+        # The noted call's archived entry equals the pristine received list
+        # payload, block-for-block (same TextBlocks, same order).
+        received_by_id = {r.tool_use_id: r for r in executor.pristine}
+        noted_archived = by_id[noted_id]
+        assert isinstance(noted_archived.content, list), (
+            f"noted TOOL_RESULT must keep list content, got {noted_archived.content!r}"
+        )
+        _assert_payload_equal(
+            noted_archived, received_by_id[noted_id], where="noted TOOL_RESULT"
+        )
+        # Every archived result is the received payload; no archived entry
+        # carries the note text anywhere in its content.
+        for b in results:
+            if isinstance(b.content, str):
+                assert "Harness tripwire:" not in b.content, (
+                    f"tripwire note leaked into the archive: {b.content!r}"
+                )
+            elif isinstance(b.content, list):
+                for block in b.content:
+                    text = block.text if isinstance(block, TextBlock) else ""
+                    assert "Harness tripwire:" not in text, (
+                        f"tripwire note leaked into an archived list content: {text!r}"
+                    )
+        # ...while the visible stream kept the note (asserted via ``noted``).
+
+    async def test_list_content_survives_sqlite_close_and_reopen(self, tmp_path):
+        """LC-r3: the LC-r1 turn on a connected SQLiteProvenanceStore; after
+        close() and reopen on the same file, read_turn_archive returns the
+        identical ordered (reason, content) sequence, and the TOOL_RESULT
+        content list survives with content and order intact — block-for-
+        block equal to the received list."""
+        from sr2.pipeline.stores.sqlite import SQLiteProvenanceStore
+
+        db_path = tmp_path / "turn_archive_lc_r3.db"
+        store = SQLiteProvenanceStore(db_path=str(db_path))
+        await store.connect()
+
+        executor = RecordingExecutor({"lc_1": _lc_list_payload()})
+        sr2 = _build_sr2(llm=_lc_tool_turn_package, store=store, tool_executor=executor)
+        await _drain(sr2, "weather please")
+        await sr2.aclose()
+
+        before = await read_turn_archive(store, sr2.session_id, _TURN0)
+        before_pairs = [(e.reason, e.content) for e in before]
+
+        await store.close()
+
+        store2 = SQLiteProvenanceStore(db_path=str(db_path))
+        await store2.connect()
+        after = await read_turn_archive(store2, sr2.session_id, _TURN0)
+        after_pairs = [(e.reason, e.content) for e in after]
+
+        try:
+            assert len(after_pairs) == len(before_pairs), (
+                f"entry count changed across close/reopen: "
+                f"{len(before_pairs)} -> {len(after_pairs)}"
+            )
+            for (r_before, c_before), (r_after, c_after) in zip(before_pairs, after_pairs):
+                assert r_before == r_after, f"reason drifted: {r_before!r} -> {r_after!r}"
+                assert _content_equal(c_before, c_after), (
+                    f"content for {r_before!r} did not survive close/reopen: "
+                    f"{c_before!r} vs {c_after!r}"
+                )
+
+            # The reopened archive reproduces the turn sequence exactly and
+            # the list payload is still what SR2 received: two TextBlocks,
+            # same content, same order.
+            entries = after
+            assert [e.reason for e in entries] == [
+                prov.ContextReason.USER_INPUT,
+                prov.ContextReason.ASSISTANT_OUTPUT,
+                prov.ContextReason.TOOL_USE,
+                prov.ContextReason.TOOL_RESULT,
+                prov.ContextReason.ASSISTANT_OUTPUT,
+            ]
+            archived = entries[3].content
+            assert isinstance(archived, ToolResultBlock)
+            assert isinstance(archived.content, list), (
+                f"list content must survive the SQLite round-trip as a list, "
+                f"got {archived.content!r}"
+            )
+            assert [b.text for b in archived.content] == ["first line", "second line"], (
+                f"list content and order must survive close/reopen intact: "
+                f"{[getattr(b, 'text', b) for b in archived.content]!r}"
+            )
+            _assert_payload_equal(
+                archived, executor.returned[0], where="TOOL_RESULT after reopen"
+            )
+        finally:
+            await store2.close()
 
 
 class TestAC2R7RecvNotePath:
