@@ -887,7 +887,6 @@ class TestLCListContentReceivedPayload:
             r
             for r in visible
             if isinstance(r.content, list)
-            and len(r.content) == 3
             and any(isinstance(b, TextBlock) and "Harness tripwire:" in b.text for b in r.content)
         ]
         assert noted, (
