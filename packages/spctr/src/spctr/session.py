@@ -43,7 +43,7 @@ from spctr.events import (
 )
 from spctr.live_llm import LoggedLLM, RetryingLLM
 from spctr.run_log import SessionLog, SessionLogManager, SessionTracer
-from spctr.session_identity import current_session_id
+from spctr.session_identity import current_interface, current_session_id
 from spctr.tools.output import ToolOutput
 from spctr.tools.registry import ToolRegistry
 
@@ -157,6 +157,8 @@ class Session:
             out = {
                 "mode": ctx.mode,
                 "source": ctx.source or "",
+                "interface": ctx.interface,
+                "agent_name": self.config.agent.name,
             }
             if ctx.area is not None:
                 out["area"] = ctx.area
@@ -533,6 +535,14 @@ class Session:
         current_session_id.set(
             self._log.path.stem if self._log is not None else self.frame_id
         )
+        # spctr-38: name the current interface for this turn (the resolver's
+        # guidance gating and the media tools' delivery instruction both read
+        # it). None when no run context is set — consumers treat it as
+        # "no interface", exactly as today's behavior. Restored on exit.
+        previous_interface = current_interface.get()
+        current_interface.set(
+            self._run_context.interface if self._run_context is not None else None
+        )
         try:
             started = time.monotonic()
             tool_calls = 0
@@ -607,6 +617,7 @@ class Session:
                 task.add_done_callback(self._hook_tasks.discard)
         finally:
             current_session_id.set(previous_session_id)
+            current_interface.set(previous_interface)
             self._turns_in_flight -= 1
             if self._close_requested and self._turns_in_flight == 0:
                 self._close_log_now()

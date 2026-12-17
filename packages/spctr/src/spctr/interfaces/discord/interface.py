@@ -73,7 +73,28 @@ if TYPE_CHECKING:
   from spctr.agent import Agent
   from spctr.interfaces.discord.session_map import ChannelSession
 
+from spctr.interfaces.interface_tools import register_guidance_section
+
 logger = logging.getLogger(__name__)
+
+# Self-identity guidance section (spctr-38, FR 5): static text owned by
+# this interface, registered into the interface_tools registry. The
+# self_identity resolver renders ONLY this section on discord turns. The
+# ``discord_send_file`` tool (FR 6, next slice) registers beside it and
+# extends this text with the explicit delivery option.
+_DISCORD_GUIDANCE = """\
+## Discord interface
+
+- **File placement is by path in the final reply.** An absolute file path
+  (e.g. an image you just generated) placed in your final reply is
+  auto-attached as a real file by the interface — put the path exactly
+  where the file should appear, unwrapped and unprose'd. A path anywhere
+  else (tool output, an earlier message, wrapped in prose) does nothing.
+- **Reply where the request came from.** Your reply goes to the
+  channel/thread the request came from — do not send replies to other
+  channels or topics."""
+
+register_guidance_section("discord", _DISCORD_GUIDANCE)
 
 
 class DiscordInterface:

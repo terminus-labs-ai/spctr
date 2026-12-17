@@ -137,6 +137,7 @@ from spctr.reminders import (
 )
 from spctr.reminders import tool as reminders_tool
 from spctr.schedules import Schedule, ScheduleEngine
+from spctr.interfaces.interface_tools import register_guidance_section
 from spctr.tools.schedule_tool import (
     ScheduleOrigin,
     ScheduleTurnScope,
@@ -156,6 +157,24 @@ _PROBE_FAILURE_TEXT = (
 
 #: FR 36: how many handled message ids the live-duplicate check remembers.
 _HANDLED_IDS_BOUND = 1000
+
+# Self-identity guidance section (spctr-38, FR 5): static text owned by
+# this interface, registered into the interface_tools registry. The
+# self_identity resolver renders ONLY this section on zulip turns.
+# Deliberately names no file-transport tool: none is registered on zulip
+# yet (the upload tool arrives in a later slice, FR 6), and guidance must
+# never tell the agent about tools it is not offered.
+_ZULIP_GUIDANCE = """\
+## Zulip interface
+
+- **Reply where the request came from.** Your reply goes to the
+  stream/topic the request came from — do not reply in other streams or
+  topics.
+- **State file paths as paths.** There is no file-attachment transport on
+  Zulip: when you produce or reference a file, state its path in the
+  message so the recipient can fetch it."""
+
+register_guidance_section("zulip", _ZULIP_GUIDANCE)
 
 
 def _expand_schedule_topic(topic: str) -> str:
