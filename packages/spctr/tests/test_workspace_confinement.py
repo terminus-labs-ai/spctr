@@ -61,6 +61,26 @@ class TestWorkspaceRootResolution:
         root = resolve_workspace_root()
         assert str(root) == str(workspace.resolve())
 
+    def test_multi_root_anchors_at_first_root(self, tmp_path, monkeypatch):
+        """spc-1200: a colon-separated SR2_WORKSPACE anchors at the first root.
+
+        Regression: the Discord inbox resolver treated the whole
+        colon-separated value as one literal path, so brokkr's
+        ``/workspace:/home/brokkr/.sr2`` made every attachment download
+        try to mkdir a read-only ``/workspace:`` (Errno 30) and fail.
+        """
+        first = tmp_path / "workspace"
+        first.mkdir()
+        second = tmp_path / ".sr2"
+        second.mkdir()
+        monkeypatch.setenv(
+            "SR2_WORKSPACE", f"{first}:{second}"
+        )
+
+        from spctr.workspace import resolve_workspace_root
+        root = resolve_workspace_root()
+        assert root == first.resolve()
+
 
 # ---------------------------------------------------------------------------
 # FileWriteTool workspace floor (FR3)
