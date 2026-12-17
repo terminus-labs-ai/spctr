@@ -909,6 +909,49 @@ async def test_ac13_r7_ledger_driven_forget_and_restore(tmp_path):
         await store.close()
 
 
+def test_ac13_r7_support_empty_views_mapping_is_no_suppression():
+    """AC13-r7 support: an EMPTY ledger projection supplied as ``views={}``
+    behaves exactly like the omitted-``views`` control (sr2-147, finding N3).
+
+    Today ``is_suppressed`` treats ``views={}`` exactly like ``views=None``
+    (empty snapshot, nothing suppressed), but nothing pins that equivalence:
+    the production wiring (sr2-101 service assembly) will pass ``views={}``
+    as a matter of course once the ledger is empty of suppression events, so
+    a future refactor of the snapshot representation that starts denying
+    subject X for an empty mapping would go unnoticed. This row is the
+    negative control: with an empty suppression state, subject X's derived
+    record retrieves AND its raw episode expands.
+    """
+    sources = [
+        entry_for(
+            SUPPRESSED_EPISODE_ID,
+            text="EPISODE-AC13-RAW",
+            scope=ContextScope(
+                owner_id="diego",
+                agent_id=AGENT_CODING_ID,
+                topics=("coding-style",),
+            ),
+        )
+    ]
+
+    # views={} — the empty mapping the production wiring will pass as a
+    # matter of course — must not suppress or deny anything.
+    empty_policy = make_policy(policy_module, views={})
+    assert empty_policy.evaluate(ac13_view(), CONTEXT_CODING).allowed is True
+    assert len(filter_allowed(empty_policy, [ac13_view()], CONTEXT_CODING)) == 1
+    assert entry_ids(expand(empty_policy, ac13_view(), CONTEXT_CODING, sources)) == [
+        SUPPRESSED_EPISODE_ID
+    ]
+
+    # Equivalence with the omitted-views control: the same view under both
+    # policies retrieves, so the empty-mapping state IS the no-suppression
+    # state and cannot silently start denying subject X.
+    omitted = make_policy(policy_module, suppressed_ids=())
+    assert [v.current_record.id for v in filter_allowed(empty_policy, [ac13_view()], CONTEXT_CODING)] == [
+        v.current_record.id for v in filter_allowed(omitted, [ac13_view()], CONTEXT_CODING)
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Mechanism guard for the AC13 rows (asserts nothing about the policy itself)
 # ---------------------------------------------------------------------------
