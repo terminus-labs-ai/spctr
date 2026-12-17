@@ -17,13 +17,16 @@ import asyncio
 import logging
 import sys
 from collections import namedtuple
+from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
 from multidict import CIMultiDict
+from sr2.models import TextBlock  # noqa: F811  (spctr-45 helpers; re-imported below)
 
 from spctr.events import AgentDone, AgentTextDelta, AgentToolResult, AgentToolStart
 from spctr.interfaces.discord.adapter import DiscordBotAdapter
@@ -2584,3 +2587,411 @@ async def test_bare_image_path_missing_file_not_uploaded(tmp_path) -> None:
 
     interface._adapter.send_image.assert_not_awaited()
     assert result == text
+
+
+# ---------------------------------------------------------------------------
+# spctr-45 — post-restart mention gate: archive-based "was active"
+#
+# session-resume FR 6 (Diego amendment 2026-12-13: the answered-turn
+# memory leg is in scope). The gate used to read the in-process
+# SessionMap alone, so after a restart a plain reply in a thread the bot
+# was talking in was dropped silently. It now also accepts a thread
+# whose session_id has archived turns in the provenance store — the same
+# archive SR2 restores the turn's history from — and logs one INFO line
+# per dropped message.
+# ---------------------------------------------------------------------------
+
+#: Distinctive texts the pre-restart turns archive, so a test can pin
+#: them inside a captured LLM request rather than near it.
+_S45_USER_TEXT = "S45PREUSER-canonical-delivery-window"
+_S45_ASSISTANT_TEXT = "S45PREANSWER-nineteen-slips"
+
+
+class _S45FakeLLM:
+    """Records every request and replies with a canned turn (real-stack half)."""
+
+    model = "test-model"
+
+    def __init__(self) -> None:
+        self.requests: list[Any] = []
+        self.prefix = _S45_ASSISTANT_TEXT
+
+    async def stream(self, request):
+        from sr2.protocols.llm import StreamEvent
+
+        self.requests.append(request)
+        yield StreamEvent(type="text", text=f"{self.prefix}-{len(self.requests)}")
+        yield StreamEvent(type="end")
+
+
+class _S45FakeAdapter:
+    """Minimal adapter for the real-stack resume tests (test_resume_discord shape)."""
+
+    def __init__(self) -> None:
+        self.messages: dict[int, str] = {}
+
+    # The gate reads the bot's identity for its mention check; the fake
+    # "channel" is a thread, and the pre-restart turn mentions this id.
+    bot_id = 11111
+    bot_mentions = ["<@11111>"]
+
+    def is_thread_channel(self, channel_obj: Any) -> bool:
+        return True
+
+    def area_channel(self, channel_obj: Any) -> tuple:
+        # These tests do not exercise areas (spc-48): "none".
+        return (None, None)
+
+    async def send_message(self, channel_id: int, content: str):
+        message_id = len(self.messages) + 1
+        self.messages[message_id] = content
+        return SimpleNamespace(id=message_id)
+
+    async def edit_message(self, channel_id: int, message_id: int, content: str) -> None:
+        self.messages[message_id] = content
+
+    @asynccontextmanager
+    async def channel_typing(self, channel_id: int):
+        yield
+
+
+def _s45_message_texts(messages) -> list[str]:
+    return [
+        block.text
+        for message in messages
+        for block in message.content
+        if isinstance(block, TextBlock)
+    ]
+
+
+def _s45_message_texts(messages) -> list[str]:
+    return [
+        block.text
+        for message in messages
+        for block in message.content
+        if isinstance(block, TextBlock)
+    ]
+
+
+async def _s45_start(monkeypatch, provenance_path, mention_only: bool) -> tuple:
+    """A fresh Agent + DiscordInterface over one real SQLite provenance store."""
+    from spctr.agent import Agent
+    from spctr.config import SpctrConfig
+
+    llm = _S45FakeLLM()
+    monkeypatch.setattr("spctr.live_llm.LiteLLMCallable", lambda **kw: llm)
+    config = SpctrConfig(
+        agent={"name": "edi"},
+        models={"default": {"model": "test-model"}},
+        pipeline={
+            "history": {"restore": True},
+            "layers": [
+                {
+                    "name": "conversation",
+                    "target": "messages",
+                    "resolvers": [{"type": "session"}, {"type": "input"}],
+                }
+            ],
+        },
+        memory_store_dsn="",
+        provenance_store_path=str(provenance_path),
+    )
+    agent = Agent(config)
+    await agent.initialize()
+    interface = DiscordInterface(
+        DiscordConfig(mention_only=mention_only, edit_stream_interval=0)
+    )
+    interface._agent = agent
+    interface._adapter = _S45FakeAdapter()
+    return agent, interface, llm
+
+
+def _s45_thread_message(content: str, channel_id: int) -> MagicMock:
+    """A message in a thread channel, carrying no bot mention."""
+    message = _make_mock_message(content=content, channel_id=channel_id)
+    message.channel.mentionable = False
+    return message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mention_only", [True, False], ids=["AC1-r1", "AC1-r2"])
+async def test_restart_archived_thread_answers_plain_reply_with_history(
+    monkeypatch, tmp_path, mention_only
+) -> None:
+    """AC1: a plain reply in a pre-restart thread is answered, with its memory.
+
+    Real stack (Agent + Runtime + SQLite provenance store + fake LLM and
+    transport, the pattern test_resume_discord.py uses): two mentioned
+    turns archive under the thread's session id; a FRESH interface —
+    empty SessionMap, i.e. a restart — then receives an UNMENTIONED
+    message in that same thread. It must be answered, and the LLM
+    request for that answered turn must carry the archived user and
+    assistant texts, which a stubbed history double could not show.
+    """
+    db = tmp_path / "provenance.db"
+    thread_id = 900451
+
+    first_agent, first_interface, first_llm = await _s45_start(
+        monkeypatch, db, mention_only
+    )
+    try:
+        await first_interface._process_message(
+            _s45_thread_message(f"<@11111> {_S45_USER_TEXT}", thread_id)
+        )
+        await first_interface._process_message(
+            _s45_thread_message("how many slips shipped?", thread_id)
+        )
+    finally:
+        await first_agent.aclose()
+
+    assert len(first_llm.requests) == 2, (
+        "both pre-restart turns should have reached the LLM"
+    )
+
+    # Restart: fresh Agent (fresh Runtime, fresh store connection) and a
+    # fresh interface — its SessionMap holds nothing.
+    second_agent, second_interface, second_llm = await _s45_start(
+        monkeypatch, db, mention_only
+    )
+    try:
+        assert second_interface._session_map.active() == []
+        plain = "and the deliveries after that?"
+        await second_interface._process_message(
+            _s45_thread_message(plain, thread_id)
+        )
+    finally:
+        await second_agent.aclose()
+
+    assert second_llm.requests, (
+        "AC1: the unmentioned reply in the archived thread was dropped — "
+        "the mention gate still decides 'was active' from the empty "
+        "in-process SessionMap"
+    )
+    texts = _s45_message_texts(second_llm.requests[-1].messages)
+    assert any(_S45_USER_TEXT in text for text in texts), (
+        f"AC1 memory leg: archived user turn absent from the LLM request: {texts}"
+    )
+    assert any(_S45_ASSISTANT_TEXT in text for text in texts), (
+        f"AC1 memory leg: archived assistant turn absent from the LLM "
+        f"request: {texts}"
+    )
+    # The current input rides last, exactly once (no duplicated turn).
+    assert texts[-1] == plain
+    assert texts.count(plain) == 1
+
+@pytest.mark.asyncio
+async def test_mention_gate_drops_unarchived_thread_with_one_info_line(
+    caplog, tmp_path
+) -> None:
+    """AC1-r3 + AC2-r1: no archive → dropped, and logged once at INFO.
+
+    Fresh interface (empty SessionMap) over an empty store: an
+    unmentioned thread message stays dropped, and the drop is visible —
+    exactly one INFO line naming the channel and the reason, and never
+    the message content.
+    """
+    thread_id = 900452
+    secret_content = "quiet follow-up that must never be logged"
+    interface = DiscordInterface(DiscordConfig(mention_only=True))
+    agent = _make_mock_agent()
+    agent.provenance_store = MagicMock()
+    agent.provenance_store.get_session = AsyncMock(return_value=[])
+
+    with patch("spctr.interfaces.discord.interface.DiscordBotAdapter") as MockAdapter:
+        mock_adapter = _make_mock_adapter(is_thread=True)
+        MockAdapter.return_value = mock_adapter
+        await interface.start(agent)
+
+        with caplog.at_level(logging.INFO, logger="spctr.interfaces.discord.interface"):
+            msg = _make_mock_message(content=secret_content, channel_id=thread_id)
+            await interface._process_message(msg)
+
+        assert not mock_adapter.send_message.called, (
+            "AC1-r3: a thread with no archived turns must still require a mention"
+        )
+        drop_lines = [
+            record
+            for record in caplog.records
+            if record.name == "spctr.interfaces.discord.interface"
+            and "dropping unmentioned message" in record.getMessage()
+        ]
+        assert len(drop_lines) == 1, (
+            f"AC2: expected exactly one INFO drop line, got {[r.getMessage() for r in drop_lines]}"
+        )
+        line = drop_lines[0]
+        assert line.levelno == logging.INFO
+        assert str(thread_id) in line.getMessage(), (
+            f"AC2: drop line must name the channel: {line.getMessage()}"
+        )
+        assert secret_content not in line.getMessage(), (
+            "AC2: the drop line must never carry content"
+        )
+        assert secret_content not in str(caplog.text)
+
+
+@pytest.mark.asyncio
+async def test_mention_gate_accepts_archived_thread_without_drop_line(
+    caplog, tmp_path
+) -> None:
+    """AC2-r2: an accepted archived-thread message emits no drop line."""
+    thread_id = 900453
+    interface = DiscordInterface(DiscordConfig(mention_only=True))
+    agent = _make_mock_agent([AgentTextDelta(text="Archived answer"), AgentDone()])
+    agent.provenance_store = MagicMock()
+    agent.provenance_store.get_session = AsyncMock(
+        return_value=[SimpleNamespace(layer="turn_archive")]
+    )
+
+    with patch("spctr.interfaces.discord.interface.DiscordBotAdapter") as MockAdapter:
+        mock_adapter = _make_mock_adapter(is_thread=True)
+        MockAdapter.return_value = mock_adapter
+        await interface.start(agent)
+
+        with caplog.at_level(logging.INFO, logger="spctr.interfaces.discord.interface"):
+            msg = _make_mock_message(content="plain reply", channel_id=thread_id)
+            await interface._process_message(msg)
+
+        assert mock_adapter.send_message.called, (
+            "AC2-r2: a thread with archived turns must pass the gate"
+        )
+        assert not [
+            record
+            for record in caplog.records
+            if record.name == "spctr.interfaces.discord.interface"
+            and "dropping unmentioned message" in record.getMessage()
+        ], "AC2-r2: an accepted message must emit no drop line"        # And the gate read the archive under the thread's session id.
+        session_id = agent.provenance_store.get_session.await_args.args[0]
+        assert session_id == f"discord-{thread_id}"
+
+
+@pytest.mark.asyncio
+async def test_mention_gate_store_failure_treated_as_not_active(caplog) -> None:
+    """A provenance read that raises leaves the gate closed (and logs once).
+
+    FR 7's restore-failure notices stay SR2's job; the gate itself must
+    not answer on a store it cannot read, and must say nothing about
+    what it tried to read.
+    """
+    thread_id = 900454
+    interface = DiscordInterface(DiscordConfig(mention_only=True))
+    agent = _make_mock_agent()
+    agent.provenance_store = MagicMock()
+    agent.provenance_store.get_session = AsyncMock(side_effect=RuntimeError("db on fire"))
+
+    with patch("spctr.interfaces.discord.interface.DiscordBotAdapter") as MockAdapter:
+        mock_adapter = _make_mock_adapter(is_thread=True)
+        MockAdapter.return_value = mock_adapter
+        await interface.start(agent)
+
+        with caplog.at_level(logging.INFO, logger="spctr.interfaces.discord.interface"):
+            msg = _make_mock_message(content="reply in unreadable archive", channel_id=thread_id)
+            await interface._process_message(msg)
+
+        assert not mock_adapter.send_message.called
+        line = [
+            r.getMessage()
+            for r in caplog.records
+            if "dropping unmentioned message" in r.getMessage()
+        ]
+        assert len(line) == 1
+        assert "db on fire" not in str(caplog.text), (
+            "the failure detail must not reach the drop line"
+        )
+
+
+@pytest.mark.asyncio
+async def test_plain_reply_in_archived_thread_is_answered_with_no_drop_line(
+    caplog,
+) -> None:
+    """AC2-r2 on the gate path: an accepted archived-thread turn logs nothing.
+
+    The pairing of the drop-line test: same mention_only gate, same
+    unmentioned thread message, archived turn present — the message is
+    answered and no drop line appears for it.
+    """
+    thread_id = 900457
+    interface = DiscordInterface(DiscordConfig(mention_only=True))
+    agent = _make_mock_agent([AgentTextDelta(text="Context-aware answer"), AgentDone()])
+    agent.provenance_store = MagicMock()
+    agent.provenance_store.get_session = AsyncMock(
+        return_value=[SimpleNamespace(layer="turn_archive")]
+    )
+
+    with patch("spctr.interfaces.discord.interface.DiscordBotAdapter") as MockAdapter:
+        mock_adapter = _make_mock_adapter(is_thread=True)
+        MockAdapter.return_value = mock_adapter
+        await interface.start(agent)
+
+        with caplog.at_level(logging.INFO, logger="spctr.interfaces.discord.interface"):
+            await interface._process_message(
+                _make_mock_message(content="plain follow-up", channel_id=thread_id)
+            )
+
+        assert mock_adapter.send_message.called, (
+            "AC1: the plain reply in the archived thread must be answered"
+        )
+        assert not [
+            record
+            for record in caplog.records
+            if record.name == "spctr.interfaces.discord.interface"
+            and "dropping unmentioned message" in record.getMessage()
+        ], "AC2-r2: the accepted message must produce no drop line"
+
+
+@pytest.mark.asyncio
+async def test_was_active_positive_lookup_reads_the_store_once() -> None:
+    """A was-active thread costs one store read for the process lifetime."""
+    thread_id = 900455
+    interface = DiscordInterface(DiscordConfig(mention_only=True))
+    agent = _make_mock_agent([AgentTextDelta(text="OK"), AgentDone()])
+    agent.provenance_store = MagicMock()
+    agent.provenance_store.get_session = AsyncMock(
+        return_value=[SimpleNamespace(layer="turn_archive")]
+    )
+
+    with patch("spctr.interfaces.discord.interface.DiscordBotAdapter") as MockAdapter:
+        mock_adapter = _make_mock_adapter(is_thread=True)
+        MockAdapter.return_value = mock_adapter
+        await interface.start(agent)
+
+        msg = _make_mock_message(content="first plain reply", channel_id=thread_id)
+        await interface._process_message(msg)
+        msg = _make_mock_message(content="second plain reply", channel_id=thread_id)
+        await interface._process_message(msg)
+
+        assert agent.provenance_store.get_session.await_count == 1
+        assert mock_adapter.send_message.call_count >= 2
+
+
+@pytest.mark.asyncio
+async def test_was_active_ignores_non_archive_layers_and_no_store() -> None:
+    """Other layers are not 'was active', and neither is an unreadable store.
+
+    An empty store is the normal case for a never-used thread: a session
+    entry alone (or no store at all) must not open the gate.
+    """
+    thread_id = 900456
+    interface = DiscordInterface(DiscordConfig(mention_only=True))
+    agent = _make_mock_agent()
+    agent.provenance_store = MagicMock()
+    agent.provenance_store.get_session = AsyncMock(
+        return_value=[SimpleNamespace(layer="session")]
+    )
+
+    with patch("spctr.interfaces.discord.interface.DiscordBotAdapter") as MockAdapter:
+        mock_adapter = _make_mock_adapter(is_thread=True)
+        MockAdapter.return_value = mock_adapter
+        await interface.start(agent)
+
+        await interface._process_message(
+            _make_mock_message(content="no archive here", channel_id=thread_id)
+        )
+        assert not mock_adapter.send_message.called
+
+        # No store at all (provenance disabled / agent not initialized).
+        agent.provenance_store = None
+        await interface._process_message(
+            _make_mock_message(content="still nothing", channel_id=thread_id)
+        )
+        assert not mock_adapter.send_message.called
+        await interface.stop()

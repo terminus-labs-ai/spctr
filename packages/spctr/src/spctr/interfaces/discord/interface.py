@@ -142,6 +142,15 @@ class DiscordInterface:
     # In-flight agent runs, keyed by channel, so /stop can cancel the
     # current turn. Set while a run is active, removed when it settles.
     self._active_runs: dict[int, asyncio.Task[None]] = {}
+    # spctr-45: threads whose session_id has archived turns in the
+    # provenance store — the post-restart half of "this thread was
+    # already talking" (session-resume FR 6). The in-process SessionMap
+    # is empty after a restart, so a plain reply in a pre-existing
+    # thread would fail the mention gate. Consulted only when
+    # ``mention_only`` is on and the map has no session for the thread;
+    # a negative lookup is retried per message (an archive appearing
+    # later counts), so one store read per was-active thread at most.
+    self._archived_threads: set[int] = set()
     # Reminders (spc-141, FR6/FR22): the delivery loop this interface owns
     # and the reload stamp it started under (see _sync_reminders).
     self._reminders_loop: Any = None
@@ -724,15 +733,29 @@ class DiscordInterface:
     # Skip mention check if we're inside a thread where the agent
     # already has an active session — the conversation was started by
     # a mention (or mention_only was off), no need to mention again.
-    in_active_thread = (
-      self._adapter
-      and self._adapter.is_thread_channel(channel_obj)
+    # spctr-45: after a restart the SessionMap is empty, so the map
+    # alone says nothing about threads that were talking before it. When
+    # the map has no session here and only mention_only still needs a
+    # mention, fall through to the archive the same turn's memory is
+    # restored from: a thread whose session_id has archived turns was
+    # active, so its plain replies keep landing with their history.
+    in_active_thread = bool(
+      self._adapter.is_thread_channel(channel_obj)
       and channel_id in self._session_map.active()
     )
+    if not in_active_thread and self.config.mention_only:
+      in_active_thread = await self._thread_was_active(channel_id)
 
     if not should_respond(
       content, self.config.mention_only and not in_active_thread, bot_id, bot_mentions
     ):
+      # AC2: the drop is logged once, at INFO — channel ID and reason,
+      # never the message content.
+      logger.info(
+        "discord: dropping unmentioned message in channel %s"
+        " (mention_only, no active session)",
+        channel_id,
+      )
       return
 
     self._stamp_area(channel_obj)
@@ -1634,6 +1657,47 @@ class DiscordInterface:
       # Render combined progress (tool lines + this text) through the
       # single tracked future.
       self._render_progress(channel_id, message_id)
+
+  async def _thread_was_active(self, channel_id: int) -> bool:
+    """True when this channel's session_id has archived turns (spctr-45).
+
+    The mention gate's post-restart half of "active thread": the source
+    of "was active" is the provenance archive (spc-1026), the same store
+    the restored memory comes from, so a thread the bot was talking in
+    before a restart keeps accepting plain replies under
+    ``mention_only: true``. True for a session whose every archived turn
+    was rewound — the archive still says the thread was talking, while
+    the reconstructed history is independently empty (spec AC7-c2).
+
+    A store read raising, or no store at all, is treated as not-was-
+    active: the message is dropped and logged (FR 7's restore-failure
+    notices stay SR2's job). Positive answers are remembered for the
+    process lifetime so a thread costs at most one store read; negative
+    ones are not, so a thread that becomes archived mid-process counts.
+    """
+    if channel_id in self._archived_threads:
+      return True
+    store = getattr(self._agent, "provenance_store", None)
+    if store is None:
+      return False
+    from sr2.pipeline.provenance import TURN_ARCHIVE_LAYER
+
+    from spctr.interfaces.discord.session_map import ChannelSession
+
+    session_id = ChannelSession.session_id_for(channel_id)
+    try:
+      entries = await store.get_session(session_id, layer=TURN_ARCHIVE_LAYER)
+    except Exception:
+      logger.debug(
+        "discord: provenance read for channel %s failed;"
+        " treating the thread as not previously active",
+        channel_id,
+      )
+      return False
+    if any(entry.layer == TURN_ARCHIVE_LAYER for entry in entries):
+      self._archived_threads.add(channel_id)
+      return True
+    return False
 
   def _channel_session(self, channel_id: int) -> ChannelSession:
     """The channel's ChannelSession, its spctr Session created lazily.

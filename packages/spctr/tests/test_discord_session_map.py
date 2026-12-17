@@ -6,6 +6,13 @@ Covers:
 3.  reset() — clears history without removing the session
 4.  active() — lists active channel IDs
 5.  clear() — removes all sessions
+
+spctr-45 pins (3) and (4) from the restarted-process side: ``active()``
+is the in-process view and stays that way, so a fresh map says nothing
+about threads that were talking before a restart. The archive-based
+"was active" signal beside it lives in
+``interface.py::DiscordInterface._thread_was_active`` and is proven in
+``test_discord_interface.py``.
 """
 from __future__ import annotations
 
@@ -95,3 +102,36 @@ class TestSessionMap:
         s2.session = object()
         assert s1.session is not s2.session
         assert s1.session_id != s2.session_id
+
+
+class TestPostRestartActiveness:
+    """spctr-45: what a restarted process can tell from the map alone.
+
+    The mention gate decides "this thread was already talking" from the
+    in-process map, which a restart empties. These pin that the map is
+    exactly that in-process view — the archive-based half of the gate
+    (``DiscordInterface._thread_was_active``) is what a fresh map must
+    NOT pretend to know, and is proven against the real archive in
+    ``test_discord_interface.py``.
+    """
+
+    def test_restarted_map_reports_no_active_channel(self) -> None:
+        """A map built after a restart lists no channel as active."""
+        before = SessionMap()
+        before.get_or_create(4242)
+        # Restart: a fresh map, as the new DiscordInterface builds it.
+        after = SessionMap()
+        assert after.active() == []
+        assert 4242 not in after.active()
+
+    def test_archived_session_id_is_derivable_without_a_map_entry(self) -> None:
+        """The gate can name a thread's archive key before any map entry.
+
+        ``session_id_for`` is pure over the channel ID, so the
+        archive-based gate reads the same key SR2 restores history for
+        (``discord-<channel_id>``) without creating a ChannelSession.
+        """
+        channel_id = 4242
+        assert ChannelSession.session_id_for(channel_id) == f"discord-{channel_id}"
+        sm = SessionMap()
+        assert sm.active() == []
