@@ -466,6 +466,13 @@ class _TurnArchivist:
         """(turn_seq, seq) of the most recently archived entry, or None."""
         self.on_write: Callable[[str], None] | None = None
         """Optional hook invoked with each stored entry's id."""
+        self.detach_hook: Callable[[Any], None] | None = None
+        """Optional SR2 hook that detaches anything sharing this block.
+
+        Called with each block just before it is stamped with its archive
+        position, so a holder that would persist the block can swap in a copy
+        and keep resolver bookkeeping out of the stored payload.
+        """
 
     async def archive(
         self,
@@ -544,7 +551,21 @@ class _TurnArchivist:
             if isinstance(content, Message)
             else [content]
         )
+        # FR 7: stamp the caller's blocks with their exact archive position.
+        # Live history shares these objects, so a later summarize can map each
+        # message to its position without a rebuild.
+        #
+        # First hand every holder that would persist the block a detached copy
+        # (sr2-196): a pipeline layer keeps the caller's object as the payload
+        # of the entry it buffers (``Layer._synthesize_entries``,
+        # ``content=item``) and the session resolver's Message holds that same
+        # object, so an in-place stamp reaches a persisted entry — resolver
+        # bookkeeping, never payload. Replacing the holders before the stamp is
+        # what closes the window in which the shared object would otherwise be
+        # written with the key on it.
         for block in blocks:
+            if self.detach_hook is not None:
+                self.detach_hook(block)
             block.meta["history_pos"] = list(self.last_position)
         if self.on_write is not None:
             self.on_write(entry.id)
@@ -685,6 +706,9 @@ class SR2:
         self._conversation_fallback: list[Message] = []
         """conversation() when no session resolver is configured."""
         self._turn_archivist.on_write = self._note_own_write
+        # sr2-196: lets the archivist move every persisting holder onto a copy
+        # of a block before it is stamped.
+        self._turn_archivist.detach_hook = self._detach_persisted_payload
 
         # FR5: Build the degradation ladder from config (or None if absent)
         ladder = None
@@ -795,13 +819,113 @@ class SR2:
         stamping it here gives live history the same ``history_pos``
         metadata a rebuilt history carries (FR 7). Tool blocks take their
         positions from their own archive writes.
+
+        (sr2-196): a pipeline layer keeps the caller's object as the payload
+        of the entry it buffers, so the stamp must not reach it.
         """
         pos = self._turn_archivist.last_position
         if pos is None:
             return
         for block in content or []:
             if isinstance(block, TextBlock):
+                self._detach_persisted_payload(block)
                 block.meta["history_pos"] = list(pos)
+
+    def _detach_persisted_payload(self, block) -> None:
+        """Move every persisting holder off *block* before it is stamped.
+
+        Called directly before *block* receives its ``history_pos`` stamp. A
+        pipeline layer keeps the caller's object as the payload of the entry
+        it buffers (``Layer._synthesize_entries``, ``content=item``) and the
+        in-memory store keeps written entries reachable by reference, so an
+        in-place stamp would otherwise reach a persisted payload — resolver
+        bookkeeping must never enter the payload. Every persisting holder
+        swaps in a deep copy for the slot holding *block*; the live
+        conversation lists keep the original, so a later summarize still maps
+        messages to their archive positions (FR 7).
+        """
+        for entry in self._persisting_entries():
+            if self._payload_shares(entry.content, block):
+                object.__setattr__(
+                    entry, "content", entry.content.model_copy(deep=True)
+                )
+        for layer in self._engine.layers:
+            items = getattr(layer, "_content", None)
+            if not isinstance(items, list):
+                continue
+            for index, item in enumerate(items):
+                if item is block or self._payload_shares(item, block):
+                    items[index] = item.model_copy(deep=True)
+
+    def _purge_history_pos_from_persisted(self) -> None:
+        """Backstop for stamps that outran the detach (sr2-196).
+
+        A layer fire can synthesize an entry from live objects that were
+        stamped before this pass ran. Once a turn's fires have completed,
+        hand every persisting holder whose payload carries ``history_pos`` a
+        copy with the key dropped: the store only ever exposes clean
+        payloads, while the live conversation keeps its positions (FR 7).
+        """
+        for entry in self._persisting_entries():
+            if self._payload_stamped(entry.content):
+                object.__setattr__(
+                    entry, "content", self._stripped_payload(entry.content)
+                )
+
+    def _persisting_entries(self) -> list:
+        """Entries this instance persists or has persisted, still mutable.
+
+        The layers' buffered writes plus — for the in-memory store, which
+        keeps the entry objects themselves — the entries it holds for this
+        session. Other stores serialize at write time and hold nothing
+        mutable; their writes carry whatever the payload held when they
+        serialized, which the detach above keeps clean.
+        """
+        entries: list = []
+        for layer in self._engine.layers:
+            entries.extend(getattr(layer, "_pending_writes", ()))
+        held = getattr(self.provenance_store, "_store", None)
+        if isinstance(held, dict):
+            entries.extend(
+                entry
+                for entry in held.values()
+                if isinstance(entry, Entry)
+                and entry.session_id == self.session_id
+            )
+        return entries
+
+    @staticmethod
+    def _payload_blocks(content) -> list:
+        """The block items carried by an entry payload, in any payload shape."""
+        if isinstance(content, Message):
+            return list(content.content)
+        if isinstance(content, list):
+            return list(content)
+        return [content]
+
+    @classmethod
+    def _payload_shares(cls, content, block) -> bool:
+        return any(item is block for item in cls._payload_blocks(content))
+
+    @classmethod
+    def _payload_stamped(cls, content) -> bool:
+        return any(
+            "history_pos" in getattr(block, "meta", {})
+            for block in cls._payload_blocks(content)
+        )
+
+    @classmethod
+    def _stripped_payload(cls, content):
+        payload = (
+            [b.model_copy(deep=True) for b in content]
+            if isinstance(content, list)
+            else content.model_copy(deep=True)
+        )
+        for block in cls._payload_blocks(payload):
+            meta = getattr(block, "meta", None)
+            if meta is not None and "history_pos" in meta:
+                meta.pop("history_pos")
+        return payload
 
     def _stamp_block(self, block: Any, origin: str | None = None) -> None:
         """Stamp ``meta["frame"]`` on *block* when an active-frame provider is set.
@@ -1202,7 +1326,9 @@ class SR2:
         rendered, interrupted, checkpoint_id = self._render_conversation(entries, archive)
         self._continue_from(archive)
         self._engine.seed(rendered)
-        self._conversation_fallback = [m.model_copy() for m in rendered]
+        self._conversation_fallback = [
+            m.model_copy(deep=True) for m in rendered
+        ]
 
         self._interrupted = interrupted
         self._load_records.append(
@@ -1355,10 +1481,15 @@ class SR2:
                 return
             self._loaded_head = entry.id
             summary.meta.update(checkpoint_id=entry.id, history_pos=list(pos))
+            # sr2-196: the stamped summary may already ride in a persisted
+            # summarization payload — strip it out of persisting holders.
+            self._purge_history_pos_from_persisted()
             messages = [m for m in new_content if isinstance(m, Message)]
             for resolver in resolvers:
                 resolver.seed(messages)
-            self._conversation_fallback = [m.model_copy() for m in messages]
+            self._conversation_fallback = [
+                m.model_copy(deep=True) for m in messages
+            ]
 
         return _sink
 
@@ -2496,6 +2627,9 @@ class SR2:
         # assistant_response subscribers: SessionResolver, MemoryExtractionTransformer),
         # compile, and return PipelineResult.
         await self._engine.end_turn()
+        # sr2-196: every fire of this turn has written what it will write;
+        # sweep any resolver bookkeeping a late-synthesized payload captured.
+        self._purge_history_pos_from_persisted()
 
         # FR4+FR5+FR6: Schedule post_process as a deferred task. The client
         # is freed immediately; the next turn() will await this task before

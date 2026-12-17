@@ -47,6 +47,7 @@ from sr2.orchestrator import (
     SESSION_REWIND_LAYER,
 )
 from sr2.pipeline.provenance import (
+    TURN_ARCHIVE_LAYER,
     Entry,
     EntryOrigin,
     InMemoryProvenanceStore,
@@ -1154,6 +1155,284 @@ async def test_ac9_further_checkpoint_wins_and_rewound_one_is_skipped():
     assert "CP cp-late" not in flat
     assert "CP cp-first-alphabetically" not in flat
     await sr2b.aclose()
+
+
+# ---------------------------------------------------------------------------
+# sr2-196 — resolver bookkeeping never edits a stored entry nor leaks into a
+# persisted layer payload (charter: the provenance store is append-only)
+# ---------------------------------------------------------------------------
+
+
+def _stored_history_pos_hits(entries) -> list[tuple[str, str]]:
+    """(entry_id, layer) for every stored entry whose payload carries
+    ``history_pos`` in a block's meta. The expected outcome of AC1/AC2 is
+    that this list stays empty."""
+    hits: list[tuple[str, str]] = []
+    for entry in entries:
+        payload = entry.content
+        blocks = (
+            payload.content
+            if isinstance(payload, Message)
+            else [payload]
+        )
+        if any("history_pos" in getattr(block, "meta", {}) for block in blocks):
+            hits.append((entry.id, entry.layer))
+    return hits
+
+
+async def test_sr2_196_ac1_r1_rebuild_leaves_stored_entries_byte_identical():
+    """AC1-r1: one text turn, snapshot, ``SR2.load()``, snapshot again —
+    equal entry-for-entry by id, and no stored block meta carries
+    ``history_pos``."""
+    store = InMemoryProvenanceStore()
+    sr2 = _make_sr2(MockLLM(), store=store)
+    try:
+        await _run_turn(sr2, "pin me")
+        before = {e.id: deepcopy(e) for e in await store.get_session("s")}
+        assert before, "the turn must have archived something"
+
+        assert await sr2.load() == LoadResult(2, interrupted=False, failed=False)
+
+        after = {e.id: e for e in await store.get_session("s")}
+        assert set(after) == set(before), "rebuild must append nothing"
+        for eid, old in before.items():
+            assert after[eid] == old, (
+                f"stored entry {eid} was edited by the rebuild resolver")
+        assert _stored_history_pos_hits(await store.get_session("s")) == []
+    finally:
+        await sr2.aclose()
+
+
+async def test_sr2_196_ac1_r2_bare_tool_block_entries_gain_no_history_pos():
+    """AC1-r2: a tool-loop turn archives bare ToolUseBlock/ToolResultBlock
+    entries; a rebuild leaves them byte-identical and unstamped."""
+    store = InMemoryProvenanceStore()
+    llm = _tool_turn_llm()
+    sr2 = _make_sr2(llm, store=store, tool_executor=stub_executor)
+    try:
+        await _run_turn(sr2, "look up alpha and beta")
+        bare = [
+            e for e in await store.get_session("s")
+            if isinstance(e.content, (ToolUseBlock, ToolResultBlock))
+        ]
+        assert [type(e.content).__name__ for e in bare] == [
+            "ToolUseBlock", "ToolUseBlock", "ToolResultBlock", "ToolResultBlock"
+        ], "the tool loop must archive bare tool blocks"
+        before = {e.id: deepcopy(e) for e in await store.get_session("s")}
+
+        # 4 rendered messages: the 6 bare entries regroup as
+        # user input, assistant(tool_use x2), user(tool_result x2), final text.
+        assert await sr2.load() == LoadResult(4, interrupted=False, failed=False)
+
+        after = {e.id: e for e in await store.get_session("s")}
+        assert set(after) == set(before)
+        for eid, old in before.items():
+            assert after[eid] == old, (
+                f"bare tool-block entry {eid} was edited by the rebuild")
+        assert _stored_history_pos_hits(await store.get_session("s")) == []
+    finally:
+        await sr2.aclose()
+
+
+async def test_sr2_196_ac1_r3_head_changed_rebuild_writes_nothing_to_store():
+    """AC1-r3: another instance appends, so the next turn rebuilds from a
+    changed head; the rebuild leaves every stored entry unchanged."""
+    store = InMemoryProvenanceStore()
+    llm_a = MockLLM()
+    a = _make_sr2(llm_a, store=store, agent_name="miranda")
+    await _run_turn(a, "a-one")
+
+    b = _make_sr2(MockLLM(), store=store, agent_name="miranda")
+    await _run_turn(b, "b-one")
+    await b.aclose()
+
+    before = {e.id: deepcopy(e) for e in await store.get_session("s")}
+    await _run_turn(a, "a-two")
+
+    # The AC3 shape really did run: B's turn reached A's request via rebuild.
+    final_text = " ".join(
+        getattr(block, "text", "")
+        for message in llm_a.stream_calls[-1].messages
+        for block in message.content
+    )
+    assert final_text == "a-one Hello world b-one Hello world a-two"
+
+    after = {e.id: e for e in await store.get_session("s")}
+    # B's appended entries are the only difference; nothing pre-existing moved.
+    for eid, old in before.items():
+        assert eid in after, f"entry {eid} vanished across the rebuild"
+        assert after[eid] == old, (
+            f"entry {eid} was edited by the head-changed rebuild")
+    assert _stored_history_pos_hits(
+        [e for e in after.values() if e.id in before]
+    ) == []
+    await a.aclose()
+
+
+async def test_sr2_196_ac1_r4_interrupted_render_touches_no_stored_entry():
+    """AC1-r4: rebuilding a dangling tool_use turn adds the interrupted
+    marker to history only — no stored entry gains ``history_pos`` and the
+    entry count is unchanged."""
+    store = InMemoryProvenanceStore()
+    await store.write(
+        Entry(
+            id="u1",
+            content=Message(role="user", content=[TextBlock(text="crash turn input")]),
+            sources=(),
+            origin=EntryOrigin(kind="resolver", name="turn_archivist"),
+            layer="turn_archive",
+            session_id="s",
+            created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            meta={"turn_seq": 0, "seq": 0, "role": "user"},
+        )
+    )
+    await store.write(
+        Entry(
+            id="dangling",
+            content=ToolUseBlock(id="tx9", name="probe", input={}),
+            sources=("u1",),
+            origin=EntryOrigin(kind="transformer", name="turn_archivist"),
+            layer="turn_archive",
+            session_id="s",
+            created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            meta={"turn_seq": 0, "seq": 1, "role": "assistant"},
+        )
+    )
+    before = {e.id: deepcopy(e) for e in await store.get_session("s")}
+
+    sr2 = _make_sr2(MockLLM(), store=store)
+    try:
+        result = await sr2.load()
+        assert result.interrupted is True, "fixture must still be the dangling case"
+
+        after = {e.id: e for e in await store.get_session("s")}
+        assert set(after) == set(before), "the interrupted close writes nothing"
+        for eid, old in before.items():
+            assert after[eid] == old, (
+                f"interrupted-marker render edited stored entry {eid}")
+        assert _stored_history_pos_hits(await store.get_session("s")) == []
+    finally:
+        await sr2.aclose()
+
+
+async def test_sr2_196_ac2_r1_no_history_pos_outside_the_checkpoint_layer():
+    """AC2-r1: a live turn fires the summarizer (checkpoint appended), then
+    a fresh instance rebuilds — no persisted entry outside
+    ``conversation_checkpoint`` carries ``history_pos``, and the
+    checkpoint's own meta keys are unchanged.
+
+    The frame provider is what gives the pipeline layers' entries this session
+    id (``Engine.set_session_frame``); without one they land under "default"
+    and this bead's session-scoped read could not see them at all.
+    """
+    def frame(_origin: str) -> str:
+        return "s"
+
+    store = InMemoryProvenanceStore()
+    live = _make_sr2(
+        _RecordingSummaryLLM("a" * 180, "tail"),
+        store=store,
+        agent_name="miranda",
+        config=_pressure_config(),
+        active_frame_provider=frame,
+    )
+    await _run_turn(live, "prompt")
+    await _run_turn(live, "b" * 60)
+    checkpoints = await store.get_session("s", layer=CONVERSATION_CHECKPOINT_LAYER)
+    assert len(checkpoints) == 1, "the summarizer must have appended a checkpoint"
+    # The frame really is active: the session/input layers wrote into "s".
+    pipeline_layers = {
+        e.layer for e in await store.get_session("s")
+        if e.layer not in (TURN_ARCHIVE_LAYER, CONVERSATION_CHECKPOINT_LAYER)
+    }
+    assert {"session", "input"} <= pipeline_layers, (
+        f"the session/input layers must persist into this session: "
+        f"{sorted(pipeline_layers)}")
+    await live.aclose()
+
+    fresh = _make_sr2(MockLLM(), store=store, agent_name="miranda",
+                      config=_pressure_config(), active_frame_provider=frame)
+    try:
+        await fresh.load()
+        offenders = _stored_history_pos_hits(await store.get_session("s"))
+        assert offenders == [], (
+            f"resolver bookkeeping leaked into persisted payloads: {offenders}")
+        for cp in await store.get_session("s",
+                                          layer=CONVERSATION_CHECKPOINT_LAYER):
+            assert cp.content.meta == {}, (
+                "rendering must not stamp the stored checkpoint block")
+            assert set(cp.meta) == {
+                "covers_through", "prompt_position", "based_on", "author",
+            }, f"checkpoint meta keys changed: {cp.meta!r}"
+    finally:
+        await fresh.aclose()
+
+
+async def test_sr2_196_ac2_r2_post_checkpoint_turn_writes_clean_entries():
+    """AC2-r2: after the checkpoint, a further turn re-synthesizes session
+    entries from live blocks; those freshly written entries carry no
+    ``history_pos`` either."""
+    def frame(_origin: str) -> str:
+        return "s"
+
+    store = InMemoryProvenanceStore()
+    live = _make_sr2(
+        _RecordingSummaryLLM("a" * 180, "tail", "c" * 144, "reply"),
+        store=store,
+        agent_name="miranda",
+        config=_pressure_config(),
+        active_frame_provider=frame,
+    )
+    try:
+        await _run_turn(live, "prompt")
+        await _run_turn(live, "b" * 60)
+        checkpoint_ids = {
+            e.id for e in await store.get_session("s",
+                                                  layer=CONVERSATION_CHECKPOINT_LAYER)
+        }
+        assert checkpoint_ids, "the summarizer must have appended a checkpoint"
+
+        await _run_turn(live, "c" * 144)
+
+        written_after = [
+            e for e in await store.get_session("s") if e.id not in checkpoint_ids
+        ]
+        session_written = [
+            e for e in written_after
+            if e.layer in ("session", "input", "summarization")
+        ]
+        assert session_written, (
+            "the post-checkpoint turn must write session-layer entries")
+        offenders = _stored_history_pos_hits(written_after)
+        assert offenders == [], (
+            f"live stamped blocks leaked into the session-layer payload: {offenders}")
+    finally:
+        await live.aclose()
+
+
+async def test_sr2_196_ac2_r3_tool_loop_persists_no_history_pos():
+    """AC2-r3: a tool-loop turn archives bare tool blocks and re-synthesizes
+    session entries from the live stamped blocks; no persisted entry carries
+    ``history_pos`` while the live conversation still does."""
+    def frame(_origin: str) -> str:
+        return "s"
+
+    store = InMemoryProvenanceStore()
+    sr2 = _make_sr2(_tool_turn_llm(), store=store, tool_executor=stub_executor,
+                    active_frame_provider=frame)
+    try:
+        await _run_turn(sr2, "look up alpha and beta")
+        offenders = _stored_history_pos_hits(await store.get_session("s"))
+        assert offenders == [], (
+            f"resolver bookkeeping leaked into persisted payloads: {offenders}")
+        # Not vacuous: the live view still carries the positions a later
+        # summarize reads back (FR 7).
+        assert any(
+            "history_pos" in block.meta
+            for message in sr2.conversation() for block in message.content
+        ), "the live conversation must still carry history_pos"
+    finally:
+        await sr2.aclose()
 
 
 async def test_ac9_second_checkpoint_after_restart_uses_actual_parent():
