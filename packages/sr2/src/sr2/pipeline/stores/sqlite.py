@@ -29,6 +29,7 @@ from sr2.pipeline.provenance import (
     Entry,
     EntryOrigin,
     SessionSummary,
+    _remapped_copies,
 )
 
 # ---------------------------------------------------------------------------
@@ -534,6 +535,21 @@ class SQLiteProvenanceStore:
         )
         row = await cursor.fetchone()
         return row[0] if row is not None else None
+
+    async def copy_session(self, from_id: str, to_id: str) -> int:
+        """Copy every entry of ``from_id`` under ``to_id`` (FR 19).
+
+        Idempotent: a destination session that already holds entries
+        receives nothing. Fresh ids are minted for the copies and
+        sources are remapped onto them; references outside the copied
+        set keep their original ids.
+        """
+        entries = await self.get_session(from_id)
+        if not entries or await self.get_session(to_id):
+            return 0
+        copies = _remapped_copies(entries, to_id)
+        await self.write_batch(copies)
+        return len(copies)
 
     async def conversation_index(self, session_id: str) -> list[ConversationIndexEntry]:
         """Recover ordering without decoding payloads or following source links."""

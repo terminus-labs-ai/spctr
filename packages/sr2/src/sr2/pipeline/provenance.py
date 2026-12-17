@@ -19,6 +19,8 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from ulid import ULID
+
 from sr2.models import ContentBlock, Message
 
 
@@ -137,9 +139,43 @@ class ProvenanceStore(Protocol):
     async def conversation_head(self, session_id: str) -> str | None: ...
     """Id of the newest entry in the session's conversation layers
     (turn_archive, conversation_checkpoint, session_rewind), or None."""
+    async def copy_session(self, from_id: str, to_id: str) -> int: ...
+    """Copy every entry of one session to another id, in append order.
+    Idempotent: copies nothing when the destination already has entries."""
     async def conversation_index(self, session_id: str) -> list[ConversationIndexEntry]:
         """Read conversation metadata in append order for failed-load recovery."""
         ...
+
+
+def _remapped_copies(entries: list[Entry], to_id: str) -> list[Entry]:
+    """Deep-copy entries under a new session id with fresh ids and remapped sources."""
+    id_map: dict[str, str] = {entry.id: str(ULID()) for entry in entries}
+    copies: list[Entry] = []
+    for entry in entries:
+        copies.append(
+            Entry(
+                id=id_map[entry.id],
+                content=entry.content,
+                sources=tuple(id_map.get(source, source) for source in entry.sources),
+                origin=entry.origin,
+                layer=entry.layer,
+                session_id=to_id,
+                created_at=entry.created_at,
+                reason=entry.reason,
+                authority=entry.authority,
+                lifecycle=entry.lifecycle,
+                scope=ContextScope(
+                    owner_id=to_id,
+                    agent_id=entry.scope.agent_id,
+                    projects=entry.scope.projects,
+                    frame_id=entry.scope.frame_id,
+                    topics=entry.scope.topics,
+                    sensitivity=entry.scope.sensitivity,
+                ),
+                meta=dict(entry.meta),
+            )
+        )
+    return copies
 
 
 class InMemoryProvenanceStore:
@@ -278,6 +314,20 @@ class InMemoryProvenanceStore:
             if entry.session_id == session_id and entry.layer in CONVERSATION_LAYERS:
                 return entry.id
         return None
+
+    async def copy_session(self, from_id: str, to_id: str) -> int:
+        """Copy every entry of ``from_id`` under ``to_id`` (FR 19).
+
+        Idempotent: a destination session that already holds entries
+        receives nothing. Sources are remapped onto the copies' fresh
+        ids; references outside the copied set keep their original ids.
+        """
+        entries = await self.get_session(from_id)
+        if not entries or await self.get_session(to_id):
+            return 0
+        copies = _remapped_copies(entries, to_id)
+        await self.write_batch(copies)
+        return len(copies)
 
     async def conversation_index(self, session_id: str) -> list[ConversationIndexEntry]:
         return [
