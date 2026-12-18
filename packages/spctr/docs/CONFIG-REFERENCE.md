@@ -44,6 +44,51 @@ SR2 restores the conversation for each session ID from the provenance store, inc
 
 Zulip restores each topic under the original per-agent ID. When that ID has no archive entries, it imports the platform backlog. The REPL and TUI `/load` commands import a transcript into a fresh conversation through `SR2.import_history`. REPL takeover switches to an existing session ID.
 
+### Resuming a Zulip topic from the REPL
+
+A Zulip topic is archived under a session key of the form
+`zulip:<agent_name>:<origin>#<channel_id>#<escaped_topic>`, where the topic is
+URL-escaped. The REPL can take over such a topic and keep the conversation
+alive from the terminal. This section documents operation only: no commands,
+keys, or `/resume` behavior change.
+
+**Two store-access routes, each named for what it costs.**
+
+- *Recommended — zero host change:* run the REPL as the bot's Unix user on the
+  bot's host, e.g. `sudo -u miranda spctr --agent miranda`. The default
+  provenance store path is `~/.spctr/provenance.db`, resolved from the running
+  user's home, and the agent config resolves to the bot's own
+  `~/.sr2/agents/<name>.yaml`, so the bot's store and the bot's agent identity
+  both come for free.
+- *Alternative — point your own config's `provenance_store_path` at the bot's
+  absolute DB path.* This needs cross-user read **and** write permission on the
+  bot's file and directory: a host change (Always ask). The store path is
+  config-resolved only — unlike `SPCTR_MEMORY_DSN`, there is no environment
+  override for it — and `""` disables persistence entirely.
+
+**Same-agent rule.** Zulip conversation keys embed the agent name, and SR2 tags
+each new entry with `meta["author"] = <agent name>`. Run the REPL with the same
+agent config as the bot so authorship stays consistent; route (a) gives this for
+free.
+
+**Sequential-use rule.** The shipped concurrency contract allows one active
+writer per conversation (the sr2-owns-history spec's Concurrency NFR: routing
+gives each conversation one active agent at a time). Simultaneous turns from
+both sides would race on turn-sequence minting and are unsupported. The safe
+pattern: take over in the REPL, talk, then hand back — the bot checks the
+archive head before every turn and rebuilds when the head has moved, so the
+REPL's turns appear in the bot's next reply (spec AC 3).
+
+**Usage.** A bare `/resume` lists archived session keys — raw `zulip:` strings,
+paged with `/resume more` / `/resume back`. `/resume <idx>` selects from the
+latest listing; `/resume <exact-key>` works without any prior listing, since the
+escape makes a key one space-free token. On takeover the line reports the key,
+the restored message count and state, and the replay transcript renders.
+
+The design lives in the sr2-owns-history spec
+(`specs/sr2-owns-history.md`): AC 3 covers the bot's post-REPL rebuild, and the
+Concurrency NFR covers the one-active-writer rule.
+
 ### `agent.tools` (list[ToolConfig])
 
 Built-in tools to register. Each entry:
