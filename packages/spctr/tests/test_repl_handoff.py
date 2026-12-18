@@ -104,8 +104,10 @@ async def test_handoff_stream_renders_takeover_events_return_and_footer_in_order
     ]
     positions = [output.index(value) for value in expected]
     assert positions == sorted(positions)
+    # spctr-43 appends ` · ended <YYYY-MM-DD HH:MM>` before the closing
+    # dash; pin every shipped segment up through the tok estimate.
     assert re.search(
-        r"— caller · session caller-f · 0 msgs · 1 tools · ~0 tok est\. —", output
+        r"— caller · session caller-f · 0 msgs · 1 tools · ~0 tok est\.", output
     )
 
 

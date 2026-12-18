@@ -450,6 +450,17 @@ def _mint_repl_key(name: str, now: datetime | None = None) -> str:
     return f"{name}-repl-{moment.strftime('%Y%m%d-%H%M%S')}"
 
 
+def _turn_end_stamp() -> str:
+    """Turn-end wall-clock stamp: ``YYYY-MM-DD HH:MM``, machine-local (spctr-43).
+
+    Same format as the ``/resume`` listing rows (``render_session_listing``);
+    the machine's own system timezone decides the offset — no config key, no
+    ZoneInfo lookup.  Local-time precedents in this file: ``_mint_repl_key``
+    (naive-local) and the listing rows (local).
+    """
+    return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
+
+
 def _needs_repl_key(session_id: str, name: str) -> bool:
     """True when ``session_id`` is still the constructed default identity.
 
@@ -1163,7 +1174,7 @@ class REPLInterface:
             self.console.print(
                 f"[dim]— {_agent_name(agent)}"
                 f" · session {session_id[:8]} · {msg_count} msgs · {total_tool_calls} tools"
-                f" · ~{est_tokens} tok est. —[/dim]"
+                f" · ~{est_tokens} tok est. · ended {_turn_end_stamp()} —[/dim]"
             )
 
     # ------------------------------------------------------------------

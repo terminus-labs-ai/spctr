@@ -265,7 +265,9 @@ async def test_footer_shows_same_estimate_as_context() -> None:
     await interface._stream_turn(agent, "hi")
 
     footer = _plain_text(buf)
-    assert f"— testagent · session {_SESSION_ID[:8]} · 3 msgs · 0 tools · ~22 tok est. —" in footer
+    # spctr-43 appends ` · ended <YYYY-MM-DD HH:MM>` before the closing
+    # dash; pin every shipped segment up through the tok estimate.
+    assert f"— testagent · session {_SESSION_ID[:8]} · 3 msgs · 0 tools · ~22 tok est." in footer
 
     # Same helper value /context reports for the same history.
     stats = estimate_history_stats(history)
