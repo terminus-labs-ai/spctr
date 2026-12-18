@@ -350,3 +350,60 @@ async def test_no_active_handoff_shows_no_indicator():
     assert "hello there" in output
     assert "running" not in output
     assert not [f for f in frames if " running " in f]
+
+
+@pytest.mark.asyncio
+async def test_repl_handoff_keeps_state_off_the_start_event():
+    """F2-r2 (spctr-59): the REPL turn loop renders the running-handoff line
+    from a private state object, not by stamping ``started_at`` onto the
+    ``AgentHandoffStart`` it received.  Red at base, where ``handoff = ev``
+    aliased the event and the loop wrote ``handoff.started_at`` on it.
+    """
+    start = AgentHandoffStart(frame_id="fid", agent="role-c")
+    frames, _turn_output = await _drive_indicator_turn([
+        (0.0, start),
+        (30.0, AgentToolStart(name="read", frame_id="fid")),
+        (30.0, AgentHandoffEnd(
+            frame_id="fid", agent="role-c", status="done", duration_s=30.0
+        )),
+        (30.0, AgentDone()),
+    ])
+    drawn = [f for f in frames if "role-c running · fid · 0m 30s" in f]
+    assert drawn, (
+        "indicator never rendered elapsed from the private state object"
+    )
+    assert not hasattr(start, "started_at")
+    assert not hasattr(start, "tool_events")
+
+
+@pytest.mark.asyncio
+async def test_ordinary_turn_has_no_indicator_frame_rows():
+    """F4 (spctr-59): spctr-44 AC3 made self-standing in this file.
+
+    An ordinary turn — text and tool events, no ``AgentHandoffStart``
+    anywhere — adds no running-indicator row to any live frame, and the
+    committed scrollback carries none.  Byte-identity is scoped exactly
+    to that finding: zero indicator bytes touch the render, checked per
+    raw frame (the way the AC1 draws pin their presence) and per
+    escape-stripped frame, with the streamed text proven to flow through
+    those same frames so the check cannot pass vacuously.
+    """
+    frames, output = await _drive_indicator_turn([
+        (0.0, AgentTextDelta(text="all ordinary here")),
+        (0.0, AgentToolStart(name="term")),
+        (0.0, AgentToolResult(name="term")),
+        (0.0, AgentDone()),
+    ])
+    assert frames, "sanity: an ordinary turn does draw live frames"
+    assert any("all ordinary here" in f for f in frames), (
+        "live frames never carried the streamed text"
+    )
+    indicator = re.compile(r"\S+ running · \S+ · \d+m \d+s")
+    for frame in frames:
+        plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", frame)
+        assert " running" not in frame
+        assert " running" not in plain
+        assert indicator.search(plain) is None
+    # output is the fully escape-stripped render of every byte the turn
+    # wrote (live frames + committed scrollback): no indicator survives.
+    assert "running" not in output

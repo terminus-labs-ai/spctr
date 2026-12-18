@@ -18,6 +18,8 @@ from spctr.events import (
 from spctr.interfaces.zulip.config import ZulipConfig
 from spctr.interfaces.zulip.interface import (
     ZulipInterface,
+    _HandoffState,
+    _ProgressView,
     is_stop_command,
     topic_frame_id,
 )
@@ -60,13 +62,14 @@ class FakeHandoff:
 
 
 def make_interface(**overrides) -> ZulipInterface:
+    clock = overrides.pop("clock", None)
     config = ZulipConfig(
         zuliprc="unused",
         api_url="https://zulip.example",
         edit_stream_interval=1.0,
         **overrides,
     )
-    interface = ZulipInterface(config)
+    interface = ZulipInterface(config, clock=clock)
     interface._client = FakeClient()
     interface._agent = SimpleNamespace(
         config=SimpleNamespace(agent=SimpleNamespace(name="miranda"))
@@ -172,11 +175,11 @@ async def test_progress_placeholder_shows_running_handoff_and_reverts():
 
     The interface's injected clock stands in for monotonic time: the
     handoff starts at 0 and the last forwarded tool event arrives at 90s,
-    so the elapsed field pins at ``1m 30s`` on every later render.
+    so the elapsed field pins at ``1m 30s`` on every later render.  The
+    clock rides the constructor seam (spctr-59 F1), never a post-hoc swap.
     """
     clock = [0.0]
-    interface = make_interface()
-    interface._progress_clock = lambda: clock[0]
+    interface = make_interface(clock=lambda: clock[0])
 
     class ClockSteppingSession(FakeSession):
         def __init__(self, events, marks) -> None:
@@ -351,3 +354,26 @@ def test_handoff_and_stop_message_defaults_and_documentation():
         assert f"| `zulip.{name}` |" not in reference
         assert f"| `{name}` |" in reference
         assert f'`"{default}"`' in reference
+
+
+async def test_progress_view_keeps_handoff_state_off_the_event():
+    """F2-r1 (spctr-59): ``_ProgressView`` keeps its running-indicator
+    bookkeeping on a private ``_HandoffState``, never on the
+    ``AgentHandoffStart`` event.  A foreign-frame tool event ticks the
+    state's count and the render reads agent / tool_count / elapsed from
+    that state; the received event gains no attributes.
+    """
+    client = FakeClient()
+    event = AgentHandoffStart(frame_id="fid", agent="role-c")
+    view = _ProgressView(client, 1, ZulipConfig(zuliprc="unused"), lambda: 5.0)
+
+    view.handoff_start(event)
+    view.handoff_tool_event()
+    assert isinstance(view._handoff, _HandoffState)
+    assert view._handoff.tool_events == 1
+    await view._pending
+    await asyncio.sleep(0)  # let the superseded pending edit unwind
+
+    assert client.updated == [(1, "⚙ role-c running · 1 · 0m 0s")]
+    assert not hasattr(event, "started_at")
+    assert not hasattr(event, "tool_events")

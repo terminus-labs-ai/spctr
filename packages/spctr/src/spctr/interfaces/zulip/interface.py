@@ -96,6 +96,7 @@ import os
 import tempfile
 import time
 import urllib.parse
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -218,6 +219,21 @@ def _format_handoff_duration(duration_s: float) -> str:
     return f"{minutes}m {seconds}s"
 
 
+@dataclass
+class _HandoffState:
+    """Mutable per-handoff bookkeeping for one running indicator (spctr-59).
+
+    The ``AgentHandoffStart`` event stays a pure signal; this private state
+    class holds what the placeholder mutates while the handoff runs
+    (spctr-44 finding F2).
+    """
+
+    agent: str
+    frame_id: str
+    started_at: float
+    tool_events: int = 0
+
+
 class _ProgressView:
     """Live progress of one turn's placeholder (spc-1015, Discord parity).
 
@@ -246,20 +262,22 @@ class _ProgressView:
         self._pending: asyncio.Task | None = None
         # spctr-44: while set, renders show the running-handoff indicator
         # instead of the caller's own tool lines and text.
-        self._handoff: AgentHandoffStart | None = None
+        self._handoff: _HandoffState | None = None
 
     def handoff_start(self, event: AgentHandoffStart) -> None:
         """Switch the placeholder to the running-handoff indicator (spctr-44).
 
         Foreign tool events count toward the indicator but never join
         ``_lines``: when the handoff ends, the reverted render must show the
-        caller's own progress alone.
+        caller's own progress alone.  The bookkeeping lives on a private
+        ``_HandoffState`` (spctr-59 F2), never stamped onto the event.
         """
-        self._handoff = AgentHandoffStart(
-            frame_id=event.frame_id, agent=event.agent
+        self._handoff = _HandoffState(
+            agent=event.agent,
+            frame_id=event.frame_id,
+            started_at=self._now(),
+            tool_events=0,
         )
-        self._handoff.started_at = self._now()
-        self._handoff.tool_events = 0
         self._render()
 
     def handoff_tool_event(self) -> None:

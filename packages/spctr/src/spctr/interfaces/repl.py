@@ -33,6 +33,7 @@ import re
 import signal
 import textwrap
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable
@@ -652,6 +653,21 @@ def _format_handoff_duration(duration_s: float) -> str:
     return f"{minutes}m {seconds}s"
 
 
+@dataclass
+class _HandoffState:
+    """Mutable per-handoff bookkeeping for one running indicator (spctr-59).
+
+    The ``AgentHandoffStart`` event stays a pure signal; this private state
+    class holds what the turn loop mutates while the handoff runs
+    (spctr-44 finding F2).  Field-parallel with the Zulip interface's copy.
+    """
+
+    agent: str
+    frame_id: str
+    started_at: float
+    tool_events: int = 0
+
+
 def render_handoff_start(
     agent: str, frame_id: str, template: str | None = None
 ) -> str:
@@ -978,7 +994,8 @@ class REPLInterface:
         # spctr-44: the running handoff while one is active (AC1).  Set on
         # AgentHandoffStart from the event and cleared on AgentHandoffEnd, so
         # an ordinary turn never sees it and renders byte-identically (AC3).
-        handoff: AgentHandoffStart | None = None
+        # spctr-59 F2: private state, never the event object itself.
+        handoff: _HandoffState | None = None
 
         from rich.live import Live
 
@@ -1071,10 +1088,14 @@ class REPLInterface:
                         # Keep the frame showing who is running while the
                         # handoff lasts (spctr-44, AC1).  `started_at` is the
                         # event arrival on the same monotonic clock the
-                        # indicator reads; HandoffHandle.started stays
-                        # untouched (FR 7: read-only consumption).
-                        handoff = ev
-                        handoff.started_at = self._monotonic()
+                        # indicator reads, held on a private _HandoffState so
+                        # the event stays an unmutated signal (spctr-59 F2);
+                        # HandoffHandle.started stays untouched (FR 7).
+                        handoff = _HandoffState(
+                            agent=ev.agent,
+                            frame_id=ev.frame_id,
+                            started_at=self._monotonic(),
+                        )
                         # Re-render on each forwarded foreign event so the
                         # indicator's elapsed time visibly advances during a
                         # long handoff; caller events (frame_id None) render
