@@ -373,6 +373,34 @@ A summariser subscribed to `token_threshold` or `overflow` compacts on every cro
 
 The first user message with real text is never summarised. A previous summary falls inside the next span and is summarised again. Pair this with `models.default.context_safety_ratio` so the provider guard sheds before the endpoint rejects a request.
 
+#### Reasoning retention
+
+Off by default. On a long build the assistant's thinking blocks stay in every subsequent request (`replay_reasoning: true`, the default), which can be a large fraction of the context. A `reasoning_retention` transformer on the layer holding the `session` resolver rewrites prior turns' reasoning after each turn completes (`turn_end`, before the next request is compiled):
+
+- `mode: strip` removes every thinking block from assistant messages; the assistant text and tool calls are unchanged.
+- `mode: summarize` replaces each assistant message's thinking with one user message placed immediately after it — `summary_header`, then an LLM summary of the concatenated thinking, produced by the agent's default model (or the `model` key, which goes through that model's context guard).
+
+Neither mode ever touches tool-call messages, tool results, assistant text or user content. A summary is computed once: the transformer recognises its own `summary_header` output and skips already-summarised messages, so a resumed session rebuilt from history is not re-summarised. On summary failure (call raised, empty text, or a summary not smaller than the thinking) the content is left unchanged and a WARNING names the cause; nothing is retried within the same turn. It composes with the `summarize` compaction transformer — the compactor never inspects thinking blocks.
+
+```yaml
+      transformers:
+        - name: reasoning_retention
+          type: reasoning_retention
+          subscriptions: [{event: turn_end}]
+          config:
+            mode: summarize
+            summary_header: "[Reasoning summary]"
+            summarization_prompt: "Summarise this reasoning concisely in one or two sentences."
+```
+
+| `config` key | Default | Description |
+|--------------|---------|-------------|
+| `mode` | `strip` | `strip` removes thinking blocks; `summarize` replaces them with a headed summary user message |
+| `summary_header` | `"[Reasoning summary]"` | First line of the summary message; also how already-summarised messages are recognised |
+| `summarization_prompt` | `"Summarise this reasoning concisely in one or two sentences."` | System prompt of the summary call (`mode: summarize` only) |
+| `model` | `default` | Key under `models` for the summary call; it goes through that model's context guard |
+
+
 #### Resolver types
 
 | `type` | Description | Config keys |

@@ -192,6 +192,21 @@ pipeline:
             retry_growth_tokens: 10000  # after a failed summary, wait for this much growth
             summarization_prompt: "Summarize the earlier conversation and tool work concisely, keeping file paths, decisions and open problems."
             summary_header: "[Summary of {count} earlier messages]"
+        # Reasoning retention (off by default): after each turn completes,
+        # rewrite prior turns' thinking in the session history. mode: strip
+        # drops every ThinkingBlock; mode: summarize replaces each assistant
+        # message's thinking with a user message ([Reasoning summary] + a
+        # one-line LLM summary). Tool calls, tool results and assistant text
+        # are never touched. Summaries are computed once — the transformer
+        # skips messages it has already summarised, so resumed sessions are
+        # equivalent.
+        # - name: reasoning_retention
+        #   type: reasoning_retention
+        #   subscriptions: [{event: turn_end}]
+        #   config:
+        #     mode: summarize
+        #     summary_header: "[Reasoning summary]"
+        #     summarization_prompt: "Summarise this reasoning concisely in one or two sentences."
 
 # Lifecycle hooks (spc-1180): event name -> ordered list of hook entries.
 # Each entry runs a shell command; the event payload is passed as JSON on
