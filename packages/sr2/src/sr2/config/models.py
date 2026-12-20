@@ -101,6 +101,21 @@ class TransformerConfig(BaseModel):
       raise _ValidatableConfigError("judge_model must be a non-empty model key")
     return self
 
+  @model_validator(mode="after")
+  def _validate_reasoning_retention(self) -> "TransformerConfig":
+    if self.type != "reasoning_retention":
+      return self
+    mode = self.config.get("mode", "strip")
+    if mode not in ("strip", "summarize"):
+      raise _ValidatableConfigError(
+          f"mode must be 'strip' or 'summarize'; got {mode!r}"
+      )
+    for key in ("summary_header", "summarization_prompt"):
+      value = self.config.get(key)
+      if value is not None and (not isinstance(value, str) or not value):
+        raise _ValidatableConfigError(f"{key} must be a non-empty string; got {value!r}")
+    return self
+
 
 class ResolverConfig(BaseModel):
   type: str

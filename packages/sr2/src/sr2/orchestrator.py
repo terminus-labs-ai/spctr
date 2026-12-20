@@ -732,7 +732,32 @@ class SR2:
         )
 
         self._install_checkpoint_sinks()
+        self._install_reasoning_retention()
         self._install_history_mirror()
+
+    def _install_reasoning_retention(self) -> None:
+        """Point reasoning_retention transformers at the session resolvers.
+
+        A layer's content is rebuilt from the session resolvers every turn,
+        so a post-turn reasoning transform persists only by rewriting the
+        resolvers' in-memory history. The transformer rewrites it in place
+        on its ``turn_end`` firing; the sink hands it the resolver list —
+        the same seam ``_install_checkpoint_sinks`` uses for summarize.
+        """
+        from sr2.pipeline.resolvers.session import SessionResolver
+        from sr2.pipeline.transformers.reasoning_retention import (
+            ReasoningRetentionTransformer,
+        )
+
+        for layer in self._engine.layers:
+            resolvers = [
+                r for r in layer.resolvers if isinstance(r, SessionResolver)
+            ]
+            if not resolvers:
+                continue
+            for transformer in layer.transformers:
+                if isinstance(transformer, ReasoningRetentionTransformer):
+                    transformer._history_sink = lambda r=resolvers: r
 
     def _install_history_mirror(self) -> None:
         """Mirror turn events into ``_conversation_fallback`` (FR 1).
