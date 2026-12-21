@@ -64,7 +64,7 @@ def test_completion_offers_commands_only_after_slash() -> None:
     from spctr.interfaces.repl import _COMMANDS
 
     assert _complete("/") == _COMMANDS
-    assert _complete("/q") == ["/quit"]
+    assert _complete("/q") == ["/quit", "/queue", "/queue clear"]
     assert _complete("/load") == ["/load"]
 
 

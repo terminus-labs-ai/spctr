@@ -374,6 +374,9 @@ async def test_run_loop_processes_commands_and_text(make_mock_agent, monkeypatch
     from spctr.events import AgentDone
 
     agent = make_mock_agent(stream_events=[AgentDone(tool_calls_executed=0)])
+    # spctr-28: the queue is enabled by default; this test exercises the
+    # plain run loop without mid-turn capture, so switch it off.
+    agent.config.repl_queue_enabled = False
     iface, sink = _make_repl_with_sink()
     await iface.start(agent)
 

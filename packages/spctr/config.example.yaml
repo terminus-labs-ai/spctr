@@ -130,6 +130,18 @@ repl_handoff_end: "← {agent} · {status} · {duration}"
 repl_handoff_stop: "⏹ Stopping {agent}…"
 repl_handoff_indicator: "{agent} running · {frame_id} · {elapsed}"
 
+# REPL message queue (spctr-28): capture follow-ups typed while a turn is
+# active, run them FIFO after the active turn.
+repl_queue_enabled: true
+repl_queue_notice: "queued ({count}) — {preview}"
+repl_queue_unavailable: "busy — slash commands are unavailable until this turn ends"
+repl_queue_status: "queued: {count} · next: {preview}"
+repl_queue_list_header: "Queued messages ({count}):"
+repl_queue_list_item: "  {index}. {preview}"
+repl_queue_cleared: "Queue cleared ({count} discarded)."
+repl_queue_empty: "Queue is empty."
+repl_queue_disabled: "Queue is disabled (repl_queue_enabled: false)."
+
 # LLM endpoints. "default" is required. Additional named endpoints are optional.
 models:
   default:

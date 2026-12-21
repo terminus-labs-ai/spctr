@@ -430,6 +430,18 @@ class SpctrConfig(BaseModel):
     repl_handoff_stop: str = "⏹ Stopping {agent}…"
     # spctr-44: persistent line in the streaming frame while a handoff runs.
     repl_handoff_indicator: str = "{agent} running · {frame_id} · {elapsed}"
+    # spctr-28: REPL message queue — capture follow-ups typed mid-turn.
+    repl_queue_enabled: bool = True
+    repl_queue_notice: str = "queued ({count}) — {preview}"
+    repl_queue_unavailable: str = (
+        "busy — slash commands are unavailable until this turn ends"
+    )
+    repl_queue_status: str = "queued: {count} · next: {preview}"
+    repl_queue_list_header: str = "Queued messages ({count}):"
+    repl_queue_list_item: str = "  {index}. {preview}"
+    repl_queue_cleared: str = "Queue cleared ({count} discarded)."
+    repl_queue_empty: str = "Queue is empty."
+    repl_queue_disabled: str = "Queue is disabled (repl_queue_enabled: false)."
     discord: DiscordConfig | None = None
     zulip: ZulipConfig | None = None
     provenance_store_path: str | None = Field(

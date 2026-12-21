@@ -136,6 +136,20 @@ Built-in tools to register. Each entry:
 | `repl_handoff_stop` | `⏹ Stopping {agent}…` | `{agent}` |
 | `repl_handoff_indicator` | `{agent} running · {frame_id} · {elapsed}` | `{agent}`, `{frame_id}`, `{elapsed}` as minutes and seconds since the handoff started. Shown persistently in the streaming frame while the handoff runs; cleared when the frame returns |
 
+#### REPL message queue
+
+| Field | Default | Template values |
+|---|---|---|
+| `repl_queue_enabled` | `true` | Master switch for the REPL message queue. When `false`, mid-turn submissions reproduce the pre-queue behaviour exactly: nothing is captured, nothing is printed, no queue UI appears. |
+| `repl_queue_notice` | `queued ({count}) — {preview}` | `{count}`, `{preview}` (truncated to ~60 chars, newlines collapsed). Printed when a message is captured mid-turn. |
+| `repl_queue_unavailable` | `busy — slash commands are unavailable until this turn ends` | No template values. Printed when a slash command is submitted mid-turn (FR6: commands are never queued). |
+| `repl_queue_status` | `queued: {count} · next: {preview}` | `{count}`, `{preview}` (of the oldest queued message). Shown at the prompt when the queue is non-empty; an empty queue renders nothing. |
+| `repl_queue_list_header` | `Queued messages ({count}):` | `{count}`. Header line of the `/queue` listing. |
+| `repl_queue_list_item` | `  {index}. {preview}` | `{index}` (1-based, FIFO order), `{preview}`. One row per queued message in `/queue`. |
+| `repl_queue_cleared` | `Queue cleared ({count} discarded).` | `{count}`. Confirmation printed by `/queue clear`. |
+| `repl_queue_empty` | `Queue is empty.` | No template values. Printed by `/queue` when nothing is queued. |
+| `repl_queue_disabled` | `Queue is disabled (repl_queue_enabled: false).` | No template values. Printed by `/queue` when the queue is switched off. |
+
 ### `agent.mcp_servers` (list[McpServerConfig])
 
 External MCP (Model Context Protocol) servers to connect at startup. Tools from these servers are registered alongside built-in tools.
