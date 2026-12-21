@@ -432,6 +432,7 @@ class SpctrConfig(BaseModel):
     repl_handoff_indicator: str = "{agent} running · {frame_id} · {elapsed}"
     # spctr-28: REPL message queue — capture follow-ups typed mid-turn.
     repl_queue_enabled: bool = True
+    repl_queue_preview_len: int = 60
     repl_queue_notice: str = "queued ({count}) — {preview}"
     repl_queue_unavailable: str = (
         "busy — slash commands are unavailable until this turn ends"

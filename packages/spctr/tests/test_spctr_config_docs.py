@@ -37,6 +37,7 @@ ALLOWLIST: dict[str, str] = {
     "repl_handoff_stop": "REPL handoff messages table (Agent section)",
     "repl_handoff_indicator": "REPL handoff messages table (Agent section)",
     "repl_queue_enabled": "REPL message queue table (Agent section)",
+    "repl_queue_preview_len": "REPL message queue table (Agent section)",
     "repl_queue_notice": "REPL message queue table (Agent section)",
     "repl_queue_unavailable": "REPL message queue table (Agent section)",
     "repl_queue_status": "REPL message queue table (Agent section)",

@@ -65,6 +65,7 @@ def _make_agent(
     agent.history = []
     agent.config = MagicMock()
     agent.config.repl_queue_enabled = queue_enabled
+    agent.config.repl_queue_preview_len = 60
     agent.config.repl_queue_notice = "queued ({count}) — {preview}"
     agent.config.repl_queue_unavailable = (
         "busy — slash commands are unavailable until this turn ends"
@@ -130,18 +131,42 @@ class _FakeSession:
 # ---------------------------------------------------------------------------
 
 def test_queue_preview_truncates_and_flattens() -> None:
-    assert _queue_preview("hello") == "hello"
-    assert _queue_preview("line1\nline2") == "line1 line2"
+    assert _queue_preview("hello", 60) == "hello"
+    assert _queue_preview("line1\nline2", 60) == "line1 line2"
     long = "x" * 100
-    preview = _queue_preview(long)
+    preview = _queue_preview(long, 60)
     assert len(preview) == 60
     assert preview.endswith("…")
 
 
 def test_queue_preview_boundary_exact_limit() -> None:
     text = "y" * 60
-    assert _queue_preview(text) == text
-    assert _queue_preview(text + "z") == "y" * 59 + "…"
+    assert _queue_preview(text, 60) == text
+    assert _queue_preview(text + "z", 60) == "y" * 59 + "…"
+
+
+def test_queue_preview_uses_configured_length() -> None:
+    """Every queue surface honors repl_queue_preview_len from the config."""
+    iface, sink = _make_repl()
+    agent = _make_agent()
+    agent.config.repl_queue_preview_len = 10
+    text = "123456789012345"
+
+    iface._enqueue(agent, text)
+    assert "123456789…" in _output(sink)
+
+    iface._queue = [text, "second"]
+    assert iface._queue_status_line(agent) == "queued: 2 · next: 123456789…"
+
+
+@pytest.mark.asyncio
+async def test_cmd_queue_uses_configured_preview_length() -> None:
+    iface, sink = _make_repl()
+    agent = _make_agent()
+    agent.config.repl_queue_preview_len = 10
+    iface._queue = ["123456789012345"]
+    await iface._cmd_queue(agent, None)
+    assert "  1. 123456789…" in _output(sink)
 
 
 # ---------------------------------------------------------------------------
@@ -323,6 +348,15 @@ async def test_two_queued_messages_run_in_fifo_order(monkeypatch) -> None:
     _install_stream(agent, _slow_stream)
 
     iface, _sink = _make_repl()
+    queued_b_notice = asyncio.Event()
+    original_enqueue = iface._enqueue
+
+    def _enqueue_and_signal(agent, text: str) -> None:
+        original_enqueue(agent, text)
+        if text == "queued B":
+            queued_b_notice.set()
+
+    monkeypatch.setattr(iface, "_enqueue", _enqueue_and_signal)
 
     session = _FakeSession([
         "turn one",
@@ -339,7 +373,9 @@ async def test_two_queued_messages_run_in_fifo_order(monkeypatch) -> None:
 
     run_task = asyncio.create_task(iface.run(agent))
     await asyncio.wait_for(started.wait(), timeout=2)
-    await asyncio.sleep(0.1)  # let both mid-turn prompts fire
+    # The second notice is printed only after _enqueue has appended B.  Wait
+    # on that event rather than racing the prompt/turn tasks with a sleep.
+    await asyncio.wait_for(queued_b_notice.wait(), timeout=2)
     assert iface._queue == ["queued A", "queued B"]
     release.set()
     await asyncio.wait_for(run_task, timeout=5)
@@ -498,6 +534,38 @@ async def test_ctrl_c_midturn_cancels_turn_queue_survives(monkeypatch) -> None:
     assert signal.getsignal(signal.SIGINT) is previous
     out = _output(sink)
     assert "Turn stopped." in out
+
+
+@pytest.mark.asyncio
+async def test_ctrl_c_at_idle_prompt_preserves_and_rerenders_queue(monkeypatch) -> None:
+    """AC5 idle-prompt half: Ctrl-C abandons input without touching the queue."""
+    agent = _make_agent()
+    iface, sink = _make_repl()
+    iface._queue = ["oldest queued message", "newer queued message"]
+
+    inputs = iter([KeyboardInterrupt(), EOFError()])
+
+    class FakeSession:
+        async def prompt_async(self):
+            value = next(inputs)
+            if isinstance(value, BaseException):
+                raise value
+            return value
+
+    monkeypatch.setattr(
+        "spctr.interfaces.repl._make_prompt_session",
+        lambda completer: FakeSession(),
+    )
+
+    await iface.run(agent)
+
+    assert iface._queue == ["oldest queued message", "newer queued message"]
+    assert agent._stream_call_log == []
+    out = _output(sink)
+    assert "^C" in out
+    # The status was rendered before the interrupted prompt and again after
+    # the re-prompt, with the same count and oldest preview.
+    assert out.count("queued: 2 · next: oldest queued message") == 2
 
 
 # ---------------------------------------------------------------------------

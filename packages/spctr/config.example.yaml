@@ -133,6 +133,8 @@ repl_handoff_indicator: "{agent} running · {frame_id} · {elapsed}"
 # REPL message queue (spctr-28): capture follow-ups typed while a turn is
 # active, run them FIFO after the active turn.
 repl_queue_enabled: true
+# Maximum characters in queue notice/status/list previews, including ellipsis.
+repl_queue_preview_len: 60
 repl_queue_notice: "queued ({count}) — {preview}"
 repl_queue_unavailable: "busy — slash commands are unavailable until this turn ends"
 repl_queue_status: "queued: {count} · next: {preview}"

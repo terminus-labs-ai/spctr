@@ -141,7 +141,8 @@ Built-in tools to register. Each entry:
 | Field | Default | Template values |
 |---|---|---|
 | `repl_queue_enabled` | `true` | Master switch for the REPL message queue. When `false`, mid-turn submissions reproduce the pre-queue behaviour exactly: nothing is captured, nothing is printed, no queue UI appears. |
-| `repl_queue_notice` | `queued ({count}) — {preview}` | `{count}`, `{preview}` (truncated to ~60 chars, newlines collapsed). Printed when a message is captured mid-turn. |
+| `repl_queue_preview_len` | `60` | Maximum characters in each queue notice, status, and `/queue` list preview, including the trailing ellipsis. Newlines collapse to spaces before truncation. |
+| `repl_queue_notice` | `queued ({count}) — {preview}` | `{count}`, `{preview}` (truncated to `repl_queue_preview_len` chars, newlines collapsed). Printed when a message is captured mid-turn. |
 | `repl_queue_unavailable` | `busy — slash commands are unavailable until this turn ends` | No template values. Printed when a slash command is submitted mid-turn (FR6: commands are never queued). |
 | `repl_queue_status` | `queued: {count} · next: {preview}` | `{count}`, `{preview}` (of the oldest queued message). Shown at the prompt when the queue is non-empty; an empty queue renders nothing. |
 | `repl_queue_list_header` | `Queued messages ({count}):` | `{count}`. Header line of the `/queue` listing. |

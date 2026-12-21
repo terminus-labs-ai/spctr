@@ -86,15 +86,12 @@ _RESUME_SNAPSHOT_LIMIT = 200
 # Reserved argument words of /resume: navigation, never session-id lookups.
 _RESUME_NAV: frozenset[str] = frozenset({"more", "back"})
 
-# spctr-28: preview truncation for queue notices/status/listings (~60 chars).
-_QUEUE_PREVIEW_LIMIT = 60
-
-
-def _queue_preview(text: str, limit: int = _QUEUE_PREVIEW_LIMIT) -> str:
+def _queue_preview(text: str, limit: int) -> str:
     """Compact one-line preview of a queued message.
 
     Newlines collapse to spaces so the preview always fits one console line;
-    the result is truncated to *limit* characters with an ellipsis.
+    the result is truncated to *limit* characters with an ellipsis.  The REPL
+    call sites pass ``repl_queue_preview_len`` from the agent config.
     """
     flat = " ".join(text.split())
     if len(flat) <= limit:
@@ -919,19 +916,23 @@ class REPLInterface:
         config = getattr(agent, "config", None)
         return bool(getattr(config, "repl_queue_enabled", True))
 
+    def _queue_preview(self, agent: "Agent", text: str) -> str:
+        """Preview a queued message using the configured length limit."""
+        return _queue_preview(text, agent.config.repl_queue_preview_len)
+
     def _enqueue(self, agent: "Agent", text: str) -> None:
         """Capture a mid-turn submission into the FIFO and print the notice."""
         self._queue.append(text)
         config = agent.config
         self.console.print(
-            f"[dim]{config.repl_queue_notice.format(count=len(self._queue), preview=_queue_preview(text))}[/dim]"
+            f"[dim]{config.repl_queue_notice.format(count=len(self._queue), preview=self._queue_preview(agent, text))}[/dim]"
         )
 
     def _queue_status_line(self, agent: "Agent") -> str:
         """One-line prompt status: count + oldest message's preview."""
         config = agent.config
         return config.repl_queue_status.format(
-            count=len(self._queue), preview=_queue_preview(self._queue[0])
+            count=len(self._queue), preview=self._queue_preview(agent, self._queue[0])
         )
 
     async def _run_turn_with_queue(
@@ -1360,7 +1361,7 @@ class REPLInterface:
         for index, item in enumerate(self._queue, start=1):
             self.console.print(
                 config.repl_queue_list_item.format(
-                    index=index, preview=_queue_preview(item)
+                    index=index, preview=self._queue_preview(agent, item)
                 )
             )
 
