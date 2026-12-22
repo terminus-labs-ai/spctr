@@ -87,6 +87,11 @@ class SessionResolver:
         """
         self._history = [m.model_copy() for m in messages]
 
+    @property
+    def history(self) -> list[Message]:
+        """The resolver's current in-memory history (spctr-47: SR2 owns it)."""
+        return self._history
+
     async def resolve(self, events: list[Event]) -> ResolvedContent:
         self.execution_count += 1
 

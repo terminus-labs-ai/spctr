@@ -8,14 +8,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from spctr.events import (
+    AgentDone,
     AgentHandoffEnd,
     AgentHandoffStart,
     AgentTextDelta,
+    AgentToolResult,
     AgentToolStart,
 )
 from spctr.interfaces.zulip.config import ZulipConfig
 from spctr.interfaces.zulip.interface import (
     ZulipInterface,
+    _HandoffState,
+    _ProgressView,
     is_stop_command,
     topic_frame_id,
 )
@@ -58,13 +62,14 @@ class FakeHandoff:
 
 
 def make_interface(**overrides) -> ZulipInterface:
+    clock = overrides.pop("clock", None)
     config = ZulipConfig(
         zuliprc="unused",
         api_url="https://zulip.example",
         edit_stream_interval=1.0,
         **overrides,
     )
-    interface = ZulipInterface(config)
+    interface = ZulipInterface(config, clock=clock)
     interface._client = FakeClient()
     interface._agent = SimpleNamespace(
         config=SimpleNamespace(agent=SimpleNamespace(name="miranda"))
@@ -89,7 +94,17 @@ async def forever() -> None:
 
 
 async def test_handoff_lines_and_foreign_events_stay_out_of_progress():
-    """AC6-r1/r2: lines post in order; only caller events edit progress."""
+    """AC6-r1/r2 (amended, spctr-44 AC2): lines post in order; the caller's
+    events edit progress, and while the handoff runs the placeholder shows
+    the aggregate running-role indicator instead — individual foreign tool
+    and text lines still never render.
+
+    The pre-spctr-44 expectation was that the placeholder kept the caller
+    text untouched while foreign events passed by. Under spctr-44 the
+    forwarded tool event counts toward the indicator, the caller's own
+    text reverts the placeholder mid-handoff, and the final edit lands
+    after the one-shot return line posts.
+    """
     interface = make_interface()
     session = FakeSession([
         AgentHandoffStart(frame_id="fid", agent="role-c"),
@@ -99,6 +114,7 @@ async def test_handoff_lines_and_foreign_events_stay_out_of_progress():
         AgentHandoffEnd(
             frame_id="fid", agent="role-c", status="done", duration_s=1412.3
         ),
+        AgentDone(),
     ])
 
     await interface._run_turn(session, 2, "Build", message(), interface._config)
@@ -123,7 +139,13 @@ async def test_handoff_lines_and_foreign_events_stay_out_of_progress():
             "content": "← role-c: done in 23m 32s",
         },
     ]
-    assert interface._client.updated == [(1, "mine..."), (1, "mine")]
+    assert interface._client.updated == [
+        (1, "⚙ role-c running · 0 · 0m 0s"),  # indicator enters on takeover
+        (1, "⚙ role-c running · 1 · 0m 0s"),  # forwarded tool event ticks it
+        (1, "⚙ role-c running · 1 · 0m 0s"),  # caller text renders late,
+        (1, "mine..."),                        # then the caller text lands
+        (1, "mine"),                           # caller's final answer
+    ]
 
 
 async def test_configured_handoff_templates_are_used():
@@ -143,6 +165,89 @@ async def test_configured_handoff_templates_are_used():
 
     contents = [call["content"] for call in interface._client.sent]
     assert contents[1:] == ["START role-g/frame-x", "END role-g/failed/1m 1s"]
+
+
+async def test_progress_placeholder_shows_running_handoff_and_reverts():
+    """AC2-r1/r2 (spctr-44): mid-handoff the placeholder shows the running
+    role, the forwarded tool-event count and elapsed; after the handoff
+    returns the placeholder carries the caller text and the return message
+    posts as today.
+
+    The interface's injected clock stands in for monotonic time: the
+    handoff starts at 0 and the last forwarded tool event arrives at 90s,
+    so the elapsed field pins at ``1m 30s`` on every later render.  The
+    clock rides the constructor seam (spctr-59 F1), never a post-hoc swap.
+    """
+    clock = [0.0]
+    interface = make_interface(clock=lambda: clock[0])
+
+    class ClockSteppingSession(FakeSession):
+        def __init__(self, events, marks) -> None:
+            super().__init__(events)
+            self._marks = marks  # event index -> clock value
+
+        async def stream_message(self, prompt):
+            self.prompts.append(prompt)
+            for index, event in enumerate(self.events):
+                if index in self._marks:
+                    clock[0] = self._marks[index]
+                yield event
+                await asyncio.sleep(0)
+
+    session = ClockSteppingSession([
+        AgentHandoffStart(frame_id="fid", agent="role-c"),
+        AgentToolStart(name="read", frame_id="fid"),
+        AgentToolResult(name="read", content="ok", frame_id="fid"),
+        AgentToolStart(name="write", frame_id="fid"),
+        AgentTextDelta(text="foreign narration", frame_id="fid"),
+        AgentHandoffEnd(
+            frame_id="fid", agent="role-c", status="done", duration_s=90.0
+        ),
+        AgentTextDelta(text="mine"),
+    ], marks={2: 30.0, 3: 90.0})
+
+    await interface._run_turn(session, 2, "Build", message(), interface._config)
+
+    # One-shot takeover and return lines post as today, in order.
+    contents = [call["content"] for call in interface._client.sent]
+    assert contents[1] == "→ role-c took over (fid)"
+    assert contents[2] == "← role-c: done in 1m 30s"
+
+    updates = [content for _id, content in interface._client.updated]
+    # Indicator enters on takeover and ticks with each forwarded tool
+    # event; elapsed re-renders from the injected clock each time.
+    assert updates[0] == "⚙ role-c running · 0 · 0m 0s"
+    assert updates[1] == "⚙ role-c running · 1 · 0m 0s"
+    # The clock moved to 30s before this event; the next render reports it.
+    assert updates[2] == "⚙ role-c running · 2 · 0m 30s"
+    assert updates[3] == "⚙ role-c running · 3 · 1m 30s"
+    # The foreign text never renders; the caller's own text drives the
+    # placeholder again after the handoff, and the answer lands last.
+    assert "foreign narration" not in "\n".join(updates)
+    assert updates[-2] == "mine..."
+    assert updates[-1] == "mine"
+    # Every mid-handoff edit is the aggregate indicator: no individual
+    # foreign tool line ever renders.
+    mid = updates[:4]
+    assert all(content.startswith("⚙ role-c running") for content in mid)
+
+
+async def test_configured_handoff_indicator_template_is_used():
+    """AC4-r2 (Zulip): a configured indicator template drives the placeholder."""
+    interface = make_interface(
+        handoff_indicator_message="RUN {agent} {tool_count} {elapsed}"
+    )
+    session = FakeSession([
+        AgentHandoffStart(frame_id="frame-x", agent="role-g"),
+        AgentToolStart(name="read", frame_id="frame-x"),
+        AgentTextDelta(text="answer"),
+    ])
+
+    await interface._run_turn(session, 2, "Build", message(), interface._config)
+
+    updates = [content for _id, content in interface._client.updated]
+    assert "RUN role-g 1 0m 0s" in updates
+    assert not any("running" in content for content in updates)
 
 
 async def test_stop_command_cancels_handoff_without_cancelling_turn():
@@ -231,6 +336,9 @@ def test_handoff_and_stop_message_defaults_and_documentation():
     expected = {
         "handoff_start_message": "→ {agent} took over ({frame_id})",
         "handoff_end_message": "← {agent}: {status} in {duration}",
+        "handoff_indicator_message": (
+            "⚙ {agent} running · {tool_count} · {elapsed}"
+        ),
         "stop_handoff_message": "⏹ stopped {agent}",
         "stop_turn_message": "⏹ stopped",
         "stop_idle_message": "nothing running",
@@ -246,3 +354,26 @@ def test_handoff_and_stop_message_defaults_and_documentation():
         assert f"| `zulip.{name}` |" not in reference
         assert f"| `{name}` |" in reference
         assert f'`"{default}"`' in reference
+
+
+async def test_progress_view_keeps_handoff_state_off_the_event():
+    """F2-r1 (spctr-59): ``_ProgressView`` keeps its running-indicator
+    bookkeeping on a private ``_HandoffState``, never on the
+    ``AgentHandoffStart`` event.  A foreign-frame tool event ticks the
+    state's count and the render reads agent / tool_count / elapsed from
+    that state; the received event gains no attributes.
+    """
+    client = FakeClient()
+    event = AgentHandoffStart(frame_id="fid", agent="role-c")
+    view = _ProgressView(client, 1, ZulipConfig(zuliprc="unused"), lambda: 5.0)
+
+    view.handoff_start(event)
+    view.handoff_tool_event()
+    assert isinstance(view._handoff, _HandoffState)
+    assert view._handoff.tool_events == 1
+    await view._pending
+    await asyncio.sleep(0)  # let the superseded pending edit unwind
+
+    assert client.updated == [(1, "⚙ role-c running · 1 · 0m 0s")]
+    assert not hasattr(event, "started_at")
+    assert not hasattr(event, "tool_events")

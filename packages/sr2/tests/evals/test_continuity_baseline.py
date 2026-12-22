@@ -1265,7 +1265,10 @@ def test_r20_baseline_compiles_full_history_after_n_turns_and_product_untouched(
 
     n_prior = 3
     prior_user_texts = [f"baseline prior message {i}" for i in range(n_prior)]
-    assistant_text = "Hello world"
+    # The extraction double's constant reply — what the real archive now
+    # holds for each prior assistant turn (seed-era tests could stuff a
+    # different text; there is no seed seam).
+    assistant_text = crunner._ProductDouble._PLACEHOLDER
     probe = "final probe question"
 
     double = crunner._ProductDouble()
@@ -1274,18 +1277,15 @@ def test_r20_baseline_compiles_full_history_after_n_turns_and_product_untouched(
         llm={"default": double},
         token_counter=CharacterTokenCounter(),
     )
-    transcript: list[Message] = []
-
     async def _drive():
         async def _one_turn(text: str) -> None:
             async for _ in sr2.turn([TextBlock(text=text)]):
                 pass
 
+        # spctr-47: history lives in SR2's own archive — each turn loads the
+        # transcript accumulated so far; no seeding step exists.
         for i in range(n_prior):
             await _one_turn(prior_user_texts[i])
-            transcript.append(_msg("user", [TextBlock(text=prior_user_texts[i])]))
-            transcript.append(_msg("assistant", [TextBlock(text=assistant_text)]))
-            sr2.seed_session([m.model_copy() for m in transcript])
         await _one_turn(probe)
 
     # The runner's module loop drives the product pipeline (the same loop

@@ -58,11 +58,11 @@ async def test_existing_archive_continues_highest_turn_and_last_sequence():
     store.get_session = AsyncMock(wraps=store.get_session)
     sr2 = make_sr2(store)
 
-    await sr2.continue_archive()
+    await sr2.load()
     await run_turn(sr2)
     await run_turn(sr2)
 
-    store.get_session.assert_awaited_once_with("s", layer="turn_archive")
+    store.get_session.assert_awaited_once_with("s")
     entries = await read_turn_archive(store, "s", 3)
     assert len(entries) == 2
     assert [entry.meta["turn_seq"] for entry in entries] == [3, 3]
@@ -78,7 +78,7 @@ async def test_empty_archive_keeps_turn_zero_and_genesis():
     store = InMemoryProvenanceStore()
     sr2 = make_sr2(store)
 
-    await sr2.continue_archive()
+    await sr2.load()
     await run_turn(sr2)
 
     entries = await read_turn_archive(store, "s", 0)
@@ -92,13 +92,13 @@ async def test_successive_instances_continue_without_duplicate_order_keys():
     """AC1-c3: rebuilding a facade within one process also resumes."""
     store = InMemoryProvenanceStore()
     first = make_sr2(store)
-    await first.continue_archive()
+    await first.load()
     await run_turn(first)
     original = await read_turn_archive(store, "s", 0)
     assert len(original) == 2
 
     second = make_sr2(store)
-    await second.continue_archive()
+    await second.load()
     await run_turn(second)
 
     resumed = await read_turn_archive(store, "s", 1)
@@ -114,22 +114,39 @@ async def test_successive_instances_continue_without_duplicate_order_keys():
 async def test_archive_read_failure_logs_session_and_keeps_genesis(caplog):
     """AC1-c4: failed restoration does not prevent a fresh turn."""
     store = InMemoryProvenanceStore()
+    # A head must exist for the rebuild's session read to run at all.
+    await store.write(Entry(
+        id="head",
+        content=TextBlock(text="archived"),
+        sources=(),
+        origin=EntryOrigin(kind="resolver", name="turn_archivist"),
+        layer="turn_archive",
+        session_id="s",
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        meta={"turn_seq": 0, "seq": 0},
+    ))
     get_session = store.get_session
     store.get_session = AsyncMock(side_effect=OSError("archive unavailable"))
     sr2 = make_sr2(store)
 
     with caplog.at_level(logging.ERROR, logger="sr2.orchestrator"):
-        await sr2.continue_archive()
-    store.get_session.assert_awaited_once_with("s", layer="turn_archive")
+        result = await sr2.load()
+    store.get_session.assert_awaited_once_with("s")
+    assert result.failed
     assert len(caplog.records) == 1
     record = caplog.records[0]
     assert "session=s" in record.getMessage()
     assert record.exc_info is not None
     assert isinstance(record.exc_info[1], OSError)
+    store.get_session = get_session
     await run_turn(sr2)
 
     entries = await get_session("s", layer="turn_archive")
-    assert len(entries) == 2
-    assert [entry.meta["turn_seq"] for entry in entries] == [0, 0]
-    assert entries[0].sources == ()
-    assert entries[0].origin == EntryOrigin("resolver", "turn_archivist")
+    # The seeded head plus the fresh turn's two entries: the failed load
+    # did not prevent the turn, and the turn's own freshness check recovered
+    # the archive — it continues at turn 1 chained to the head entry.
+    assert len(entries) == 3
+    fresh = [e for e in entries if e.id != "head"]
+    assert [e.meta["turn_seq"] for e in fresh] == [1, 1]
+    assert fresh[0].sources == ("head",)
+    assert fresh[0].origin == EntryOrigin("transformer", "turn_archivist")

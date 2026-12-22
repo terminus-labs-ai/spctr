@@ -1312,10 +1312,14 @@ async def test_own_account_classifier_at_probe_seam_ac16e(tmp_path, monkeypatch)
         class _Session:
             def __init__(self) -> None:
                 self.history = []
+                self.sr2 = SimpleNamespace(import_history=self._import_history)
+
+            async def _import_history(self, history):
+                self.history.extend(history)
 
             async def restore_history(self):
-                from spctr.resume import ResumeResult
-                return ResumeResult([], interrupted=False, restore_failed=False)
+                from sr2 import LoadResult
+                return LoadResult(0, interrupted=False, failed=False)
 
             def set_run_context(self, ctx) -> None:
                 pass

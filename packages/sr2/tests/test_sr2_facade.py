@@ -2,10 +2,10 @@
 
 The facade is a thin wrapper over sr2.orchestrator.SR2. Its job:
   1. Accept the same constructor signature as the orchestrator.
-  2. Delegate seed_session() and turn() to the internal orchestrator.
+  2. Delegate import_history() and turn() to the internal orchestrator.
 
 Behaviors under test (bead obsidian-t9t.1, spec section 1A):
-  - seed_session + turn produces correct messages
+  - import_history + turn produces correct messages
   - tool providers re-fire every turn (execution_count reset)
 
 All tests import from sr2.sr2 (the facade), NOT sr2.orchestrator.
@@ -102,8 +102,8 @@ class TestFacadeConstruction:
         )
         assert instance is not None
 
-    def test_facade_has_seed_session_method(self):
-        """SR2 facade exposes a seed_session method."""
+    def test_facade_has_import_history_method(self):
+        """SR2 facade exposes an import_history method (spctr-47)."""
         from sr2.sr2 import SR2
 
         config = make_minimal_config()
@@ -112,8 +112,8 @@ class TestFacadeConstruction:
             llm={"default": MockLLM()},
             token_counter=CharacterTokenCounter(),
         )
-        assert hasattr(sr2, "seed_session")
-        assert callable(sr2.seed_session)
+        assert hasattr(sr2, "import_history")
+        assert callable(sr2.import_history)
 
     def test_facade_has_turn_method(self):
         """SR2 facade exposes a turn method."""
@@ -130,16 +130,16 @@ class TestFacadeConstruction:
 
 
 # ---------------------------------------------------------------------------
-# 2. seed_session + turn produces correct messages
+# 2. import_history + turn produces correct messages
 # ---------------------------------------------------------------------------
 
 
-class TestSeedSessionAndTurn:
-    """seed_session() followed by turn() produces correct messages in the request."""
+class TestImportHistoryAndTurn:
+    """import_history() followed by turn() produces correct messages in the request."""
 
     @pytest.mark.asyncio
-    async def test_seeded_messages_appear_in_turn_request(self):
-        """Messages passed to seed_session() appear in the LLM CompletionRequest
+    async def test_imported_messages_appear_in_turn_request(self):
+        """Messages passed to import_history() appear in the LLM CompletionRequest
         during the subsequent turn() call."""
         from sr2.sr2 import SR2
 
@@ -150,7 +150,7 @@ class TestSeedSessionAndTurn:
             token_counter=CharacterTokenCounter(),
         )
 
-        sr2.seed_session([make_message("user", "seeded prior message")])
+        await sr2.import_history([make_message("user", "seeded prior message")])
 
         async for _ in sr2.turn(make_user_input("current input")):
             pass
@@ -162,7 +162,7 @@ class TestSeedSessionAndTurn:
 
     @pytest.mark.asyncio
     async def test_seeded_messages_appear_before_current_input(self):
-        """Seeded history precedes the live turn input in the CompletionRequest."""
+        """Imported history precedes the live turn input in the CompletionRequest."""
         from sr2.sr2 import SR2
 
         mock_llm = MockLLM()
@@ -172,7 +172,7 @@ class TestSeedSessionAndTurn:
             token_counter=CharacterTokenCounter(),
         )
 
-        sr2.seed_session([make_message("user", "history msg")])
+        await sr2.import_history([make_message("user", "history msg")])
 
         async for _ in sr2.turn(make_user_input("live input")):
             pass
@@ -186,9 +186,9 @@ class TestSeedSessionAndTurn:
         ]
         history_idx = next((i for i, t in enumerate(all_texts) if "history msg" in t), None)
         live_idx = next((i for i, t in enumerate(all_texts) if "live input" in t), None)
-        assert history_idx is not None, "seeded message not in request"
+        assert history_idx is not None, "imported message not in request"
         assert live_idx is not None, "live input not in request"
-        assert history_idx < live_idx, "seeded history must precede live input"
+        assert history_idx < live_idx, "imported history must precede live input"
 
     @pytest.mark.asyncio
     async def test_turn_yields_stream_events(self):
@@ -225,21 +225,6 @@ class TestSeedSessionAndTurn:
         )
         result = sr2.turn(make_user_input())
         assert hasattr(result, "__aiter__")
-
-    @pytest.mark.asyncio
-    async def test_seed_session_is_synchronous(self):
-        """seed_session() must be synchronous — not a coroutine."""
-        import inspect
-        from sr2.sr2 import SR2
-
-        sr2 = SR2(
-            pipeline_config=make_minimal_config(),
-            llm={"default": MockLLM()},
-            token_counter=CharacterTokenCounter(),
-        )
-
-        result = sr2.seed_session([make_message("user", "test")])
-        assert not inspect.iscoroutine(result), "seed_session() must be synchronous"
 
     @pytest.mark.asyncio
     async def test_second_turn_also_produces_output(self):

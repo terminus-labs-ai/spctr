@@ -54,10 +54,13 @@ class FakeClient:
 
 def config(path, enabled=True):
     return SpctrConfig(
-        agent={"name": "miranda", "resume": {"enabled": enabled}},
+        agent={"name": "miranda"},
         models={"default": {"model": "test-model"}},
-        pipeline={"layers": [{"name": "conversation", "target": "messages",
-                              "resolvers": [{"type": "session"}, {"type": "input"}]}]},
+        pipeline={
+            "history": {"restore": enabled},
+            "layers": [{"name": "conversation", "target": "messages",
+                        "resolvers": [{"type": "session"}, {"type": "input"}]}],
+        },
         memory_store_dsn="", provenance_store_path=str(path),
     )
 
@@ -131,11 +134,24 @@ async def test_restart_restores_first_request(monkeypatch, tmp_path, mode):
 
 @pytest.mark.parametrize("failure", ["absent", "raises"], ids=["AC6-c1", "AC6-c2"])
 async def test_restore_failure_notice_once_outside_history(monkeypatch, tmp_path, caplog, failure):
-    path = "" if failure == "absent" else tmp_path / "provenance.db"
-    agent, interface, llm = await start(monkeypatch, path)
+    agent, interface, llm = await start(monkeypatch, tmp_path / "provenance.db")
     agent.config.agent.resume.restore_failed_notice = "custom restore notice"
-    if failure == "raises":
-        agent._runtime._provenance_store.get_session = AsyncMock(side_effect=OSError("unreadable"))
+    if failure == "absent":
+        # spctr-47: "no store configured" (the absent case) — path "" now
+        # selects the shared in-memory store, which is a working store, so
+        # absence is simulated on each created session's SR2 engine.
+        real_create = agent.create_session
+
+        def _create_without_store(frame_id):
+            session = real_create(frame_id)
+            session.sr2._engine._provenance_store = None
+            return session
+
+        agent.create_session = _create_without_store
+    else:
+        agent._runtime._provenance_store.conversation_head = AsyncMock(
+            side_effect=OSError("unreadable")
+        )
     try:
         session = await send(interface, "first")
         assert interface._client.messages[1] == "custom restore notice\n\nanswer-1"
@@ -165,12 +181,19 @@ async def test_disabled_resume_has_no_history_or_notice(monkeypatch, tmp_path):
         assert texts(llm.requests[0].messages) == ["fresh"]
         assert interface._client.messages[1] == "answer-1"
         assert texts(session.history) == ["fresh", "answer-1"]
-        store.get_session.assert_awaited_once_with(session.frame_id, layer="turn_archive")
+        store.get_session.assert_awaited_once_with(session.frame_id)
     finally:
         await b.aclose()
 
 
-async def test_facade_and_pipeline_rebuild_continue_archive(monkeypatch, tmp_path):
+async def test_new_session_resets_and_pipeline_rebuild_reloads(monkeypatch, tmp_path):
+    """spctr-47: same-identity new_session rewinds; a bare SR2 rebuild reloads.
+
+    new_session() under the same frame id defers a reset: the next turn
+    starts fresh and does NOT replay the prior archive. A pipeline rebuild
+    (rebuild_sr2 without a new session) is different — SR2.load() seats the
+    stored archive back into context, so the transcript survives the swap.
+    """
     agent, _, llm = await start(monkeypatch, tmp_path / "provenance.db")
     try:
         await agent.handle_user_message("facade-first")
@@ -179,21 +202,46 @@ async def test_facade_and_pipeline_rebuild_continue_archive(monkeypatch, tmp_pat
         agent._session.apply_config(agent.config, rebuild_sr2=True)
         await agent.handle_user_message("pipeline-rebuilt")
         entries = await agent._runtime._provenance_store.get_session(agent.session_id, layer="turn_archive")
+        # seq is the monotonic append-order key — the archive keeps one
+        # numbering across the reset and the pipeline rebuild.
         assert sorted((entry.meta["turn_seq"], entry.meta["seq"]) for entry in entries) == [
-            (0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]
+            (0, 0), (0, 1), (1, 2), (1, 3), (2, 4), (2, 5)]
+        # new_session under the same identity rewound the archive: the
+        # rebuilt Session's first turn compiles only its own input.
         assert texts(llm.requests[1].messages) == ["facade-rebuilt"]
+        # The pipeline rebuild reloads the store: turn 1's exchange rides
+        # into context for turn 2.
+        assert texts(llm.requests[2].messages) == [
+            "facade-rebuilt", "answer-2", "pipeline-rebuilt"
+        ]
     finally:
         await agent.aclose()
 
 
 def test_resume_defaults_and_documentation():
-    """AC6-c4, AC8-c1: defaults are explicit in both configuration documents."""
-    expected = {"enabled": True, "interrupted_marker": MARKER, "restore_failed_notice": NOTICE}
+    """AC6-c4, AC8-c1: defaults are explicit in both configuration documents.
+
+    spctr-47: the restore switch and markers moved to ``pipeline.history``
+    (SR2's ``HistoryConfig``); ``agent.resume`` keeps only the interface
+    notice.
+    """
+    from sr2.config.models import HistoryConfig
+
+    expected = {"restore_failed_notice": NOTICE}
     assert ResumeConfig().model_dump() == expected
     assert config("").agent.resume.model_dump() == expected
+
+    history = HistoryConfig()
+    assert history.restore is True
+    assert history.interrupted_marker == MARKER
+    assert history.cancelled_marker == "[This turn was cancelled before it finished.]"
+
     root = Path(__file__).resolve().parents[1]
     assert yaml.safe_load((root / "config.example.yaml").read_text())["agent"]["resume"] == expected
     reference = (root / "docs/CONFIG-REFERENCE.md").read_text()
     for key, default in expected.items():
         row = next(line for line in reference.splitlines() if f"`agent.resume.{key}` |" in line)
-        assert f"`{'true' if default is True else default}`" in row
+        assert f"`{default}`" in row
+    # The pipeline.history table documents the moved fields.
+    for key in ("restore", "interrupted_marker", "cancelled_marker"):
+        assert any(f"`{key}` |" in line for line in reference.splitlines()), key

@@ -36,15 +36,58 @@ under a running process would orphan every open conversation.
 
 ### `agent.resume`
 
-Zulip topic and DM Sessions restore their text history from the provenance database at creation. Keep `provenance_store_path` on persistent storage to retain conversations across restarts. History is read once per Session, without replaying tools.
+SR2 restores the conversation for each session ID from the provenance store, including completed tool calls and results. It checks the archive head before each turn and reloads when another instance advances the conversation. Keep `provenance_store_path` on persistent storage for restarts. Setting it to `""` keeps history in memory for the lifetime of the Runtime. Configure restoration and turn markers under [`pipeline.history`](#pipelinehistory).
 
 | Field | Default | Behavior |
 |-------|---------|----------|
-| `agent.resume.enabled` | `true` | Restore history for new Sessions. `false` starts empty, reads no rewind records, and emits no restore notice. Archive writes and turn numbering continue. |
-| `agent.resume.interrupted_marker` | `[This turn was interrupted by a restart before it finished.]` | Assistant text used when the last archived turn did not finish. |
 | `agent.resume.restore_failed_notice` | `Earlier context for this conversation could not be restored.` | Prefix of the first reply when the archive cannot be read or no provenance store is configured. Emitted once and excluded from history. |
 
-Changes apply when a Session is created; they do not reload an existing conversation's history. Archive restoration is currently wired for Zulip; TUI and REPL resume are separate work.
+Zulip restores each topic under the original per-agent ID. When that ID has no archive entries, it imports the platform backlog. The REPL and TUI `/load` commands import a transcript into a fresh conversation through `SR2.import_history`. REPL takeover switches to an existing session ID.
+
+### Resuming a Zulip topic from the REPL
+
+A Zulip topic is archived under a session key of the form
+`zulip:<agent_name>:<origin>#<channel_id>#<escaped_topic>`, where the topic is
+URL-escaped. The REPL can take over such a topic and keep the conversation
+alive from the terminal. This section documents operation only: no commands,
+keys, or `/resume` behavior change.
+
+**Two store-access routes, each named for what it costs.**
+
+- *Recommended — zero host change:* run the REPL as the bot's Unix user on the
+  bot's host, e.g. `sudo -u miranda spctr --agent miranda`. The default
+  provenance store path is `~/.spctr/provenance.db`, resolved from the running
+  user's home, and the agent config resolves to the bot's own
+  `~/.sr2/agents/<name>.yaml`, so the bot's store and the bot's agent identity
+  both come for free.
+- *Alternative — point your own config's `provenance_store_path` at the bot's
+  absolute DB path.* This needs cross-user read **and** write permission on the
+  bot's file and directory: a host change (Always ask). The store path is
+  config-resolved only — unlike `SPCTR_MEMORY_DSN`, there is no environment
+  override for it — and `""` disables persistence entirely.
+
+**Same-agent rule.** Zulip conversation keys embed the agent name, and SR2 tags
+each new entry with `meta["author"] = <agent name>`. Run the REPL with the same
+agent config as the bot so authorship stays consistent; route (a) gives this for
+free.
+
+**Sequential-use rule.** The shipped concurrency contract allows one active
+writer per conversation (the sr2-owns-history spec's Concurrency NFR: routing
+gives each conversation one active agent at a time). Simultaneous turns from
+both sides would race on turn-sequence minting and are unsupported. The safe
+pattern: take over in the REPL, talk, then hand back — the bot checks the
+archive head before every turn and rebuilds when the head has moved, so the
+REPL's turns appear in the bot's next reply (spec AC 3).
+
+**Usage.** A bare `/resume` lists archived session keys — raw `zulip:` strings,
+paged with `/resume more` / `/resume back`. `/resume <idx>` selects from the
+latest listing; `/resume <exact-key>` works without any prior listing, since the
+escape makes a key one space-free token. On takeover the line reports the key,
+the restored message count and state, and the replay transcript renders.
+
+The design lives in the sr2-owns-history spec
+(`specs/sr2-owns-history.md`): AC 3 covers the bot's post-REPL rebuild, and the
+Concurrency NFR covers the one-active-writer rule.
 
 ### `agent.tools` (list[ToolConfig])
 
@@ -91,6 +134,7 @@ Built-in tools to register. Each entry:
 | `repl_handoff_start` | `→ {agent} took over · {frame_id}` | `{agent}`, `{frame_id}` |
 | `repl_handoff_end` | `← {agent} · {status} · {duration}` | `{agent}`, upper-cased `{status}`, `{duration}` as minutes and seconds |
 | `repl_handoff_stop` | `⏹ Stopping {agent}…` | `{agent}` |
+| `repl_handoff_indicator` | `{agent} running · {frame_id} · {elapsed}` | `{agent}`, `{frame_id}`, `{elapsed}` as minutes and seconds since the handoff started. Shown persistently in the streaming frame while the handoff runs; cleared when the frame returns |
 
 ### `agent.mcp_servers` (list[McpServerConfig])
 
@@ -268,6 +312,16 @@ Maximum total tokens across all compiled context layers.
 
 Maximum number of LLM → tool → LLM cycles per turn. Prevents infinite tool-use loops.
 
+### `pipeline.history`
+
+The session summarizer records a cumulative checkpoint. SR2 restores the protected opening prompt, the latest valid summary and the remaining messages without executing tools again.
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `restore` | `true` | Load the conversation from the provenance store. With `false`, start empty and suppress restore notices. Archive writes and turn numbering continue. |
+| `cancelled_marker` | `[This turn was cancelled before it finished.]` | Assistant text appended when a turn is cancelled mid-flight. |
+| `interrupted_marker` | `[This turn was interrupted by a restart before it finished.]` | Assistant text closing a crashed turn found at rebuild (was `agent.resume.interrupted_marker`). |
+
 ### `pipeline.layers` (list[LayerConfig])
 
 Ordered list of context compilation layers. Each layer:
@@ -318,6 +372,34 @@ A summariser subscribed to `token_threshold` or `overflow` compacts on every cro
 | `model` | `default` | Key under `models` for the summary call; it goes through that model's context guard |
 
 The first user message with real text is never summarised. A previous summary falls inside the next span and is summarised again. Pair this with `models.default.context_safety_ratio` so the provider guard sheds before the endpoint rejects a request.
+
+#### Reasoning retention
+
+Off by default. On a long build the assistant's thinking blocks stay in every subsequent request (`replay_reasoning: true`, the default), which can be a large fraction of the context. A `reasoning_retention` transformer on the layer holding the `session` resolver rewrites prior turns' reasoning after each turn completes (`turn_end`, before the next request is compiled):
+
+- `mode: strip` removes every thinking block from assistant messages; the assistant text and tool calls are unchanged.
+- `mode: summarize` replaces each assistant message's thinking with one user message placed immediately after it — `summary_header`, then an LLM summary of the concatenated thinking, produced by the agent's default model (or the `model` key, which goes through that model's context guard).
+
+Neither mode ever touches tool-call messages, tool results, assistant text or user content. A summary is computed once: the transformer recognises its own `summary_header` output and skips already-summarised messages, so a resumed session rebuilt from history is not re-summarised. On summary failure (call raised, empty text, or a summary not smaller than the thinking) the content is left unchanged and a WARNING names the cause; nothing is retried within the same turn. It composes with the `summarize` compaction transformer — the compactor never inspects thinking blocks.
+
+```yaml
+      transformers:
+        - name: reasoning_retention
+          type: reasoning_retention
+          subscriptions: [{event: turn_end}]
+          config:
+            mode: summarize
+            summary_header: "[Reasoning summary]"
+            summarization_prompt: "Summarise this reasoning concisely in one or two sentences."
+```
+
+| `config` key | Default | Description |
+|--------------|---------|-------------|
+| `mode` | `strip` | `strip` removes thinking blocks; `summarize` replaces them with a headed summary user message |
+| `summary_header` | `"[Reasoning summary]"` | First line of the summary message; also how already-summarised messages are recognised |
+| `summarization_prompt` | `"Summarise this reasoning concisely in one or two sentences."` | System prompt of the summary call (`mode: summarize` only) |
+| `model` | `default` | Key under `models` for the summary call; it goes through that model's context guard |
+
 
 #### Resolver types
 
@@ -628,6 +710,7 @@ zulip:
   tool_result_error_line: "✖ `{name}` - `{content}`"
   handoff_start_message: "→ {agent} took over ({frame_id})"
   handoff_end_message: "← {agent}: {status} in {duration}"
+  handoff_indicator_message: "⚙ {agent} running · {tool_count} · {elapsed}"
   stop_handoff_message: "⏹ stopped {agent}"
   stop_turn_message: "⏹ stopped"
   stop_idle_message: "nothing running"
@@ -635,6 +718,8 @@ zulip:
   model_list_message: "Available models: {names}"
   model_unknown_message: "Unknown model '{name}'. Available: {names}"
   model_switched_message: "Switched to model '{name}'."
+  model_temporary_message: "SR2_ACTIVE_MODEL_FILE is unset. Restarting will undo this switch."
+  model_save_failed_message: "Could not save the model selection. Model unchanged."
 ```
 
 | Field | Type | Default | Description |
@@ -665,6 +750,7 @@ zulip:
 | `tool_result_error_line` | str | ``"✖ `{name}` - `{content}`"`` | Stream mode: the line a failed tool result appends; same placeholders as `tool_result_ok_line`. Direct mode ignores it |
 | `handoff_start_message` | str | `"→ {agent} took over ({frame_id})"` | Stream mode: posted in the topic when a handoff takes over; `{agent}` and `{frame_id}` are filled from the handoff event. Direct mode ignores it |
 | `handoff_end_message` | str | `"← {agent}: {status} in {duration}"` | Stream mode: posted in the topic when a handoff returns; `{agent}`, `{status}` and the rounded `{duration}` in minutes and seconds are filled from the handoff event. Direct mode ignores it |
+| `handoff_indicator_message` | str | `"⚙ {agent} running · {tool_count} · {elapsed}"` | Stream mode: while a handoff runs, the topic's progress placeholder shows this instead of the caller's own progress; `{agent}` is the running role, `{tool_count}` the forwarded foreign tool events so far, `{elapsed}` the rounded time since the handoff started in minutes and seconds. Reverts to the normal progress render when the handoff returns. Direct mode ignores it |
 | `stop_handoff_message` | str | `"⏹ stopped {agent}"` | Stream mode: reply to `!stop` after cancelling this topic's active handoff. Direct mode ignores it |
 | `stop_turn_message` | str | `"⏹ stopped"` | Stream mode: reply to `!stop` after cancelling this topic's running turn and queued turns. Direct mode ignores it |
 | `stop_idle_message` | str | `"nothing running"` | Stream mode: reply to `!stop` when this topic has no running turn. Direct mode ignores it |
@@ -672,6 +758,8 @@ zulip:
 | `model_list_message` | str | `"Available models: {names}"` | Reply to a bare `!model`; `{names}` is the comma-separated profile names in declaration order |
 | `model_unknown_message` | str | `"Unknown model '{name}'. Available: {names}"` | Reply to `!model <name>` when no profile has that name; `{name}` is the requested name and `{names}` the profile list |
 | `model_switched_message` | str | `"Switched to model '{name}'."` | Reply after `!model <name>` switches the active profile; `{name}` is the new profile |
+| `model_temporary_message` | str | `"SR2_ACTIVE_MODEL_FILE is unset. Restarting will undo this switch."` | Appended when no pointer path is configured. The switch applies across topics until restart. |
+| `model_save_failed_message` | str | `"Could not save the model selection. Model unchanged."` | A configured pointer could not be replaced. Use a writable directory for the agent's `SR2_ACTIVE_MODEL_FILE`. On startup the CLI reads the saved profile. |
 
 For direct mode, replace the Zulip block with a minimal configuration like this example, substituting the intended human's user ID for `8`:
 
@@ -1136,10 +1224,7 @@ systemctl --user restart sr2-discord@<agent>
   hold a stable LLM handle whose target is swapped underneath them, so you do
   not have to start a new conversation for a corrected `base_url` to take
   effect.
-- **A pipeline edit costs no history.** The conversation transcript is owned
-  outside SR2 and re-seeded on every turn, so rebuilding a session's SR2 loses
-  no messages. The rebuild is deferred to that session's next turn, so a reply
-  that is mid-stream is never disturbed.
+- **Pipeline changes apply on the next turn.** With restoration enabled, the rebuilt SR2 loads the conversation from the Runtime’s provenance store. An answer already streaming can finish uninterrupted.
 - **A tool that fails to construct costs you that tool, not the bot.** On
   reload the failure is logged and the previous registration (if any) stays.
   At *startup* the same failure is fatal — a config that cannot build should

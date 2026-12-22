@@ -228,9 +228,9 @@ async def test_followup_turn_replays_image_as_block_not_base64_text() -> None:
 async def test_cold_restore_seeds_image_as_block() -> None:
     llm = _CapturingLLM()
     session = _session(llm)
-    # A stored prior exchange containing an image block, exactly what a
-    # restore admits into Session.history.
-    session.history.extend(
+    # spctr-47: a stored prior exchange enters through SR2's import — the
+    # in-memory archive round-trips the image block back into context.
+    await session.sr2.import_history(
         [
             Message(role="user", content=[TextBlock(text="earlier look"), *_blocks(IMG_A)]),
             Message(role="assistant", content=[TextBlock(text="I saw it")]),

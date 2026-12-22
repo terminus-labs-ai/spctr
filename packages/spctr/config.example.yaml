@@ -7,11 +7,9 @@
 agent:
   name: my-agent
 
-  # Restore Zulip topic/DM history from the provenance archive at Session creation.
-  # agent.resume.enabled: false starts empty and suppresses restore notices.
+  # SR2 owns conversation history: it loads each frame's conversation from
+  # the provenance store. Configure restoration and markers in pipeline.history.
   resume:
-    enabled: true
-    interrupted_marker: "[This turn was interrupted by a restart before it finished.]"
     restore_failed_notice: "Earlier context for this conversation could not be restored."
 
   # Recurring scheduled jobs: one switch enables BOTH the schedule tool
@@ -130,6 +128,7 @@ agent:
 repl_handoff_start: "→ {agent} took over · {frame_id}"
 repl_handoff_end: "← {agent} · {status} · {duration}"
 repl_handoff_stop: "⏹ Stopping {agent}…"
+repl_handoff_indicator: "{agent} running · {frame_id} · {elapsed}"
 
 # LLM endpoints. "default" is required. Additional named endpoints are optional.
 models:
@@ -143,6 +142,12 @@ models:
 pipeline:
   token_budget: 200000
   max_tool_iterations: 40   # max LLM → tool → LLM cycles per turn (SR2 enforces this)
+
+  # SR2 restores the session and marks cancelled or interrupted turns.
+  # history:
+  #   restore: true                    # false: start empty, seat numbering only
+  #   cancelled_marker: "[This turn was cancelled before it finished.]"
+  #   interrupted_marker: "[This turn was interrupted by a restart before it finished.]"
 
   layers:
     # System prompt layer
@@ -187,6 +192,21 @@ pipeline:
             retry_growth_tokens: 10000  # after a failed summary, wait for this much growth
             summarization_prompt: "Summarize the earlier conversation and tool work concisely, keeping file paths, decisions and open problems."
             summary_header: "[Summary of {count} earlier messages]"
+        # Reasoning retention (off by default): after each turn completes,
+        # rewrite prior turns' thinking in the session history. mode: strip
+        # drops every ThinkingBlock; mode: summarize replaces each assistant
+        # message's thinking with a user message ([Reasoning summary] + a
+        # one-line LLM summary). Tool calls, tool results and assistant text
+        # are never touched. Summaries are computed once — the transformer
+        # skips messages it has already summarised, so resumed sessions are
+        # equivalent.
+        # - name: reasoning_retention
+        #   type: reasoning_retention
+        #   subscriptions: [{event: turn_end}]
+        #   config:
+        #     mode: summarize
+        #     summary_header: "[Reasoning summary]"
+        #     summarization_prompt: "Summarise this reasoning concisely in one or two sentences."
 
 # Lifecycle hooks (spc-1180): event name -> ordered list of hook entries.
 # Each entry runs a shell command; the event payload is passed as JSON on
@@ -248,6 +268,7 @@ pipeline:
 #   tool_result_error_line: "✖ `{name}` - `{content}`"
 #   handoff_start_message: "→ {agent} took over ({frame_id})"
 #   handoff_end_message: "← {agent}: {status} in {duration}"
+#   handoff_indicator_message: "⚙ {agent} running · {tool_count} · {elapsed}"
 #   stop_handoff_message: "⏹ stopped {agent}"
 #   stop_turn_message: "⏹ stopped"
 #   stop_idle_message: "nothing running"
@@ -255,6 +276,8 @@ pipeline:
 #   model_list_message: "Available models: {names}"
 #   model_unknown_message: "Unknown model '{name}'. Available: {names}"
 #   model_switched_message: "Switched to model '{name}'."
+#   model_temporary_message: "SR2_ACTIVE_MODEL_FILE is unset. Restarting will undo this switch."
+#   model_save_failed_message: "Could not save the model selection. Model unchanged."
 
 # Direct-mode alternative: replace the Zulip block above; --interface zulip selects it.
 # Example peer 8 is a placeholder: use the intended human's user ID.

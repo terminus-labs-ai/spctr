@@ -168,8 +168,10 @@ class TestSessionIdSetterClosesPreviousLog:
 
         _assert_released(first)
 
-    async def test_discord_channel_switch_releases_previous_log(self, log_dir):
-        from spctr.interfaces.discord.session_map import ChannelSession
+    async def test_discord_channel_session_opens_its_own_log(self, log_dir):
+        """spctr-47: a channel Session is an additional frame, not a
+        replacement — its log opens alongside the facade's, which stays
+        live (each frame owns its own log file)."""
         from tests.test_session_reset_log import _start_discord
 
         agent = _agent()
@@ -177,9 +179,11 @@ class TestSessionIdSetterClosesPreviousLog:
         (first,) = _files(log_dir)
         _assert_live(first)
 
-        iface._restore_history(ChannelSession(channel_id=42, session_id="discord-42"))
+        iface._channel_session(42)  # creates the channel's Session+log
 
-        _assert_released(first)
+        (second,) = _new_files(log_dir, [first])
+        _assert_live(first)   # the facade's frame log is still its own
+        _assert_live(second)
 
 
 # ---------------------------------------------------------------------------

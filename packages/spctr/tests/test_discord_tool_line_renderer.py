@@ -51,7 +51,7 @@ def _make_mock_agent(events: list) -> MagicMock:
     agent.history = []
     agent.session_id = "discord-renderer-test"
     _seed_resume_doubles(agent)
-    agent.stream_message = _scripted_stream(events)
+    agent._turn_events = _scripted_stream(events)
     return agent
 
 
@@ -124,7 +124,7 @@ async def _drive(
     agent.history = []
     agent.session_id = "discord-renderer-test"
     _seed_resume_doubles(agent)
-    agent.stream_message = _scripted_stream(events, progress_after)
+    agent._turn_events = _scripted_stream(events, progress_after)
     with patch("spctr.interfaces.discord.interface.DiscordBotAdapter") as MockAdapter:
         mock_adapter = _make_mock_adapter()
         MockAdapter.return_value = mock_adapter

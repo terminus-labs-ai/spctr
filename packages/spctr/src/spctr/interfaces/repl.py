@@ -32,9 +32,12 @@ import os
 import re
 import signal
 import textwrap
+import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Callable, Iterable
+from uuid import uuid4
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import Completer, Completion, FuzzyWordCompleter
@@ -51,7 +54,6 @@ from rich.text import Text
 from sr2.models import TextBlock
 from spctr.config import SpctrConfig
 from spctr.core import RunContext, RunMode
-from spctr.resume import load_resumable_history
 from spctr.session import HandoffHandle
 from spctr.events import (
     AgentDone,
@@ -448,6 +450,17 @@ def _mint_repl_key(name: str, now: datetime | None = None) -> str:
     return f"{name}-repl-{moment.strftime('%Y%m%d-%H%M%S')}"
 
 
+def _turn_end_stamp() -> str:
+    """Turn-end wall-clock stamp: ``YYYY-MM-DD HH:MM``, machine-local (spctr-43).
+
+    Same format as the ``/resume`` listing rows (``render_session_listing``);
+    the machine's own system timezone decides the offset — no config key, no
+    ZoneInfo lookup.  Local-time precedents in this file: ``_mint_repl_key``
+    (naive-local) and the listing rows (local).
+    """
+    return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
+
+
 def _needs_repl_key(session_id: str, name: str) -> bool:
     """True when ``session_id`` is still the constructed default identity.
 
@@ -458,13 +471,20 @@ def _needs_repl_key(session_id: str, name: str) -> bool:
     return session_id == f"{name}-default"
 
 
+async def _import_session(agent: "Agent", messages: list) -> None:
+    """Each /load gets a fresh key, even within the same clock second."""
+    key = f"{_mint_repl_key(agent.config.agent.name)}-{uuid4().hex}"
+    await agent.import_history(messages, session_id=key)
+
+
 def _is_repl_minted_key(session_id: str, name: str) -> bool:
     """True when ``session_id`` was minted by this interface (``/new``).
 
     ``/new`` replaces a key the REPL minted (``<name>-repl-<stamp>``) with a
     fresh stamp; a key the operator supplied keeps the shipped fallback.
     """
-    return re.match(rf"^{re.escape(name)}-repl-\d{{8}}-\d{{6}}$", session_id) is not None
+    pattern = rf"{re.escape(name)}-repl-\d{{8}}-\d{{6}}(?:-[0-9a-f]{{32}})?"
+    return re.fullmatch(pattern, session_id) is not None
 
 
 def render_session_listing(
@@ -594,16 +614,6 @@ def render_page_result(
     return render_session_listing(summaries, current_session_id, page=page, **render_kwargs)
 
 
-def _max_archived_turn(history: list) -> int:
-    """Highest turn number a reconstructed history covers (pair-count - 1).
-
-    The reconstruction emits exactly two messages per archived turn, so the
-    pair count IS the turn count; an empty history means no archived turn
-    (turn_seq -1, the engine's pre-first-turn state).
-    """
-    return max(0, len(history) // 2) - 1
-
-
 def render_replay_items(history: list) -> list[object]:
     """Pure replay logic for the post-takeover transcript — no I/O (FR 13).
 
@@ -654,6 +664,21 @@ def _format_handoff_duration(duration_s: float) -> str:
     return f"{minutes}m {seconds}s"
 
 
+@dataclass
+class _HandoffState:
+    """Mutable per-handoff bookkeeping for one running indicator (spctr-59).
+
+    The ``AgentHandoffStart`` event stays a pure signal; this private state
+    class holds what the turn loop mutates while the handoff runs
+    (spctr-44 finding F2).  Field-parallel with the Zulip interface's copy.
+    """
+
+    agent: str
+    frame_id: str
+    started_at: float
+    tool_events: int = 0
+
+
 def render_handoff_start(
     agent: str, frame_id: str, template: str | None = None
 ) -> str:
@@ -674,6 +699,19 @@ def render_handoff_end(
         agent=agent,
         status=status.upper(),
         duration=_format_handoff_duration(duration_s),
+    )
+
+
+def render_handoff_indicator(
+    agent: str, frame_id: str, elapsed_s: float, template: str | None = None
+) -> str:
+    """The persistent streaming-frame line for a running handoff (spctr-44)."""
+    if template is None:
+        template = _handoff_template("repl_handoff_indicator")
+    return template.format(
+        agent=agent,
+        frame_id=frame_id,
+        elapsed=_format_handoff_duration(elapsed_s),
     )
 
 
@@ -746,9 +784,14 @@ class REPLInterface:
 
     name = "repl"
 
-    def __init__(self, console: Console | None = None) -> None:
+    def __init__(
+        self, console: Console | None = None, clock: Callable[[], float] = time.monotonic
+    ) -> None:
         self._running = False
         self.console: Console = console or Console(soft_wrap=True)
+        # Monotonic clock for the handoff indicator's elapsed time
+        # (spctr-44); a test seam, like the Zulip interface's `clock`.
+        self._monotonic = clock
         self._session: PromptSession | None = None
         self._stop_event: asyncio.Event | None = None
         # Snapshot fetched by the last /resume listing, so /resume <idx>
@@ -959,11 +1002,25 @@ class REPLInterface:
         total_tool_calls = 0
         stream_exc: Exception | None = None
         committed_any = False
+        # spctr-44: the running handoff while one is active (AC1).  Set on
+        # AgentHandoffStart from the event and cleared on AgentHandoffEnd, so
+        # an ordinary turn never sees it and renders byte-identically (AC3).
+        # spctr-59 F2: private state, never the event object itself.
+        handoff: _HandoffState | None = None
 
         from rich.live import Live
 
+        def _handoff_indicator() -> str:
+            """The running handoff's line, elapsed computed at draw time."""
+            return render_handoff_indicator(
+                handoff.agent,
+                handoff.frame_id,
+                self._monotonic() - handoff.started_at,
+                agent.config.repl_handoff_indicator,
+            )
+
         def _frame() -> Text:
-            """The live scratch frame: a tail of thinking + text that fits on screen.
+            """The live scratch frame: handoff indicator + thinking + text.
 
             Two rows of headroom below the cap keep the frame strictly shorter
             than the terminal even as the prompt and status lines move around,
@@ -973,10 +1030,16 @@ class REPLInterface:
             width = size.width
             max_rows = max(3, size.height - 4)
 
+            out = Text()
+            # The persistent running-handoff line stays at the top of the
+            # frame so the running agent is visible at any moment (spctr-44).
+            if handoff is not None:
+                out.append(_handoff_indicator(), style="yellow")
+                out.append("\n")
+
             body = _tail_rows("".join(text_acc), width, max_rows) if text_acc else ""
             remaining = max_rows - _rows(body, width) if body else max_rows
 
-            out = Text()
             if thinking_acc and remaining > 1:
                 head = _tail_rows("".join(thinking_acc), width, remaining - 1)
                 if head:
@@ -1014,7 +1077,16 @@ class REPLInterface:
         # transient=True: the scratch frame erases itself on exit.  Combined
         # with the row cap in _frame() that erase is always complete, which is
         # what keeps the streamed (unparsed) copy out of scrollback.
-        with Live(_frame(), console=self.console, transient=True) as live:
+        # refresh_per_second=1000 (spctr-44): the running-handoff indicator's
+        # elapsed must redraw promptly when a forwarded event arrives.  Rich's
+        # refresh timer skips updates that land less than one interval after
+        # the previous refresh — at the default 4/s a foreign tool event
+        # during a fast-handling consumer could sit un-drawn for 250ms — and
+        # Rich coalesces same-content frames, so the no-handoff case (AC3)
+        # still never repaints.
+        with Live(
+            _frame(), console=self.console, transient=True, refresh_per_second=1000
+        ) as live:
             try:
                 async for ev in agent.stream_message(text):
                     if isinstance(ev, AgentHandoffStart):
@@ -1024,7 +1096,28 @@ class REPLInterface:
                             ev.frame_id,
                             agent.config.repl_handoff_start,
                         ))
+                        # Keep the frame showing who is running while the
+                        # handoff lasts (spctr-44, AC1).  `started_at` is the
+                        # event arrival on the same monotonic clock the
+                        # indicator reads, held on a private _HandoffState so
+                        # the event stays an unmutated signal (spctr-59 F2);
+                        # HandoffHandle.started stays untouched (FR 7).
+                        handoff = _HandoffState(
+                            agent=ev.agent,
+                            frame_id=ev.frame_id,
+                            started_at=self._monotonic(),
+                        )
+                        # Re-render on each forwarded foreign event so the
+                        # indicator's elapsed time visibly advances during a
+                        # long handoff; caller events (frame_id None) render
+                        # as they always did.
+                        if ev.frame_id is not None:
+                            live.update(_frame())
                     elif isinstance(ev, AgentHandoffEnd):
+                        # The indicator leaves the frame before the return
+                        # line prints (AC1).
+                        handoff = None
+                        live.update(_frame())
                         _commit(live)
                         self.console.print(render_handoff_end(
                             ev.agent,
@@ -1081,7 +1174,7 @@ class REPLInterface:
             self.console.print(
                 f"[dim]— {_agent_name(agent)}"
                 f" · session {session_id[:8]} · {msg_count} msgs · {total_tool_calls} tools"
-                f" · ~{est_tokens} tok est. —[/dim]"
+                f" · ~{est_tokens} tok est. · ended {_turn_end_stamp()} —[/dim]"
             )
 
     # ------------------------------------------------------------------
@@ -1342,59 +1435,34 @@ class REPLInterface:
             self.console.print(markup, style=style or None)
 
     async def _takeover(self, agent: "Agent", store, session_id: str) -> None:
-        """Restore one archived session's history, then adopt its key.
-
-        The restore reads the target's archive *before* the identity switch
-        through the increment-1 reconstruction, so an unknown or empty key
-        fails without touching the running conversation (FR 11).  Archive
-        continuation deliberately stays deferred: the adopted Session runs
-        its existing first-turn ``continue_archive``, which then reads the
-        adopted key and numbers the next turn above the archived maximum.
-        """
-        from spctr.config import ResumeConfig
-
-        resume_config = getattr(
-            getattr(agent, "config", None), "agent", None
-        )
-        resume_config = getattr(resume_config, "resume", None) or ResumeConfig()
+        """Adopt the key only once SR2 has loaded a nonempty archive."""
         try:
-            result = await load_resumable_history(store, session_id, resume_config)
-        except Exception:  # defensive: the loader already traps its reads
+            result = await agent.restore_history(session_id)
+        except Exception:  # defensive: surface a read failure, no switch
             self.console.print(f"[red]Could not restore {session_id}.[/red]")
             return
-        if result.restore_failed:
-            # Distinct from an empty archive so the line names the actual
-            # condition (a read failure never claims "no conversation").
+        if result.failed:
             self.console.print(
                 f"[red]Could not read the archive for {session_id}[/red] "
                 "[dim](restore failed, empty history) — no switch.[/dim]"
             )
             return
-        if not result.history:
+        if not result.messages:
             self.console.print(f"[red]No archived conversation for {session_id}.[/red]")
             return
-
-        agent.session_id = session_id
-        agent.history[:] = result.history
-        # Continuation state belongs to the identity that was just replaced.
-        # The identity switch itself replaces the Session (fresh SR2, nothing
-        # seeded); re-seat the adopted key's turn number at the archived max
-        # (turns 0..N, so the next turn is N+1) — exactly what this key's
-        # first-turn ``continue_archive`` would have seeded.
-        agent.seed_turn_seq(_max_archived_turn(result.history))
         self._listing = []
         markup, style = render_takeover_line(
             session_id,
-            len(result.history),
+            result.messages,
             interrupted=result.interrupted,
-            restore_failed=result.restore_failed,
+            restore_failed=result.failed,
         )
         self.console.print(markup, style=style or None)
         # FR 13: the transcript the terminal lost on restart, replayed below
         # the takeover line.  Presentation only — every item comes from the
-        # history already adopted above; the interrupted-turn marker needs no
+        # conversation SR2 just loaded; the interrupted-turn marker needs no
         # special case because it is that history's final assistant message.
-        for item in render_replay_items(result.history):
+        for item in render_replay_items(agent.history):
             self.console.print(item)
 
     async def _cmd_save(self, agent: "Agent", arg: str | None) -> None:
@@ -1412,7 +1480,7 @@ class REPLInterface:
             return
         try:
             messages = load_session(path)
-            agent.history = messages
+            await _import_session(agent, messages)
             self.console.print(f"[green]Session loaded from {path} ({len(messages)} messages)[/green]")
         except Exception as e:
             self.console.print(f"[red]Error loading session: {e}[/red]")

@@ -265,7 +265,7 @@ async def _run_sr2_turn(
     if disable_post_process:
         _no_extra_store_writes(sr2)
     if seed:
-        sr2.seed_session(list(seed))
+        await sr2.import_history(list(seed))
     events = [e async for e in sr2.turn(make_user_input("hello there"), origin=ORIGIN)]
     assert any(e.type == "end" for e in events), "turn must complete"
     await sr2.aclose()

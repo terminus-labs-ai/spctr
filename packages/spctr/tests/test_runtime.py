@@ -21,6 +21,10 @@ import pytest
 
 from sr2.models import Message, TextBlock, ToolResultBlock, ToolUseBlock
 from sr2.protocols.llm import CompletionRequest, CompletionResponse, StreamEvent
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sr2_turn_double import attach, record_turn  # noqa: E402
 from spctr.config import AgentConfig, McpServerConfig, ModelConfig, SpctrConfig
 from spctr.core import TurnResult
 
@@ -50,15 +54,8 @@ def _make_config(**agent_kwargs) -> SpctrConfig:
 def _mock_sr2(turn_events: list[StreamEvent] | None = None) -> MagicMock:
     """Return a mock SR2 instance whose turn() yields given events."""
     events = turn_events or [StreamEvent(type="text", text="Hello!"), StreamEvent(type="end")]
-    sr2 = MagicMock()
-    sr2.continue_archive = AsyncMock()
-    sr2.seed_session = MagicMock()
-
-    async def _stream_gen(user_input):
-        for ev in events:
-            yield ev
-    sr2.turn = _stream_gen
-
+    sr2 = attach(MagicMock())
+    sr2.turn = sr2._round(events)
     return sr2
 
 
@@ -237,8 +234,8 @@ class TestRuntimeNewSession:
     def test_new_session_creates_independent_sr2_instances(self):
         from spctr.runtime import Runtime
 
-        mock_sr2_a = MagicMock()
-        mock_sr2_b = MagicMock()
+        mock_sr2_a = attach(MagicMock())
+        mock_sr2_b = attach(MagicMock())
 
         with patch("spctr.live_llm.LiteLLMCallable"):
             with patch("spctr.session.SR2", side_effect=[mock_sr2_a, mock_sr2_b]):
@@ -270,7 +267,7 @@ class TestSessionInit:
         from spctr.runtime import Runtime
 
         with patch("spctr.live_llm.LiteLLMCallable"):
-            with patch("spctr.session.SR2"):
+            with patch("spctr.session.SR2", return_value=attach(MagicMock())):
                 runtime = Runtime(config=_make_config())
                 session = runtime.new_session(frame_id="f")
         assert session.history == []
@@ -338,14 +335,14 @@ class TestSessionLock:
 
         events = [StreamEvent(type="text", text="ok"), StreamEvent(type="end")]
 
-        async def _slow_turn(user_input):
+        mock_sr2 = attach(MagicMock())
+
+        async def _slow_turn(user_input=None, **_kw):
             await asyncio.sleep(0.01)
+            record_turn(mock_sr2._history, user_input, events)
             for ev in events:
                 yield ev
 
-        mock_sr2 = MagicMock()
-        mock_sr2.continue_archive = AsyncMock()
-        mock_sr2.seed_session = MagicMock()
         mock_sr2.turn = _slow_turn
 
         with patch("spctr.live_llm.LiteLLMCallable"):
@@ -374,8 +371,7 @@ class TestAgentBackwardCompat:
 
     def test_agent_still_has_history(self):
         from spctr.agent import Agent
-        with patch("spctr.session.SR2") as MockSR2:
-            MockSR2.return_value = MagicMock()
+        with patch("spctr.session.SR2", return_value=attach(MagicMock())):
             agent = Agent(config=_make_config())
         assert isinstance(agent.history, list)
 
@@ -705,19 +701,11 @@ class TestSessionIsolation:
 
         events = [StreamEvent(type="text", text="ok"), StreamEvent(type="end")]
 
-        async def _turn(user_input):
-            for ev in events:
-                yield ev
+        mock_sr2_a = attach(MagicMock())
+        mock_sr2_a.turn = mock_sr2_a._round(events)
 
-        mock_sr2_a = MagicMock()
-        mock_sr2_a.continue_archive = AsyncMock()
-        mock_sr2_a.seed_session = MagicMock()
-        mock_sr2_a.turn = _turn
-
-        mock_sr2_b = MagicMock()
-        mock_sr2_b.continue_archive = AsyncMock()
-        mock_sr2_b.seed_session = MagicMock()
-        mock_sr2_b.turn = _turn
+        mock_sr2_b = attach(MagicMock())
+        mock_sr2_b.turn = mock_sr2_b._round(events)
 
         with patch("spctr.live_llm.LiteLLMCallable"):
             with patch("spctr.session.SR2", side_effect=[mock_sr2_a, mock_sr2_b]):

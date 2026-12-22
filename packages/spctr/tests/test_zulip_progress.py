@@ -28,7 +28,7 @@ from spctr.events import (
 from spctr.interfaces.common import tail_for_stream
 from spctr.interfaces.zulip import ZulipConfig, ZulipInterface
 from spctr.interfaces.zulip.client import ZulipCredentials
-from spctr.resume import ResumeResult
+from sr2 import LoadResult
 
 DIEGO_ID = 8
 BOT_ID = 9
@@ -63,8 +63,15 @@ async def _yield_to_loop(times: int = 3) -> None:
 
 
 class _FakeSession:
-    async def restore_history(self) -> ResumeResult:
-        return ResumeResult([], interrupted=False, restore_failed=False)
+    async def restore_history(self) -> LoadResult:
+        return LoadResult(0, interrupted=False, failed=False)
+
+    async def _import_history(self, messages):
+        self.history = getattr(self, "history", []) + list(messages)
+
+    @property
+    def sr2(self):
+        return SimpleNamespace(import_history=self._import_history)
 
     def __init__(self, clock: list[float], script: list[tuple[float, Any]]):
         self._clock = clock

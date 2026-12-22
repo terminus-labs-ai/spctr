@@ -245,7 +245,7 @@ class TestDiscordSessionSwitch:
         (first,) = _files(log_dir)
         capsys.readouterr()
 
-        iface._restore_history(ChannelSession(channel_id=42, session_id="discord-42"))
+        iface._channel_session(42)  # spctr-47: creates the channel's Session+log
 
         new = _new_files(log_dir, [first])
         assert len(new) == 1, new

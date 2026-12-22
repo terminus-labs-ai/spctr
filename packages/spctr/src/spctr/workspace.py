@@ -10,19 +10,27 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from spctr.tools.workspace_floor import parse_workspace_roots
+
 
 def resolve_workspace_root() -> Path:
     """Resolve the workspace root from environment.
 
     Priority:
     1. ``SR2_WORKSPACE`` env var — set by harbinger for worktree isolation.
+       Multi-root values (spc-1200, colon-separated) anchor at the first
+       root, matching the workspace-floor contract the disk tools use —
+       never treat the whole string as one literal path (a literal
+       ``/workspace:/home/x/.sr2`` made the Discord inbox mkdir a
+       read-only ``/workspace:`` and every attachment failed with
+       ``Errno 30``).
     2. ``os.getcwd()`` — standalone behavior (preserves current cwd as root).
 
     Returns an absolute, canonicalized Path.
     """
     raw = os.environ.get("SR2_WORKSPACE")
     if raw:
-        return Path(raw).resolve()
+        return parse_workspace_roots(raw)[0]
     return Path.cwd().resolve()
 
 

@@ -30,6 +30,7 @@ which this change leaves untouched.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 import json
 import time
 from typing import Any
@@ -51,7 +52,7 @@ from spctr.interfaces.zulip.config import (
     bot_ids_from_registration,
     validate_direct_mode,
 )
-from spctr.resume import ResumeResult
+from sr2 import LoadResult
 
 # Identities mirror the spec's Dependencies (Miranda bot 9, Diego 8).
 BOT_ID = 9
@@ -399,8 +400,15 @@ def _dm_interface(patched_credentials, client: FakeDMClient, monkeypatch, config
 
 
 class StubSession:
-    async def restore_history(self) -> ResumeResult:
-        return ResumeResult([], interrupted=False, restore_failed=False)
+    async def restore_history(self) -> LoadResult:
+        return LoadResult(0, interrupted=False, failed=False)
+
+    async def _import_history(self, messages):
+        self.history = getattr(self, "history", []) + list(messages)
+
+    @property
+    def sr2(self):
+        return SimpleNamespace(import_history=self._import_history)
 
     def __init__(self, reply: str = "reply-text") -> None:
         self.reply = reply

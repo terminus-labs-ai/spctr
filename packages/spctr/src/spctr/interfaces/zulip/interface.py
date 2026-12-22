@@ -92,9 +92,13 @@ import asyncio
 import collections
 import enum
 import logging
+import os
+import tempfile
 import time
 import urllib.parse
+from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from spctr.core import RunContext, RunMode
@@ -134,6 +138,7 @@ from spctr.reminders import (
 )
 from spctr.reminders import tool as reminders_tool
 from spctr.schedules import Schedule, ScheduleEngine
+from spctr.interfaces.interface_tools import register_guidance_section
 from spctr.tools.schedule_tool import (
     ScheduleOrigin,
     ScheduleTurnScope,
@@ -153,6 +158,24 @@ _PROBE_FAILURE_TEXT = (
 
 #: FR 36: how many handled message ids the live-duplicate check remembers.
 _HANDLED_IDS_BOUND = 1000
+
+# Self-identity guidance section (spctr-38, FR 5): static text owned by
+# this interface, registered into the interface_tools registry. The
+# self_identity resolver renders ONLY this section on zulip turns.
+# Deliberately names no file-transport tool: none is registered on zulip
+# yet (the upload tool arrives in a later slice, FR 6), and guidance must
+# never tell the agent about tools it is not offered.
+_ZULIP_GUIDANCE = """\
+## Zulip interface
+
+- **Reply where the request came from.** Your reply goes to the
+  stream/topic the request came from — do not reply in other streams or
+  topics.
+- **State file paths as paths.** There is no file-attachment transport on
+  Zulip: when you produce or reference a file, state its path in the
+  message so the recipient can fetch it."""
+
+register_guidance_section("zulip", _ZULIP_GUIDANCE)
 
 
 def _expand_schedule_topic(topic: str) -> str:
@@ -196,6 +219,21 @@ def _format_handoff_duration(duration_s: float) -> str:
     return f"{minutes}m {seconds}s"
 
 
+@dataclass
+class _HandoffState:
+    """Mutable per-handoff bookkeeping for one running indicator (spctr-59).
+
+    The ``AgentHandoffStart`` event stays a pure signal; this private state
+    class holds what the placeholder mutates while the handoff runs
+    (spctr-44 finding F2).
+    """
+
+    agent: str
+    frame_id: str
+    started_at: float
+    tool_events: int = 0
+
+
 class _ProgressView:
     """Live progress of one turn's placeholder (spc-1015, Discord parity).
 
@@ -222,6 +260,40 @@ class _ProgressView:
         self._text = ""
         self._last_text_edit: float | None = None
         self._pending: asyncio.Task | None = None
+        # spctr-44: while set, renders show the running-handoff indicator
+        # instead of the caller's own tool lines and text.
+        self._handoff: _HandoffState | None = None
+
+    def handoff_start(self, event: AgentHandoffStart) -> None:
+        """Switch the placeholder to the running-handoff indicator (spctr-44).
+
+        Foreign tool events count toward the indicator but never join
+        ``_lines``: when the handoff ends, the reverted render must show the
+        caller's own progress alone.  The bookkeeping lives on a private
+        ``_HandoffState`` (spctr-59 F2), never stamped onto the event.
+        """
+        self._handoff = _HandoffState(
+            agent=event.agent,
+            frame_id=event.frame_id,
+            started_at=self._now(),
+            tool_events=0,
+        )
+        self._render()
+
+    def handoff_tool_event(self) -> None:
+        """Count one forwarded tool event and re-render the indicator.
+
+        A no-op outside an active handoff, so the foreign-event branch of
+        the event loop cannot resurrect a dead indicator.
+        """
+        if self._handoff is not None:
+            self._handoff.tool_events += 1
+            self._render()
+
+    def handoff_end(self) -> None:
+        """Revert the placeholder to the caller-text render (spctr-44)."""
+        self._handoff = None
+        self._render()
 
     def tool_start(self, event: AgentToolStart) -> None:
         if not self._config.tool_embed_enabled:
@@ -268,12 +340,20 @@ class _ProgressView:
     def _render(self) -> None:
         if self._placeholder_id is None:
             return
-        content = render_progress_message(
-            self._lines,
-            self._text,
-            self._config.thinking_message,
-            self._config.max_message_length,
-        )
+        handoff = self._handoff
+        if handoff is not None:
+            content = self._config.handoff_indicator_message.format(
+                agent=handoff.agent,
+                tool_count=handoff.tool_events,
+                elapsed=_format_handoff_duration(self._now() - handoff.started_at),
+            )
+        else:
+            content = render_progress_message(
+                self._lines,
+                self._text,
+                self._config.thinking_message,
+                self._config.max_message_length,
+            )
         if self._pending is not None and not self._pending.done():
             self._pending.cancel()
         self._pending = asyncio.ensure_future(self._edit(content))
@@ -294,6 +374,22 @@ def topic_frame_id(agent_name: str, origin: str, channel_id: int, topic: str) ->
     """
     escaped = urllib.parse.quote(topic, safe="")
     return f"zulip:{agent_name}:{origin}#{channel_id}#{escaped}"
+
+
+def agent_agnostic_frame_id(frame_id: str, agent_names: set[str]) -> str | None:
+    """The spctr-47 form of a legacy per-agent Zulip frame id, or None.
+
+    Legacy ids are ``zulip:{agent}:{origin}#{channel}#{topic}``; the new
+    form drops the agent segment. Returns ``target`` when *frame_id* is a
+    legacy id naming one of *agent_names*, else None — the caller skips it.
+    """
+    if not frame_id.startswith("zulip:"):
+        return None
+    rest = frame_id[len("zulip:"):]
+    head, sep, tail = rest.partition(":")
+    if sep and head in agent_names and "#" in tail:
+        return f"zulip:{tail}"
+    return None
 
 
 class TopicOwner(enum.Enum):
@@ -1019,8 +1115,8 @@ class ZulipInterface:
         (``_active_model_override``) and re-applied after every
         whole-config reload, so the next batch's ``apply_config`` of the
         on-disk config (which carries the file's own ``active_model``)
-        never clobbers the switch. Restart clears the override; no
-        pointer file is written from this interface.
+        never clobbers the switch. On restart the CLI reads the saved
+        selection when SR2_ACTIVE_MODEL_FILE is configured.
         """
         name = parse_model_command(content)
         texts = self._config
@@ -1040,14 +1136,30 @@ class ZulipInterface:
                 texts.model_unknown_message.format(name=name, names=names),
             )
             return
+        pointer = os.environ.get("SR2_ACTIVE_MODEL_FILE")
+        if pointer:
+            path = Path(pointer)
+            try:
+                # Publish a complete selection or leave the old one intact.
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=path.parent, delete_on_close=False
+                ) as pending:
+                    pending.write(f"{name}\n")
+                    pending.close()
+                    os.replace(pending.name, path)
+            except OSError:
+                logger.warning("Could not save Zulip model selection", exc_info=True)
+                await self._send_reply(channel_id, topic, texts.model_save_failed_message)
+                return
         current = self._agent.config
         self._agent.apply_config(
             current.model_copy(update={"active_model": name})
         )
         self._active_model_override = name
-        await self._send_reply(
-            channel_id, topic, texts.model_switched_message.format(name=name)
-        )
+        reply = texts.model_switched_message.format(name=name)
+        if not pointer:
+            reply += "\n" + texts.model_temporary_message
+        await self._send_reply(channel_id, topic, reply)
 
     async def _owned_stop(
         self, channel_id: int, topic: str, content: Any
@@ -1437,8 +1549,18 @@ class ZulipInterface:
         caller with no routing read, which behaves as the explicit no-area.
         """
         session = self._agent.create_session(frame_id)
-        restored = await session.restore_history()
-        if restored.history or restored.restore_failed:
+        loaded = await session.restore_history()
+        if loaded.failed:
+            return session, set()
+        # spctr-47 (FR 15): the cold-topic trigger is "the conversation has
+        # no entries and the load did not fail". A reset topic still has a
+        # conversation head — its turns are rewound, so it renders no
+        # messages — and must NOT reach the platform fetch.
+        store = getattr(self._agent, "provenance_store", None)
+        head = (
+            await store.conversation_head(frame_id) if store is not None else None
+        )
+        if head is not None:
             return session, set()
         # A cold topic is read ONCE (FR 37): the fetch bounded to the
         # topic's newest ``history_restore_limit`` messages answers both
@@ -1477,16 +1599,25 @@ class ZulipInterface:
             return own or entry["id"] not in candidate_ids | {trigger_id}
 
         restorable = sorted(filter(_restorable, messages), key=lambda entry: entry["id"])
-        history = getattr(session, "history", None)
+        history: list[Message] = []
         for entry in restorable[-self._config.history_restore_limit:]:
-            if not isinstance(history, list):
-                break
             if self._bot_user_id is not None and entry.get("sender_id") == self._bot_user_id:
                 history.append(Message(role="assistant", content=[TextBlock(text=entry["content"])]))
                 continue
             sender = entry.get("sender_full_name") or str(entry.get("sender_id"))
             history.append(Message(role="user",
                                    content=[TextBlock(text=f"{sender}: {entry['content']}")]))
+        if history:
+            # spctr-47 (FR 13): SR2 owns history — the fetched backlog is
+            # imported, never written to a session list. A frame that
+            # picked up entries between load() and here stays with its
+            # store content.
+            from sr2.orchestrator import ConversationNotEmptyError
+
+            try:
+                await session.sr2.import_history(history)
+            except ConversationNotEmptyError:
+                pass
         session.set_run_context(
             RunContext(
                 interface="zulip",
@@ -1559,7 +1690,11 @@ class ZulipInterface:
                             agent=event.agent, frame_id=event.frame_id
                         )
                         await self._send_reply(channel_id, topic, text)
+                        # The placeholder carries the running-handoff
+                        # indicator until the frame returns (spctr-44, AC2).
+                        progress.handoff_start(event)
                     elif isinstance(event, AgentHandoffEnd):
+                        progress.handoff_end()
                         text = config.handoff_end_message.format(
                             agent=event.agent,
                             status=event.status,
@@ -1568,6 +1703,12 @@ class ZulipInterface:
                         await self._send_reply(channel_id, topic, text)
                     elif event.frame_id is not None:
                         # Foreign handoff frames never touch caller progress. (dec: dec-362)
+                        # While a handoff is active, foreign TOOL events only
+                        # tick the aggregate indicator — individual foreign
+                        # lines still never render (spctr-44 amends dec-362
+                        # for the aggregate only).
+                        if isinstance(event, (AgentToolStart, AgentToolResult)):
+                            progress.handoff_tool_event()
                         continue
                     elif isinstance(event, AgentTextDelta):
                         parts.append(event.text)

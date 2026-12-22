@@ -465,14 +465,20 @@ class TestNonOverlappingBehaviourUnchanged:
         assert CHANNEL_A in llm.typing_at_call["alpha-2"]
         assert CHANNEL_B in llm.typing_at_call["bravo-2"]
 
-    async def test_each_message_still_gets_its_own_log_file(self, log_dir):
+    async def test_each_channel_gets_its_own_log_file(self, log_dir):
+        """spctr-47: one Session log per channel — same-channel turns share it."""
         iface, _ = await _started(ContextEchoLLM())
 
         await _send(iface, "alpha-1", CHANNEL_A)
         await _send(iface, "alpha-2", CHANNEL_A)
+        await _send(iface, "bravo-1", CHANNEL_B)
 
-        a = _log_holding(log_dir, "alpha-1")
-        b = _log_holding(log_dir, "alpha-2")
-        assert a != b, "both turns landed in one log file"
-        assert [e["event"] for e in a].count("turn.start") == 1
+        a1 = _log_holding(log_dir, "alpha-1")
+        a2 = _log_holding(log_dir, "alpha-2")
+        b = _log_holding(log_dir, "bravo-1")
+        # Same channel, same Session → same log accumulating both turns.
+        assert a1 == a2, "same-channel turns should share one Session log"
+        assert [e["event"] for e in a1].count("turn.start") == 2
+        # A different channel gets its own Session and its own log file.
+        assert a1 != b, "both channels landed in one log file"
         assert [e["event"] for e in b].count("turn.start") == 1

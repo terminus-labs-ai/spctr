@@ -28,7 +28,12 @@ from sr2.orchestrator import SR2
 from sr2.pipeline.token_counting import CharacterTokenCounter
 from sr2.protocols.llm import CompletionRequest, CompletionResponse, StreamEvent
 
-from conftest import SequentialMockLLM, make_user_input, tool_use_event
+from conftest import (
+    SequentialMockLLM,
+    make_user_input,
+    strip_history_pos,
+    tool_use_event,
+)
 
 SYSTEM_TEXT = "You are a summarisation loop test assistant."
 PROMPT = "Build the thing."
@@ -123,7 +128,7 @@ def _script(n_tools: int):
     return [_reply_tool(f"tc{i}") for i in range(1, n_tools + 1)] + [_reply_text("Done.")]
 
 
-async def _run(llm: _LoopLLM, pipeline: PipelineConfig) -> None:
+async def _run(llm: _LoopLLM, pipeline: PipelineConfig) -> SR2:
     sr2 = SR2(
         pipeline_config=pipeline,
         llm={"default": llm},
@@ -132,6 +137,7 @@ async def _run(llm: _LoopLLM, pipeline: PipelineConfig) -> None:
     )
     async for _ in sr2.turn(make_user_input(PROMPT)):
         pass
+    return sr2
 
 
 # Expected messages ------------------------------------------------------------
@@ -177,11 +183,11 @@ class TestAC9ToolLoopSummarisation:
     async def test_ac9_r1_request_after_threshold_has_summary_in_place_of_span(self):
         llm = _LoopLLM(_script(3))
 
-        await _run(llm, _pipeline())
+        sr2 = await _run(llm, _pipeline())
 
         assert len(llm.stream_calls) == 4
         # Requests before the threshold are unsummarised.
-        assert llm.stream_calls[2].messages == [U(PROMPT), A("tc1"), R("tc1"), A("tc2"), R("tc2")]
+        assert strip_history_pos(llm.stream_calls[2].messages) == [U(PROMPT), A("tc1"), R("tc1"), A("tc2"), R("tc2")]
         # One summary call, carrying the span (iterations 1-2) and not the kept window.
         assert len(llm.complete_calls) == 1
         summary_req = llm.complete_calls[0]
@@ -194,7 +200,14 @@ class TestAC9ToolLoopSummarisation:
         # summary message (header + "S"), kept window; earlier tool messages gone.
         after = llm.stream_calls[3]
         assert after.system == SYSTEM
-        assert after.messages == [
+        checkpoint, = await sr2.provenance_store.get_session(
+            sr2.session_id, layer="conversation_checkpoint"
+        )
+        assert checkpoint.meta["covers_through"] == [0, 4]
+        assert checkpoint.meta["prompt_position"] == [0, 0]
+        actual = strip_history_pos(after.messages)
+        assert actual[1].content[0].meta.pop("checkpoint_id") == checkpoint.id
+        assert actual == [
             U(PROMPT),
             U("[Summary of 4 earlier messages]\n\nS"),
             A("tc3"),
@@ -211,7 +224,7 @@ class TestAC9ToolLoopSummarisation:
 
         assert llm.complete_calls == []
         assert len(llm.stream_calls) == 3
-        assert llm.stream_calls[2].messages == [U(PROMPT), A("tc1"), R("tc1"), A("tc2"), R("tc2")]
+        assert strip_history_pos(llm.stream_calls[2].messages) == [U(PROMPT), A("tc1"), R("tc1"), A("tc2"), R("tc2")]
         assert [(c.system, c.messages, c.tools) for c in llm.stream_calls] == [
             (c.system, c.messages, c.tools) for c in baseline.stream_calls
         ]
@@ -225,7 +238,7 @@ class TestAC9ToolLoopSummarisation:
 
         assert len(llm.complete_calls) == 1
         assert len(llm.stream_calls) == 4
-        assert llm.stream_calls[3].messages == [
+        assert strip_history_pos(llm.stream_calls[3].messages) == [
             U(PROMPT),
             A("tc1"),
             R("tc1"),

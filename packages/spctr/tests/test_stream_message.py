@@ -36,6 +36,10 @@ from spctr.events import (
     AgentToolResult,
     AgentToolStart,
 )
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sr2_turn_double import attach, record_turn  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -78,14 +82,13 @@ def _mock_sr2_with_rounds(*round_event_lists: list[StreamEvent]) -> MagicMock:
     call_count = 0
     rounds = list(round_event_lists)
 
-    mock_sr2 = MagicMock()
-    mock_sr2.continue_archive = AsyncMock()
-    mock_sr2.seed_session = MagicMock()
+    mock_sr2 = attach(MagicMock())
 
-    async def _turn(user_input):
+    async def _turn(user_input=None, **_kw):
         nonlocal call_count
         events = rounds[call_count]
         call_count += 1
+        record_turn(mock_sr2._history, user_input, events)
         for ev in events:
             yield ev
 
@@ -607,19 +610,23 @@ class TestStreamMessageMaxToolRounds:
 
 def _mock_sr2_raising_loop_limit() -> MagicMock:
     """Mock SR2 whose turn() yields a tool round, then raises ToolLoopLimitError."""
-    mock_sr2 = MagicMock()
-    mock_sr2.continue_archive = AsyncMock()
-    mock_sr2.seed_session = MagicMock()
+    mock_sr2 = attach(MagicMock())
 
-    async def _turn(user_input):
-        yield StreamEvent(
+    events = [
+        StreamEvent(
             type="tool_use_emitted",
             tool_uses=[ToolUseBlock(id="tu1", name="loop", input={})],
-        )
-        yield StreamEvent(
+        ),
+        StreamEvent(
             type="tool_result_received",
             tool_results=[ToolResultBlock(tool_use_id="tu1", content="still going")],
-        )
+        ),
+    ]
+
+    async def _turn(user_input=None, **_kw):
+        record_turn(mock_sr2._history, user_input, events)
+        for ev in events:
+            yield ev
         raise ToolLoopLimitError("tool loop iteration limit reached")
 
     mock_sr2.turn = _turn
@@ -804,13 +811,15 @@ class TestStreamMessageHistory:
 
         await _collect(agent.stream_message("What is x?"))
 
-        assert len(agent.history) == 2
-        assert agent.history[0].role == "user"
-        assert agent.history[1].role == "assistant"
+        # SR2 owns the transcript verbatim: user, assistant tool_use,
+        # user tool_result, final assistant text.
+        assert [m.role for m in agent.history] == [
+            "user", "assistant", "user", "assistant"]
+        assert agent.history[0].content == [TextBlock(text="What is x?")]
 
     @pytest.mark.asyncio
     async def test_history_grows_after_each_turn(self):
-        """Each stream_message call appends user + assistant to history (observable proxy for seed_session being called)."""
+        """Each stream_message call appends user + assistant to history (SR2-owned history grows)."""
         mock_sr2 = _mock_sr2_with_rounds([
             StreamEvent(type="text", text="Hi"),
             StreamEvent(type="end"),
@@ -820,12 +829,14 @@ class TestStreamMessageHistory:
         await _collect(agent.stream_message("Hello"))
         assert len(agent.history) == 2
 
-        # Second turn grows history further — proves seed_session was called again
+        # Second turn grows history further — the double mirrors SR2 capture
         async def _second_turn(user_input):
             yield StreamEvent(type="text", text="Again")
             yield StreamEvent(type="end")
 
-        mock_sr2.turn = _second_turn
+        mock_sr2.turn = mock_sr2._round(
+            [StreamEvent(type="text", text="Again"), StreamEvent(type="end")]
+        )
         await _collect(agent.stream_message("Second"))
         assert len(agent.history) == 4
 
@@ -869,6 +880,83 @@ class TestHandleUserMessageOnStreamMessage:
         result = await agent.handle_user_message("calc")
         assert isinstance(result, TurnResult)
         assert result.tool_calls_executed == 1
+
+    @pytest.mark.asyncio
+    async def test_final_message_excludes_narration_before_tool_calls(self):
+        """TurnResult.text is only the segment after the last tool result.
+
+        Narration between tool calls is working monologue; the envelope and
+        chat replies deliver TurnResult.text verbatim, so it must carry only
+        the final message (spctr schedules posted the whole monologue).
+        """
+        mock_sr2 = _mock_sr2_with_rounds([
+            StreamEvent(type="text", text="Let me look that up."),
+            StreamEvent(
+                type="tool_use_emitted",
+                tool_uses=[ToolUseBlock(id="tu1", name="calc", input={})],
+            ),
+            StreamEvent(
+                type="tool_result_received",
+                tool_results=[ToolResultBlock(tool_use_id="tu1", content="42")],
+            ),
+            StreamEvent(type="iteration_complete", iteration=0),
+            StreamEvent(type="text", text="Digest audit: 12 entities."),
+            StreamEvent(type="end"),
+        ])
+        agent = _make_agent(mock_sr2)
+
+        result = await agent.handle_user_message("calc")
+        assert result.text == "Digest audit: 12 entities."
+
+    @pytest.mark.asyncio
+    async def test_final_message_is_last_of_multiple_segments(self):
+        """With several narration segments, only the last one is the message."""
+        mock_sr2 = _mock_sr2_with_rounds([
+            StreamEvent(type="text", text="First hypothesis."),
+            StreamEvent(
+                type="tool_use_emitted",
+                tool_uses=[ToolUseBlock(id="tu1", name="calc", input={})],
+            ),
+            StreamEvent(
+                type="tool_result_received",
+                tool_results=[ToolResultBlock(tool_use_id="tu1", content="1")],
+            ),
+            StreamEvent(type="text", text="Second hypothesis."),
+            StreamEvent(
+                type="tool_use_emitted",
+                tool_uses=[ToolUseBlock(id="tu2", name="calc", input={})],
+            ),
+            StreamEvent(
+                type="tool_result_received",
+                tool_results=[ToolResultBlock(tool_use_id="tu2", content="2")],
+            ),
+            StreamEvent(type="text", text="Final answer."),
+            StreamEvent(type="end"),
+        ])
+        agent = _make_agent(mock_sr2)
+
+        result = await agent.handle_user_message("calc")
+        assert result.text == "Final answer."
+
+    @pytest.mark.asyncio
+    async def test_final_message_falls_back_when_no_text_after_last_tool(self):
+        """A turn ending on a tool result keeps the full turn text."""
+        mock_sr2 = _mock_sr2_with_rounds([
+            StreamEvent(type="text", text="Checking now."),
+            StreamEvent(
+                type="tool_use_emitted",
+                tool_uses=[ToolUseBlock(id="tu1", name="calc", input={})],
+            ),
+            StreamEvent(
+                type="tool_result_received",
+                tool_results=[ToolResultBlock(tool_use_id="tu1", content="42")],
+            ),
+            StreamEvent(type="end"),
+        ])
+        agent = _make_agent(mock_sr2)
+
+        result = await agent.handle_user_message("calc")
+        assert result.text == "Checking now."
 
 
 # ---------------------------------------------------------------------------

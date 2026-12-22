@@ -21,6 +21,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sr2.models import ToolResultBlock, ToolUseBlock
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sr2_turn_double import attach, record_turn  # noqa: E402
 from sr2.protocols.llm import StreamEvent
 from spctr.config import AgentConfig, ModelConfig, SpctrConfig
 from spctr.core import RunContext, RunMode
@@ -66,16 +69,17 @@ def _make_sr2_mock(on_call) -> MagicMock:
     time, inside the same task the turn flows through.
     """
 
-    sr2 = MagicMock()
-    sr2.continue_archive = AsyncMock()
-    sr2.seed_session = MagicMock()
+    sr2 = attach(MagicMock())
 
-    async def _turn(user_input):
+    events = [StreamEvent(type="text", text="ok"), StreamEvent(type="end")]
+
+    async def _turn(user_input=None, **_kw):
         out = on_call()
         if asyncio.iscoroutine(out):
             await out
-        yield StreamEvent(type="text", text="ok")
-        yield StreamEvent(type="end")
+        record_turn(sr2._history, user_input, events)
+        for ev in events:
+            yield ev
 
     sr2.turn = _turn
     return sr2
@@ -254,7 +258,7 @@ async def test_terminal_during_logged_turn_sees_log_stem(tmp_path, monkeypatch):
     )
     results: list[ToolResultBlock] = []
 
-    async def _run_tool(user_input):
+    async def _run_tool(user_input=None, **_kw):
         # The SR2 pipeline awaits the tool executor inline in the turn flow
         # (sr2 orchestrator); emulate that here through the real callback.
         result = await session._execute_tool(use)
@@ -263,9 +267,7 @@ async def test_terminal_during_logged_turn_sees_log_stem(tmp_path, monkeypatch):
         yield StreamEvent(type="tool_result_received", tool_results=[result])
         yield StreamEvent(type="end")
 
-    session.sr2 = MagicMock()
-    session.sr2.continue_archive = AsyncMock()
-    session.sr2.seed_session = MagicMock()
+    session.sr2 = attach(MagicMock())
     session.sr2.turn = _run_tool
 
     async for _ in session.stream_message("hi"):
@@ -318,7 +320,7 @@ async def test_concurrent_logged_turns_terminals_see_own_log_stem(
         )
         captured: list[str] = []
 
-        async def _run_tool(user_input):
+        async def _run_tool(user_input=None, **_kw):
             # Overlap both turns in the tool phase: hold this task inside
             # the turn until the other one has entered its own tool call.
             result = await session._execute_tool(use)
@@ -328,9 +330,7 @@ async def test_concurrent_logged_turns_terminals_see_own_log_stem(
             yield StreamEvent(type="tool_result_received", tool_results=[result])
             yield StreamEvent(type="end")
 
-        session.sr2 = MagicMock()
-        session.sr2.continue_archive = AsyncMock()
-        session.sr2.seed_session = MagicMock()
+        session.sr2 = attach(MagicMock())
         session.sr2.turn = _run_tool
 
         async for _ in session.stream_message("hi"):

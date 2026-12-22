@@ -141,7 +141,10 @@ class TestRuntimeInitializeProvenance:
             await runtime.initialize()
 
         MockStore.assert_not_called()
-        assert runtime._provenance_store is None
+        # spctr-47: "" selects the shared in-memory store (a working store),
+        # not "no store" — sessions still write their archive in-process.
+        from sr2.pipeline.provenance import InMemoryProvenanceStore
+        assert isinstance(runtime._provenance_store, InMemoryProvenanceStore)
 
 
 # ---------------------------------------------------------------------------

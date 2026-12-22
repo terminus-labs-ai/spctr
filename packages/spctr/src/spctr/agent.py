@@ -14,27 +14,26 @@ This design enables future multi-frame operation (spc-13) where N Sessions
 share one Runtime. The single-frame path remains behaviorally identical.
 
 Owns (via delegation):
-- Session identity and authoritative conversation history (list[Message])
+- Session identity (the authoritative conversation history lives in the
+  provenance store; SR2 loads it — spctr-47)
 - Tool registry (execution side — provides tool_executor callback to SR2)
 - SR2 instance (context compilation, LLM call, token budgets)
 
-SR2 is invoked as a stateless context compiler + streamer.
-SR2 drives the tool execution loop internally via the tool_executor callback;
-spctr owns all conversation state and history.
-
-Design: spctr owns history; SR2 owns the tool loop.
-Each round: seed prior history → turn(increment) → SR2 loops internally
-→ SR2 yields stream events (text, tool_use_emitted, tool_result_received)
-→ spctr translates to AgentEvents → Interface renders.
+Design: SR2 owns history and the tool loop; spctr owns I/O.
+Each round: SR2 freshness-checks the store → turn(increment) → SR2 loops
+internally → SR2 yields stream events (text, tool_use_emitted,
+tool_result_received) → spctr translates to AgentEvents → Interface renders.
 The tool-loop limit is owned and enforced by SR2 (pipeline.max_tool_iterations);
 spctr catches SR2's ToolLoopLimitError and stops.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, AsyncIterator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, AsyncIterator, Iterator
 
 if TYPE_CHECKING:
+    from sr2 import LoadResult
     from sr2.pipeline.tracing import Tracer
 
     from spctr.session import Session
@@ -101,7 +100,7 @@ class Agent:
 
     @property
     def history(self) -> list:
-        """Conversation history (delegated to Session)."""
+        """Read-only view of the conversation SR2 has loaded (spctr-47)."""
         return self._session.history
 
     @property
@@ -147,16 +146,24 @@ class Agent:
         """
         self._session.seed_turn_seq(turn_seq)
 
-    async def restore_history(self) -> Any:
-        """Restore the facade's Session from its archive (delegated to Session).
+    async def restore_history(self, session_id: str | None = None) -> LoadResult:
+        """Load the current conversation, or take over a readable nonempty one."""
+        if session_id is None:
+            return await self._session.restore_history()
+        with self._candidate_session(session_id) as candidate:
+            result = await candidate.restore_history()
+            if not result.failed and result.messages:
+                self._adopt_session(candidate)
+            return result
 
-        Passthrough to ``Session.restore_history``: rebuilds this frame's
-        resumable history from the provenance archive before the first turn,
-        returning the ``ResumeResult`` (history, interrupted, restore_failed).
-        Used by an interface adopting a key mid-process — the identity switch
-        comes first, so this restores the *adopted* key's archive (spc-132).
-        """
-        return await self._session.restore_history()
+    async def import_history(self, messages: list, *, session_id: str | None = None) -> None:
+        """Import into an empty conversation. Switch keys only on success."""
+        if session_id is None:
+            await self._session.sr2.import_history(messages)
+            return
+        with self._candidate_session(session_id) as candidate:
+            await candidate.sr2.import_history(messages, require_write=True)
+            self._adopt_session(candidate)
 
     @property
     def reminders(self) -> Any:
@@ -298,17 +305,26 @@ class Agent:
         """
         frame_id = session_id or f"{self._config.agent.name}-default"
         self._replace_session(frame_id)
+        # spctr-47: SR2 owns history — a new session under the same identity
+        # must rewind the old archive or the next turn loads it right back.
+        self._session.defer_reset()
 
     def _replace_session(self, frame_id: str) -> None:
-        """Swap in a fresh Session, carrying over the tracer and any run context.
+        self._adopt_session(self.create_session(frame_id))
 
-        Re-applying the context makes the replacement open its own session log.
-        """
-        old = self._session
-        ctx = old.run_context
-        old.close()
-        self._session = self._runtime.new_session(
-            frame_id=frame_id, tracer=self._tracer
-        )
-        if ctx is not None:
-            self._session.set_run_context(ctx)
+    @contextmanager
+    def _candidate_session(self, frame_id: str) -> Iterator[Session]:
+        """Release a target rejected by SR2 or abandoned under cancellation."""
+        candidate = self.create_session(frame_id)
+        try:
+            yield candidate
+        finally:
+            if candidate is not self._session:
+                candidate.close()
+
+    def _adopt_session(self, candidate: Session) -> None:
+        """Open the new frame's log under the same run context."""
+        if self.run_context is not None:
+            candidate.set_run_context(self.run_context)
+        self._session.close()
+        self._session = candidate

@@ -101,6 +101,21 @@ class TransformerConfig(BaseModel):
       raise _ValidatableConfigError("judge_model must be a non-empty model key")
     return self
 
+  @model_validator(mode="after")
+  def _validate_reasoning_retention(self) -> "TransformerConfig":
+    if self.type != "reasoning_retention":
+      return self
+    mode = self.config.get("mode", "strip")
+    if mode not in ("strip", "summarize"):
+      raise _ValidatableConfigError(
+          f"mode must be 'strip' or 'summarize'; got {mode!r}"
+      )
+    for key in ("summary_header", "summarization_prompt"):
+      value = self.config.get(key)
+      if value is not None and (not isinstance(value, str) or not value):
+        raise _ValidatableConfigError(f"{key} must be a non-empty string; got {value!r}")
+    return self
+
 
 class ResolverConfig(BaseModel):
   type: str
@@ -284,6 +299,24 @@ class TripwireConfig(BaseModel):
   """The stopped turn's final assistant text."""
 
 
+# ---------------------------------------------------------------------------
+# Conversation history config (spctr-47 — SR2 owns history)
+# ---------------------------------------------------------------------------
+
+
+class HistoryConfig(BaseModel):
+  """Conversation history and turn markers for one pipeline."""
+
+  restore: bool = True
+  """Load and follow the conversation from the provenance store."""
+
+  cancelled_marker: str = "[This turn was cancelled before it finished.]"
+  """Assistant text appended when a turn is cancelled mid-flight."""
+
+  interrupted_marker: str = "[This turn was interrupted by a restart before it finished.]"
+  """Assistant text closing a crashed turn found at rebuild."""
+
+
 class EmbeddingIndexConfig(BaseModel):
   """Settings for an OpenAI-compatible embedding endpoint."""
 
@@ -419,6 +452,7 @@ class PipelineConfig(BaseModel):
   repeat_guard: RepeatGuardConfig = RepeatGuardConfig()
   tripwire: TripwireConfig = TripwireConfig()
   continuity: ContinuityConfig | None = None
+  history: HistoryConfig = HistoryConfig()
 
   @model_validator(mode="before")
   @classmethod

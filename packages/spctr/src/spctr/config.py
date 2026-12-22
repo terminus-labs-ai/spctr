@@ -67,7 +67,7 @@ class ModelConfig(BaseModel):
     # obsidian-pt2k.1: total token ceiling (input estimate + requested
     # output, in llm-relay's estimate units) the serving endpoint accepts.
     # Set it to the largest node's context minus headroom (e.g. 229000 for
-    # the qwen3.8 mesh's 229376). None disables the guard: overlong requests
+    # the relay mesh's 229376). None disables the guard: overlong requests
     # go out and die on the endpoint's 400 as before.
     context_limit: int | None = Field(default=None, gt=0)
     # Fraction of context_limit the proactive guard sheds against
@@ -355,11 +355,16 @@ class DispatchConfig(BaseModel):
 
 
 class ResumeConfig(BaseModel):
-    """Restore conversation history from the session's turn archive."""
+    """Restore-failed reply notice (spctr-47).
 
-    enabled: bool = True
-    interrupted_marker: str = "[This turn was interrupted by a restart before it finished.]"
+    The restore switch and the markers moved to SR2's
+    ``PipelineConfig.history`` block (spec sr2-owns-history FR 11, FR 5-6);
+    history itself is loaded by SR2 from the shared provenance store.
+    What stays here is the interface-facing notice text.
+    """
+
     restore_failed_notice: str = "Earlier context for this conversation could not be restored."
+    """One-shot notice prepended to the next reply when a load fails."""
 
 
 class AgentConfig(BaseModel):
@@ -423,6 +428,8 @@ class SpctrConfig(BaseModel):
     repl_handoff_start: str = "→ {agent} took over · {frame_id}"
     repl_handoff_end: str = "← {agent} · {status} · {duration}"
     repl_handoff_stop: str = "⏹ Stopping {agent}…"
+    # spctr-44: persistent line in the streaming frame while a handoff runs.
+    repl_handoff_indicator: str = "{agent} running · {frame_id} · {elapsed}"
     discord: DiscordConfig | None = None
     zulip: ZulipConfig | None = None
     provenance_store_path: str | None = Field(

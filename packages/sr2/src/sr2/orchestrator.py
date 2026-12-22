@@ -10,10 +10,10 @@ import asyncio
 import inspect
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator, Awaitable, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any, Callable, Literal, TYPE_CHECKING
+from typing import Any, Callable, Literal, TYPE_CHECKING, TypeVar
 
 from ulid import ULID
 
@@ -21,11 +21,13 @@ from sr2.config.models import ConfigError, FinalAnswerConfig, LayerConfig, Pipel
 from sr2.degradation.circuit_breaker import CircuitBreaker, CircuitBreakerOpenError
 from sr2.tripwire import Tripwire
 from sr2.pipeline.provenance import (
+    CONVERSATION_LAYERS,
     TURN_ARCHIVE_LAYER,
     ContextAuthority,
     ContextLifecycle,
     ContextReason,
     ContextScope,
+    ConversationIndexEntry,
     Entry,
     EntryOrigin,
     InMemoryProvenanceStore,
@@ -54,6 +56,8 @@ from sr2.protocols.llm import (
 )
 
 logger = logging.getLogger(__name__)
+
+_ArchiveRow = TypeVar("_ArchiveRow", Entry, ConversationIndexEntry)
 
 # FR1: Type alias for the tool executor callable.
 ToolExecutor = Callable[[ToolUseBlock], Awaitable[ToolResultBlock]]
@@ -94,6 +98,31 @@ EMPTY_RESPONSE_PLACEHOLDER = "[empty model response]"
 # sr2-121: How the forced final answer classifies the reason it stopped a run.
 # The repeat guard (sr2-122) passes "repeat" with its own reason text.
 FinalAnswerReason = Literal["limit", "repeat"]
+
+
+@dataclass(frozen=True)
+class LoadResult:
+    """Outcome of ``SR2.load()`` (FR 10)."""
+
+    messages: int
+    """Rendered messages in the loaded conversation (0 on empty/failed)."""
+
+    interrupted: bool
+    """The newest turn was closed by the interrupted marker at rebuild."""
+
+    failed: bool
+    """The store read failed; the instance runs with empty history."""
+
+
+class ConversationNotEmptyError(Exception):
+    """``import_history()`` refused: the conversation already has entries."""
+
+
+#: The conversation layer holding checkpoint entries (FR 7).
+CONVERSATION_CHECKPOINT_LAYER = "conversation_checkpoint"
+
+#: The conversation layer holding rewind entries (FR 8).
+SESSION_REWIND_LAYER = "session_rewind"
 
 
 def _limit_reason_text(max_tool_iterations: int) -> str:
@@ -422,27 +451,63 @@ class _TurnArchivist:
     logged and swallowed — losing the archive must never crash a turn.
     """
 
-    def __init__(self, store: ProvenanceStore, session_id: str) -> None:
+    def __init__(self, store: ProvenanceStore, session_id: str, author: str = "") -> None:
         self._store = store
         self._session_id = session_id
+        self._author = author
+        self.can_write = True
         self.turn_seq = -1
         self._seq = 0
         self._prev_id: str | None = None
         """Id of the most recently archived entry for this session, or None
         before the first write (the genesis entry must then be
         resolver-origin with empty sources)."""
+        self.last_position: tuple[int, int] | None = None
+        """(turn_seq, seq) of the most recently archived entry, or None."""
+        self.on_write: Callable[[str], None] | None = None
+        """Optional hook invoked with each stored entry's id."""
+        self.detach_hook: Callable[[Any], None] | None = None
+        """Optional SR2 hook that detaches anything sharing this block.
+
+        Called with each block just before it is stamped with its archive
+        position, so a holder that would persist the block can swap in a copy
+        and keep resolver bookkeeping out of the stored payload.
+        """
 
     async def archive(
         self,
         content,
         reason: ContextReason,
         authority: ContextAuthority,
-    ) -> None:
-        """Append one SR2-visible payload item, stamped with turn/seq order."""
+        *,
+        author: str | None = None,
+        require_write: bool = False,
+    ) -> str | None:
+        """Append one SR2-visible payload item, stamped with turn/seq order.
+
+        ``meta["author"]`` (FR 1) is ``author`` when given (``"user"``
+        for user input) else this archivist's agent name. Returns the stored
+        entry's id, or None when a best-effort write failed. Only explicit
+        imports can require the write to succeed.
+        """
+        if not self.can_write:
+            # The load failure was logged. Never guess a position or source.
+            return None
         genesis = self._prev_id is None
+        # The store holds copies: the caller's blocks are stamped with
+        # their archive position after the write (FR 7), and that stamp is
+        # resolver bookkeeping, not archive payload.
+        stored = (
+            Message(
+                role=content.role,
+                content=[b.model_copy(deep=True) for b in content.content],
+            )
+            if isinstance(content, Message)
+            else content.model_copy(deep=True)
+        )
         entry = Entry(
             id=str(ULID()),
-            content=content,
+            content=stored,
             sources=() if genesis else (self._prev_id,),
             origin=EntryOrigin(
                 kind="resolver" if genesis else "transformer",
@@ -456,7 +521,11 @@ class _TurnArchivist:
             lifecycle=ContextLifecycle.ARCHIVE,
             # Non-empty owner: the SR2 session is the archive's owner scope.
             scope=ContextScope(owner_id=self._session_id),
-            meta={"turn_seq": self.turn_seq, "seq": self._seq},
+            meta={
+                "turn_seq": self.turn_seq,
+                "seq": self._seq,
+                "author": self._author if author is None else author,
+            },
         )
         try:
             await self._store.write(entry)
@@ -467,22 +536,54 @@ class _TurnArchivist:
                 self.turn_seq,
                 self._seq,
             )
-            return
+            if require_write:
+                raise
+            return None
         self._prev_id = entry.id
+        self.last_position = (self.turn_seq, self._seq)
         self._seq += 1
+        # FR 7: stamp the caller's blocks with their
+        # exact archive position. Live history shares these objects, so a
+        # later summarize can map each message to its position without a
+        # rebuild.
+        blocks = (
+            list(content.content)
+            if isinstance(content, Message)
+            else [content]
+        )
+        # FR 7: stamp the caller's blocks with their exact archive position.
+        # Live history shares these objects, so a later summarize can map each
+        # message to its position without a rebuild.
+        #
+        # First hand every holder that would persist the block a detached copy
+        # (sr2-196): a pipeline layer keeps the caller's object as the payload
+        # of the entry it buffers (``Layer._synthesize_entries``,
+        # ``content=item``) and the session resolver's Message holds that same
+        # object, so an in-place stamp reaches a persisted entry — resolver
+        # bookkeeping, never payload. Replacing the holders before the stamp is
+        # what closes the window in which the shared object would otherwise be
+        # written with the key on it.
+        for block in blocks:
+            if self.detach_hook is not None:
+                self.detach_hook(block)
+            block.meta["history_pos"] = list(self.last_position)
+        if self.on_write is not None:
+            self.on_write(entry.id)
+        return entry.id
 
-    async def archive_text(self, text: str) -> None:
+    async def archive_text(self, text: str, *, author: str | None = None) -> str | None:
         """Archive an assistant iteration/final text as a Message.
 
         An iteration with no SR2-visible text has no text payload to record
         and contributes nothing (archive = what SR2 saw).
         """
         if not text:
-            return
-        await self.archive(
+            return None
+        return await self.archive(
             Message(role="assistant", content=[TextBlock(text=text)]),
             ContextReason.ASSISTANT_OUTPUT,
             ContextAuthority.AGENT_TENTATIVE,
+            author=author,
         )
 
 
@@ -495,6 +596,7 @@ class SR2:
         llm: "LLMCallable | dict[str, LLMCallable]",
         token_counter: TokenCounter,
         session_id: str | None = None,
+        agent_name: str = "",
         provenance_store: ProvenanceStore | None = None,
         continuity_consolidator: Any | None = None,
         continuity_store: "ContinuityStore | None" = None,
@@ -506,6 +608,7 @@ class SR2:
         run_context_provider: Callable[[], dict[str, str] | None] | None = None,
         skill_catalog_provider: Callable[[], list[tuple[str, str]]] | None = None,
         tool_source: "ToolSource | None" = None,
+        on_turn_load: Callable[[LoadResult], None] | None = None,
     ) -> None:
         # Normalise: bare LLMCallable → single-entry dict under "default".
         # Dict form: no "default" key requirement — callers may use any key names.
@@ -531,6 +634,9 @@ class SR2:
         self._repeat_guard: RepeatGuardConfig = pipeline_config.repeat_guard
         # spc-1062: same-failure tripwire (state itself is per turn).
         self._tripwire: TripwireConfig = pipeline_config.tripwire
+        # FR 1: record the author even when a later reader has no agent name.
+        self._agent_name = agent_name
+        self._history = pipeline_config.history
         self.session_id = session_id if session_id is not None else str(ULID())
         self._circuit_breaker = CircuitBreaker(
             failure_threshold=pipeline_config.circuit_breaker_failure_threshold,
@@ -584,8 +690,25 @@ class SR2:
         # sr2-93 (FR3/AC2): append the SR2-visible turn sequence to the same
         # store the layers write to.
         self._turn_archivist = _TurnArchivist(
-            resolved_provenance_store, self.session_id
+            resolved_provenance_store, self.session_id, author=self._agent_name
         )
+        self._turn_open = False
+
+        # FR 2: conversation load state. ``_loaded_head``
+        # is the conversation-head id this instance last loaded or wrote;
+        # its own appends move it forward so they never trigger a rebuild.
+        self._loaded = False
+        self._loaded_head: str | None = None
+        self._interrupted = False
+        self._on_turn_load = on_turn_load
+        self._load_records: list[dict] = []
+        """Rebuild events for the session log (reason, checkpoint, count)."""
+        self._conversation_fallback: list[Message] = []
+        """conversation() when no session resolver is configured."""
+        self._turn_archivist.on_write = self._note_own_write
+        # sr2-196: lets the archivist move every persisting holder onto a copy
+        # of a block before it is stamped.
+        self._turn_archivist.detach_hook = self._detach_persisted_payload
 
         # FR5: Build the degradation ladder from config (or None if absent)
         ladder = None
@@ -608,9 +731,226 @@ class SR2:
             session_frame_provider=deps.active_frame_provider,
         )
 
+        self._install_checkpoint_sinks()
+        self._install_reasoning_retention()
+        self._install_history_mirror()
+
+    def _install_reasoning_retention(self) -> None:
+        """Point reasoning_retention transformers at the session resolvers.
+
+        A layer's content is rebuilt from the session resolvers every turn,
+        so a post-turn reasoning transform persists only by rewriting the
+        resolvers' in-memory history. The transformer rewrites it in place
+        on its ``turn_end`` firing; the sink hands it the resolver list —
+        the same seam ``_install_checkpoint_sinks`` uses for summarize.
+        """
+        from sr2.pipeline.resolvers.session import SessionResolver
+        from sr2.pipeline.transformers.reasoning_retention import (
+            ReasoningRetentionTransformer,
+        )
+
+        for layer in self._engine.layers:
+            resolvers = [
+                r for r in layer.resolvers if isinstance(r, SessionResolver)
+            ]
+            if not resolvers:
+                continue
+            for transformer in layer.transformers:
+                if isinstance(transformer, ReasoningRetentionTransformer):
+                    transformer._history_sink = lambda r=resolvers: r
+
+    def _install_history_mirror(self) -> None:
+        """Mirror turn events into ``_conversation_fallback`` (FR 1).
+
+        A ``SessionResolver`` accumulates the same events inside its own
+        history; when the pipeline has none, ``conversation()`` reads the
+        fallback — the mirror keeps it the live conversation so it reports
+        post-turn truth in either pipeline shape.
+        """
+        bus = self._engine.bus
+
+        def _mirror(event) -> None:
+            if self._session_resolvers():
+                return
+            data = event.data
+            if event.name == "user_input":
+                if data:
+                    self._conversation_fallback.append(
+                        Message(role="user", content=list(data))
+                    )
+            elif event.name in (
+                "assistant_response",
+                "assistant_iteration_response",
+            ):
+                if data is not None:
+                    self._conversation_fallback.append(
+                        Message(role="assistant", content=list(data.content))
+                    )
+            elif event.name == "tool_result_received":
+                if data:
+                    self._conversation_fallback.append(
+                        Message(role="user", content=list(data))
+                    )
+
+        for name in (
+            "user_input",
+            "assistant_response",
+            "assistant_iteration_response",
+            "tool_result_received",
+        ):
+            bus.subscribe(name, _mirror)
+
+    def _note_own_write(self, entry_id: str) -> None:
+        """Advance the loaded head past our own archive appends."""
+        if self._loaded:
+            self._loaded_head = entry_id
+
+    def _install_checkpoint_sinks(self) -> None:
+        """Wire checkpoint writes into summarize transformers on session layers.
+
+        FR 7: a summarize firing on a layer holding a session
+        resolver appends a ``conversation_checkpoint`` and shrinks that
+        resolver's in-memory history to the checkpoint plus the kept tail.
+        The sink is installed here — the one place holding the store, the
+        agent's name and the archivist's archive position.
+        """
+        from sr2.pipeline.resolvers.session import SessionResolver
+        from sr2.pipeline.transformers.summarization import SummarizationTransformer
+
+        self._session_summarizers: list[SummarizationTransformer] = []
+        for layer in self._engine.layers:
+            resolvers = [
+                r for r in layer.resolvers if isinstance(r, SessionResolver)
+            ]
+            if not resolvers:
+                continue
+            for transformer in layer.transformers:
+                if isinstance(transformer, SummarizationTransformer):
+                    self._session_summarizers.append(transformer)
+                    transformer._checkpoint_sink = self._make_checkpoint_sink(
+                        resolvers
+                    )
+
     # ------------------------------------------------------------------
     # Block stamping
     # ------------------------------------------------------------------
+
+    def _stamp_history_pos(self, content) -> None:
+        """Stamp the resolver-visible TextBlocks with the position of the
+        most recent archive write.
+
+        ``archive_text`` re-wraps text into a new block, so the block the
+        session resolver keeps is not the object the archive holds —
+        stamping it here gives live history the same ``history_pos``
+        metadata a rebuilt history carries (FR 7). Tool blocks take their
+        positions from their own archive writes.
+
+        (sr2-196): a pipeline layer keeps the caller's object as the payload
+        of the entry it buffers, so the stamp must not reach it.
+        """
+        pos = self._turn_archivist.last_position
+        if pos is None:
+            return
+        for block in content or []:
+            if isinstance(block, TextBlock):
+                self._detach_persisted_payload(block)
+                block.meta["history_pos"] = list(pos)
+
+    def _detach_persisted_payload(self, block) -> None:
+        """Move every persisting holder off *block* before it is stamped.
+
+        Called directly before *block* receives its ``history_pos`` stamp. A
+        pipeline layer keeps the caller's object as the payload of the entry
+        it buffers (``Layer._synthesize_entries``, ``content=item``) and the
+        in-memory store keeps written entries reachable by reference, so an
+        in-place stamp would otherwise reach a persisted payload — resolver
+        bookkeeping must never enter the payload. Every persisting holder
+        swaps in a deep copy for the slot holding *block*; the live
+        conversation lists keep the original, so a later summarize still maps
+        messages to their archive positions (FR 7).
+        """
+        for entry in self._persisting_entries():
+            if self._payload_shares(entry.content, block):
+                object.__setattr__(
+                    entry, "content", entry.content.model_copy(deep=True)
+                )
+        for layer in self._engine.layers:
+            items = getattr(layer, "_content", None)
+            if not isinstance(items, list):
+                continue
+            for index, item in enumerate(items):
+                if item is block or self._payload_shares(item, block):
+                    items[index] = item.model_copy(deep=True)
+
+    def _purge_history_pos_from_persisted(self) -> None:
+        """Backstop for stamps that outran the detach (sr2-196).
+
+        A layer fire can synthesize an entry from live objects that were
+        stamped before this pass ran. Once a turn's fires have completed,
+        hand every persisting holder whose payload carries ``history_pos`` a
+        copy with the key dropped: the store only ever exposes clean
+        payloads, while the live conversation keeps its positions (FR 7).
+        """
+        for entry in self._persisting_entries():
+            if self._payload_stamped(entry.content):
+                object.__setattr__(
+                    entry, "content", self._stripped_payload(entry.content)
+                )
+
+    def _persisting_entries(self) -> list:
+        """Entries this instance persists or has persisted, still mutable.
+
+        The layers' buffered writes plus — for the in-memory store, which
+        keeps the entry objects themselves — the entries it holds for this
+        session. Other stores serialize at write time and hold nothing
+        mutable; their writes carry whatever the payload held when they
+        serialized, which the detach above keeps clean.
+        """
+        entries: list = []
+        for layer in self._engine.layers:
+            entries.extend(getattr(layer, "_pending_writes", ()))
+        held = getattr(self.provenance_store, "_store", None)
+        if isinstance(held, dict):
+            entries.extend(
+                entry
+                for entry in held.values()
+                if isinstance(entry, Entry)
+                and entry.session_id == self.session_id
+            )
+        return entries
+
+    @staticmethod
+    def _payload_blocks(content) -> list:
+        """The block items carried by an entry payload, in any payload shape."""
+        if isinstance(content, Message):
+            return list(content.content)
+        if isinstance(content, list):
+            return list(content)
+        return [content]
+
+    @classmethod
+    def _payload_shares(cls, content, block) -> bool:
+        return any(item is block for item in cls._payload_blocks(content))
+
+    @classmethod
+    def _payload_stamped(cls, content) -> bool:
+        return any(
+            "history_pos" in getattr(block, "meta", {})
+            for block in cls._payload_blocks(content)
+        )
+
+    @classmethod
+    def _stripped_payload(cls, content):
+        payload = (
+            [b.model_copy(deep=True) for b in content]
+            if isinstance(content, list)
+            else content.model_copy(deep=True)
+        )
+        for block in cls._payload_blocks(payload):
+            meta = getattr(block, "meta", None)
+            if meta is not None and "history_pos" in meta:
+                meta.pop("history_pos")
+        return payload
 
     def _stamp_block(self, block: Any, origin: str | None = None) -> None:
         """Stamp ``meta["frame"]`` on *block* when an active-frame provider is set.
@@ -640,41 +980,611 @@ class SR2:
         return self._engine.bus
 
     # ------------------------------------------------------------------
-    # Session seeding
+    # Conversation history
     # ------------------------------------------------------------------
 
-    async def continue_archive(self) -> None:
-        """Continue this session's archive before running its first turn.
+    @staticmethod
+    def _is_int(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
 
-        Restore ordering and lineage only; compiled context is unchanged.
-        A failed read leaves the new instance's default archive state intact.
-        """
+    def _session_resolvers(self) -> list:
+        """The SessionResolver instances this pipeline compiles history from."""
+        from sr2.pipeline.resolvers.session import SessionResolver
+
+        return [
+            resolver
+            for layer in self._engine.layers
+            for resolver in layer.resolvers
+            if isinstance(resolver, SessionResolver)
+        ]
+
+    def _loaded_history(self) -> list[Message]:
+        resolvers = self._session_resolvers()
+        return resolvers[0].history if resolvers else self._conversation_fallback
+
+    def conversation(self) -> list[Message]:
+        """A copy of the rendered conversation as currently loaded (FR 10)."""
+        return [m.model_copy(deep=True) for m in self._loaded_history()]
+
+    def _current_load(self) -> LoadResult:
+        """Own writes advance the head without rebuilding the loaded history."""
+        return LoadResult(len(self._loaded_history()), self._interrupted, failed=False)
+
+    def drain_load_records(self) -> list[dict]:
+        """Pop the rebuild events recorded since the last drain (observability NFR)."""
+        records, self._load_records = self._load_records, []
+        return records
+
+    def _invalidate_history(self) -> None:
+        """A missed rewind can invalidate everything, including a checkpoint."""
+        self._loaded = False
+        self._loaded_head = None
+        self._interrupted = False
+        self._engine.seed([])
+        self._conversation_fallback = []
+        for transformer in self._session_summarizers:
+            transformer.reset_retry()
+        self._turn_archivist.can_write = False
+        self._turn_archivist.last_position = None
+        self._turn_archivist._prev_id = None
+        self._turn_archivist._seq = 0
+
+    async def _recover_numbering(self) -> None:
+        """A metadata-only read can authorize appends, never a cache hit."""
+        verify_outage_write = not self._loaded and self._turn_archivist.last_position is not None
+        if not verify_outage_write:
+            self._invalidate_history()
         try:
-            entries = await self.provenance_store.get_session(
-                self.session_id, layer=TURN_ARCHIVE_LAYER
-            )
-            if not entries:
-                return
-            last = max(
-                entries,
-                key=lambda entry: (entry.meta["turn_seq"], entry.meta["seq"]),
-            )
+            index = await self.provenance_store.conversation_index(self.session_id)
+            archive = self._ordered_archive(index)
+        except Exception:
+            self._invalidate_history()
+            logger.exception("archive numbering unavailable (session=%s)", self.session_id)
+            return
+        # During a continuous outage only keep turns written since it began,
+        # and only if no append, checkpoint or rewind followed our last write.
+        if verify_outage_write and (
+            not index or index[-1].id != self._turn_archivist._prev_id
+        ):
+            self._invalidate_history()
+        if not archive:
+            self._engine.seed_turn_seq(-1)
+        self._continue_from(archive)
+
+    async def load(self) -> LoadResult:
+        """Freshness check plus conditional rebuild (FR 2, FR 10).
+
+        One ``conversation_head`` read per call; a full session read happens
+        only when the head differs from the one this instance last loaded or
+        wrote. A failed read runs on with empty history and reports
+        ``failed=True``. ``history.restore: false`` renders nothing back but
+        still seats turn numbering off the archive once (FR 11).
+        """
+        if not self._history.restore:
+            if not self._loaded and self.provenance_store is not None:
+                # Renders nothing back (FR 11) — but archive writes and
+                # turn numbering continue, so seat the engine at the
+                # highest archived turn once.
+                try:
+                    await self._seat_turn_numbering()
+                except Exception:
+                    logger.warning(
+                        "turn-numbering seat read failed (session=%s)",
+                        self.session_id,
+                    )
+                    await self._recover_numbering()
+            self._loaded = self._turn_archivist.can_write
+            return self._current_load()
+        if self.provenance_store is None:
+            # A missing store leaves only local turns, with no archive writes.
+            if self._turn_archivist.can_write:
+                logger.warning(
+                    "conversation load: no provenance store (session=%s)",
+                    self.session_id,
+                )
+                self._invalidate_history()
+            return LoadResult(0, interrupted=False, failed=True)
+        try:
+            head = await self.provenance_store.conversation_head(self.session_id)
+            if self._loaded and head == self._loaded_head:
+                return self._current_load()
+            if head is None:
+                # Nothing in the store: nothing to rebuild — keep whatever
+                # the resolvers already hold (a manually seeded history is
+                # untouched by an empty first load).
+                self._turn_archivist.can_write = True
+                self._loaded = True
+                self._loaded_head = None
+                return self._current_load()
+            reason = "first_load" if not self._loaded else "head_changed"
+            result = await self._rebuild(reason)
+            self._loaded = True
+            self._loaded_head = head
+            return result
         except Exception:
             logger.exception(
-                "turn archive continuation failed (session=%s)", self.session_id
+                "conversation load failed (session=%s)", self.session_id
             )
-            return
-        self._engine.seed_turn_seq(last.meta["turn_seq"])
-        self._turn_archivist._prev_id = last.id
+            await self._recover_numbering()
+            return LoadResult(0, interrupted=False, failed=True)
 
-    def seed_session(self, messages: list[Message]) -> None:
-        """Pre-populate conversation history in all SessionResolver instances.
+    async def reset(self) -> None:
+        """Drop every turn: append a ``session_rewind`` entry and rebuild (FR 8)."""
+        await self.load()
+        if not self._turn_archivist.can_write:
+            raise RuntimeError("Cannot reset without verified archive numbering")
+        through = self._engine.turn_seq
+        entry = self._rewind_entry(-1, through)
+        await self._write_rewind(entry)
 
-        Delegates to engine.seed(), which propagates through Layer.seed() to
-        each SessionResolver.seed(). Overwrites any existing history.
-        No-op if no SessionResolver instances are found.
+    async def retract_last_turn(self) -> list | None:
+        """Drop the newest turn and return its user input blocks (FR 8).
+
+        Returns ``None`` when the conversation has no turn. Image blocks are
+        included in the returned blocks.
         """
-        self._engine.seed(messages)
+        if (await self.load()).failed or not self._turn_archivist.can_write:
+            return None
+        try:
+            entries = await self.provenance_store.get_session(self.session_id)
+            rewound = self._rewind_ranges(entries)
+        except Exception:
+            self._invalidate_history()
+            raise
+        turns = sorted(
+            {
+                entry.meta["turn_seq"]
+                for entry in entries
+                if entry.layer == TURN_ARCHIVE_LAYER
+                and self._is_int(entry.meta.get("turn_seq"))
+                and not self._is_rewound(entry.meta["turn_seq"], rewound)
+            }
+        )
+        if not turns:
+            return None
+        newest = turns[-1]
+        user_blocks: list = []
+        for entry in entries:
+            if (
+                entry.layer == TURN_ARCHIVE_LAYER
+                and entry.meta.get("turn_seq") == newest
+                and isinstance(entry.content, Message)
+                and entry.content.role == "user"
+            ):
+                # Retry stamps new archive positions. Detach nested metadata
+                # so the original in-memory entries stay immutable.
+                user_blocks.extend(b.model_copy(deep=True) for b in entry.content.content)
+        entry = self._rewind_entry(newest - 1, newest)
+        await self._write_rewind(entry)
+        return user_blocks or None
+
+    async def import_history(
+        self, messages: list[Message], *, require_write: bool = False
+    ) -> None:
+        """Append messages to an empty conversation as one imported turn (FR 9).
+
+        Assistant-role messages are authored by this agent, user-role
+        messages ``"user"``. Raises :class:`ConversationNotEmptyError`
+        and writes nothing whenever the conversation already has a head,
+        including one whose turns are all rewound. A caller about to switch
+        to a new conversation can require successful archive writes first.
+        """
+        head = await self.provenance_store.conversation_head(self.session_id)
+        if head is not None:
+            raise ConversationNotEmptyError(
+                f"conversation {self.session_id!r} already has entries"
+            )
+        self._turn_archivist.can_write = True
+        turn_seq = self._engine.turn_seq + 1
+        self._turn_archivist.turn_seq = turn_seq
+        self._engine.seed_turn_seq(turn_seq)
+        seeded = [m.model_copy(deep=True) for m in messages]
+        for message in seeded:
+            if message.role == "user":
+                await self._turn_archivist.archive(
+                    message,
+                    ContextReason.USER_INPUT,
+                    ContextAuthority.USER,
+                    author="user",
+                    require_write=require_write,
+                )
+            else:
+                await self._turn_archivist.archive(
+                    message,
+                    ContextReason.ASSISTANT_OUTPUT,
+                    ContextAuthority.AGENT_TENTATIVE,
+                    require_write=require_write,
+                )
+        self._loaded = True
+        self._loaded_head = self._turn_archivist._prev_id
+        self._interrupted = False
+        self._engine.seed(seeded)
+        self._conversation_fallback = seeded
+
+    def _rewind_entry(self, keep_through: int, through: int) -> Entry:
+        """A ``session_rewind`` entry in the ``write_rewind`` shape (FR 8)."""
+        return Entry(
+            id=str(ULID()),
+            content=TextBlock(text="reset" if keep_through == -1 else "retry"),
+            sources=(),
+            origin=EntryOrigin(kind="resolver", name="session_rewind"),
+            layer=SESSION_REWIND_LAYER,
+            session_id=self.session_id,
+            created_at=datetime.now(tz=timezone.utc),
+            reason=ContextReason.USER_INPUT,
+            authority=ContextAuthority.USER,
+            lifecycle=ContextLifecycle.ARCHIVE,
+            scope=ContextScope(owner_id=self.session_id),
+            meta={
+                "keep_through_turn_seq": keep_through,
+                "through_turn_seq": through,
+                "author": self._agent_name,
+            },
+        )
+
+    async def _write_rewind(self, entry: Entry) -> None:
+        # A failed or cancelled rewind must leave no cached pre-rewind text.
+        self._invalidate_history()
+        try:
+            await self.provenance_store.write(entry)
+        except Exception:
+            logger.exception(
+                "session rewind write failed (session=%s)", self.session_id
+            )
+            # Unlike normal turn appends this write is the requested operation.
+            raise
+        await self._rebuild("head_changed")
+        self._loaded = True
+        self._loaded_head = entry.id
+
+    @staticmethod
+    def _rewind_ranges(entries: list[Entry]) -> list[tuple[int, int]]:
+        ranges: list[tuple[int, int]] = []
+        for entry in entries:
+            if entry.layer != SESSION_REWIND_LAYER:
+                continue
+            keep = entry.meta.get("keep_through_turn_seq")
+            through = entry.meta.get("through_turn_seq")
+            if not (SR2._is_int(keep) and SR2._is_int(through) and -1 <= keep <= through):
+                raise ValueError("Invalid archive rewind bounds")
+            ranges.append((keep, through))
+        return ranges
+
+    @staticmethod
+    def _is_rewound(turn_seq: int, ranges: list[tuple[int, int]]) -> bool:
+        return any(keep < turn_seq <= through for keep, through in ranges)
+
+    def _select_checkpoint(self, entries: list[Entry]) -> Entry | None:
+        """Pick furthest valid coverage. Reverse append order resolves ties."""
+        best = None
+        earliest_drop = None
+        for entry in reversed(entries):
+            if entry.layer == SESSION_REWIND_LAYER:
+                keep = entry.meta.get("keep_through_turn_seq")
+                through = entry.meta.get("through_turn_seq")
+                if self._is_int(keep) and self._is_int(through) and keep < through:
+                    if earliest_drop is None or keep + 1 < earliest_drop:
+                        earliest_drop = keep + 1
+                continue
+            if entry.layer != CONVERSATION_CHECKPOINT_LAYER:
+                continue
+            covers = entry.meta.get("covers_through")
+            if not (
+                isinstance(entry.content, TextBlock)
+                and isinstance(covers, (list, tuple))
+                and len(covers) == 2
+                and all(self._is_int(v) for v in covers)
+            ):
+                continue
+            if earliest_drop is not None and earliest_drop <= covers[0]:
+                continue
+            if best is None or tuple(covers) > tuple(best.meta["covers_through"]):
+                best = entry
+        return best
+
+    def _ordered_archive(self, entries: list[_ArchiveRow]) -> list[_ArchiveRow]:
+        """Validate the full archive before rendering any of it.
+
+        Legacy rows without a sequence follow the numbered rows of their
+        turn in append order. Assign positions on copies for checkpointing.
+        """
+        archive = []
+        unnumbered = []
+        for entry in entries:
+            if entry.layer != TURN_ARCHIVE_LAYER:
+                continue
+            turn = entry.meta.get("turn_seq")
+            if not self._is_int(turn) or turn < 0:
+                raise ValueError("Invalid archive turn_seq")
+            seq = entry.meta.get("seq")
+            if seq is None:
+                unnumbered.append(entry)
+            elif self._is_int(seq):
+                archive.append(entry)
+            else:
+                raise ValueError("Invalid archive seq")
+        if unnumbered:
+            # Positions must remain stable when later turns are appended.
+            next_seq = {}
+            for entry in archive:
+                turn = entry.meta["turn_seq"]
+                next_seq[turn] = max(next_seq.get(turn, 0), entry.meta["seq"] + 1)
+            for entry in unnumbered:
+                turn = entry.meta["turn_seq"]
+                seq = next_seq.get(turn, 0)
+                archive.append(replace(entry, meta={**entry.meta, "seq": seq}))
+                next_seq[turn] = seq + 1
+        archive.sort(key=self._position)
+        return archive
+
+    def _continue_from(self, archive: Sequence[Entry | ConversationIndexEntry]) -> None:
+        self._turn_archivist.can_write = True
+        if archive:
+            last = archive[-1]
+            self._engine.seed_turn_seq(last.meta["turn_seq"])
+            self._turn_archivist._prev_id = last.id
+            self._turn_archivist._seq = max(
+                self._turn_archivist._seq, last.meta["seq"] + 1
+            )
+
+    async def _seat_turn_numbering(self) -> None:
+        """Seat the engine's turn numbering off the archive, rendering nothing.
+
+        Used by ``history.restore: false`` loads (FR 11): the conversation is
+        not rebuilt, but the next turn must number above the archived max.
+        """
+        entries = await self.provenance_store.get_session(self.session_id)
+        self._continue_from(self._ordered_archive(entries))
+        self._loaded_head = await self.provenance_store.conversation_head(
+            self.session_id
+        )
+
+    async def _rebuild(self, reason: str) -> LoadResult:
+        """Rebuild in-memory history from the store (FR 3, FR 4, FR 6).
+
+        Reads the session once, renders the latest valid checkpoint plus the
+        non-rewound ``turn_archive`` tail, and seeds the session resolvers.
+        Writes nothing to the store.
+        """
+        entries = await self.provenance_store.get_session(self.session_id)
+        archive = self._ordered_archive(entries)
+        rendered, interrupted, checkpoint_id = self._render_conversation(entries, archive)
+        self._continue_from(archive)
+        self._engine.seed(rendered)
+        self._conversation_fallback = [
+            m.model_copy(deep=True) for m in rendered
+        ]
+
+        self._interrupted = interrupted
+        self._load_records.append(
+            {
+                "reason": reason,
+                "checkpoint": checkpoint_id,
+                "messages": len(rendered),
+            }
+        )
+        return self._current_load()
+
+    def _render_conversation(
+        self, entries: list[Entry], archive: list[Entry]
+    ) -> tuple[list[Message], bool, str | None]:
+        """Render stored entries into request-order messages (FR 3, 4, 6).
+
+        Returns ``(messages, interrupted, checkpoint_id)``: the rendered
+        history, whether the newest turn needed the interrupted marker, and
+        the checkpoint entry used, if any.
+        """
+        ranges = self._rewind_ranges(entries)
+        checkpoint = self._select_checkpoint(entries)
+        archive = [
+            e
+            for e in archive
+            if not self._is_rewound(e.meta["turn_seq"], ranges)
+        ]
+        messages: list[Message] = []
+        if checkpoint is not None:
+            covers = tuple(checkpoint.meta["covers_through"])
+            prompt_pos = checkpoint.meta.get("prompt_position")
+            if prompt_pos is not None:
+                prompt = next(
+                    (e for e in archive if list(self._position(e)) == prompt_pos), None
+                )
+                if prompt is not None and isinstance(prompt.content, Message):
+                    messages.append(self._archive_copy(prompt))
+            summary = checkpoint.content.model_copy(deep=True)
+            summary.meta.update(checkpoint_id=checkpoint.id, history_pos=list(covers))
+            messages.append(Message(role="user", content=[summary]))
+            archive = [
+                e for e in archive
+                if self._position(e) > covers and list(self._position(e)) != prompt_pos
+            ]
+
+        turns: dict[int, list[Entry]] = {}
+        for entry in archive:
+            turns.setdefault(entry.meta["turn_seq"], []).append(entry)
+        interrupted = False
+        for turn in turns.values():
+            rendered, interrupted = self._render_turn(turn)
+            messages.extend(rendered)
+        return messages, interrupted, checkpoint.id if checkpoint else None
+
+    @staticmethod
+    def _position(entry: Entry | ConversationIndexEntry) -> tuple[int, int]:
+        return entry.meta["turn_seq"], entry.meta["seq"]
+
+    def _archive_copy(self, entry: Entry):
+        """Attach resolver bookkeeping only to a detached copy."""
+        content = entry.content.model_copy(deep=True)
+        for block in content.content if isinstance(content, Message) else [content]:
+            block.meta["history_pos"] = list(self._position(entry))
+        return content
+
+    def _render_turn(self, turn: list[Entry]) -> tuple[list[Message], bool]:
+        """Retain every native Message, rebuilding only the bare tool blocks."""
+        use_ids = {e.content.id for e in turn if isinstance(e.content, ToolUseBlock)}
+        result_ids = {
+            e.content.tool_use_id for e in turn if isinstance(e.content, ToolResultBlock)
+        }
+        messages: list[Message] = []
+        for entry in turn:
+            content = self._archive_copy(entry)
+            if isinstance(content, Message):
+                messages.append(content)
+            elif isinstance(content, ToolUseBlock) and content.id in result_ids:
+                # Text (if any) and parallel calls form one assistant iteration.
+                if not messages or messages[-1].role != "assistant":
+                    messages.append(Message(role="assistant", content=[]))
+                messages[-1].content.append(content)
+            elif isinstance(content, ToolResultBlock) and content.tool_use_id in use_ids:
+                # Only results from the same round share this user message.
+                if not messages or not any(
+                    isinstance(b, ToolResultBlock) for b in messages[-1].content
+                ):
+                    messages.append(Message(role="user", content=[]))
+                messages[-1].content.append(content)
+
+        last = turn[-1]
+        closed = isinstance(last.content, Message) and last.content.role == "assistant"
+        if not closed:
+            marker = TextBlock(
+                text=self._history.interrupted_marker,
+                meta={"history_pos": list(self._position(last))},
+            )
+            messages.append(Message(role="assistant", content=[marker]))
+        return messages, not closed
+
+    def _make_checkpoint_sink(self, resolvers: list):
+        """The callback a session-layer summarize fires after a real summary.
+
+        Appends the ``conversation_checkpoint`` entry (FR 7) and reseeds the
+        session resolvers so their in-memory history becomes the checkpoint
+        plus the kept tail — later turns summarize again only once that
+        combination crosses the threshold.
+        """
+
+        async def _sink(span: list, prompt: list, summary: TextBlock, new_content: list) -> None:
+            if not self._loaded:
+                # An outage turn alone cannot summarize the missing prefix.
+                return
+            pos = self._last_history_pos(span)
+            if pos is None:
+                return
+            prompt_pos = self._last_history_pos(prompt)
+            # A later append can cover less or be invalid after a rewind.
+            # Link to the summary actually consumed by the model.
+            previous = next((
+                block.meta["checkpoint_id"]
+                for item in span if isinstance(item, Message)
+                for block in item.content if "checkpoint_id" in block.meta
+            ), None)
+            entry = Entry(
+                id=str(ULID()),
+                content=TextBlock(text=summary.text),
+                sources=(),
+                origin=EntryOrigin(kind="resolver", name="conversation_checkpoint"),
+                layer=CONVERSATION_CHECKPOINT_LAYER,
+                session_id=self.session_id,
+                created_at=datetime.now(tz=timezone.utc),
+                reason=ContextReason.TRANSFORMATION,
+                authority=ContextAuthority.DERIVED,
+                lifecycle=ContextLifecycle.ARCHIVE,
+                scope=ContextScope(owner_id=self.session_id),
+                meta={
+                    "covers_through": list(pos),
+                    "prompt_position": list(prompt_pos) if prompt_pos is not None else None,
+                    "based_on": previous,
+                    "author": self._agent_name,
+                },
+            )
+            try:
+                await self.provenance_store.write(entry)
+            except Exception:
+                logger.exception(
+                    "conversation checkpoint write failed (session=%s)",
+                    self.session_id,
+                )
+                return
+            self._loaded_head = entry.id
+            summary.meta.update(checkpoint_id=entry.id, history_pos=list(pos))
+            # sr2-196: the stamped summary may already ride in a persisted
+            # summarization payload — strip it out of persisting holders.
+            self._purge_history_pos_from_persisted()
+            messages = [m for m in new_content if isinstance(m, Message)]
+            for resolver in resolvers:
+                resolver.seed(messages)
+            self._conversation_fallback = [
+                m.model_copy(deep=True) for m in messages
+            ]
+
+        return _sink
+
+    def _last_history_pos(self, span: list) -> tuple[int, int] | None:
+        """The archive position absorbed by a summarized span (FR 7).
+
+        Every resolver-visible block — rebuilt or appended by a live
+        turn — carries ``meta["history_pos"]`` with the entry it came
+        from, so the position of the LAST message in the span is the
+        answer. Never substitute the archive tail for a missing position:
+        it may belong to an unabsorbed question.
+        """
+        pos: tuple[int, int] | None = None
+        for item in span:
+            for block in item.content if isinstance(item, Message) else [item]:
+                value = getattr(block, "meta", {}).get("history_pos")
+                if (
+                    isinstance(value, (list, tuple))
+                    and len(value) == 2
+                    and all(self._is_int(v) for v in value)
+                ):
+                    pos = (value[0], value[1])
+        return pos
+
+    async def _complete_under_cancel(self, coro):
+        """Await *coro* to completion even while this task is being cancelled."""
+        task = asyncio.ensure_future(coro)
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+        return task.result()
+
+    async def _close_cancelled_turn(self, origin: str) -> None:
+        """Close a cancelled turn in history and archive (FR 5).
+
+        Keeps the user input and every completed tool round, then appends
+        the cancelled marker as the turn's final assistant entry. Queued
+        bus events are drained first so the completed rounds reach the
+        session resolver before ``start_turn`` resets the bus; every write
+        is shielded so it completes under cancellation.
+
+        If the cancel lands before this turn's user input reached the
+        archive, there is no open turn to close: appending the marker
+        would corrupt the previous turn (two assistant messages in a
+        row). In that case nothing is written or queued.
+        """
+        if not self._turn_open:
+            return
+        marker = self._history.cancelled_marker
+        await self._complete_under_cancel(self._engine.run_loop())
+        block = TextBlock(text=marker)
+        self._stamp_block(block, origin)
+        self._engine.bus.queue(
+            Event(
+                name="assistant_response",
+                phase=EventPhase.COMPLETED,
+                source_layer="orchestrator",
+                data=CompletionResponse(
+                    id="turn-response",
+                    content=[block],
+                    stop_reason="end_turn",
+                    usage=TokenUsage(),
+                ),
+            )
+        )
+        await self._complete_under_cancel(self._engine.end_turn())
+        await self._complete_under_cancel(self._turn_archivist.archive_text(marker))
+        self._stamp_history_pos([block])
 
     # ------------------------------------------------------------------
     # Tool iteration helpers
@@ -1192,6 +2102,21 @@ class SR2:
     async def turn(self, user_input: list, *, origin: str = "") -> AsyncIterator[StreamEvent]:
         """Async generator: runs the pipeline and streams LLM events.
 
+        Wraps ``_turn_impl``: a cancelled turn is closed in history and
+        archive with the configured cancelled marker (FR 5).
+        """
+        try:
+            async for event in self._turn_impl(user_input, origin=origin):
+                yield event
+        except asyncio.CancelledError:
+            await self._close_cancelled_turn(origin)
+            raise
+        finally:
+            self._turn_open = False
+
+    async def _turn_impl(self, user_input: list, *, origin: str = "") -> AsyncIterator[StreamEvent]:
+        """Async generator: runs the pipeline and streams LLM events.
+
         Implements the multi-iteration tool loop (FR3):
           start_turn → stream LLM → detect tool_use → execute tools →
           continue_turn → repeat until no tool_use → end_turn
@@ -1233,6 +2158,12 @@ class SR2:
         for transformer in self._episode_transformers:
             transformer.consume_observed_events()
 
+        # FR 2: load the conversation — one
+        # conversation_head check per turn; rebuild only on a head change.
+        loaded = await self.load()
+        if self._on_turn_load is not None:
+            self._on_turn_load(loaded)
+
         # Reset all pipeline components so turn 2+ re-fires them.
         self._engine.reset_execution_counts()
 
@@ -1262,11 +2193,14 @@ class SR2:
             # sr2-93 (FR3/AC2): archive the user input payload — one
             # Message(role="user") per event, the turn's genesis entry —
             # before anything the model produces.
-            await self._turn_archivist.archive(
+            input_id = await self._turn_archivist.archive(
                 Message(role="user", content=list(user_input)),
                 ContextReason.USER_INPUT,
                 ContextAuthority.USER,
+                author="user",
             )
+            self._turn_open = input_id is not None
+            self._interrupted = False
             await self._engine.run_loop()
             in_band_errors.extend(self._engine.bus.get_errors())
 
@@ -1334,6 +2268,7 @@ class SR2:
                     # sr2-93 (AC2): the placeholder is the turn's final
                     # SR2-visible assistant output.
                     await self._turn_archivist.archive_text(EMPTY_RESPONSE_PLACEHOLDER)
+                    self._stamp_history_pos([placeholder_block])
                     final_response = CompletionResponse(
                         id="turn-response",
                         content=[placeholder_block],
@@ -1369,6 +2304,7 @@ class SR2:
                 # any final assistant output; control telemetry is not
                 # archived.
                 await self._turn_archivist.archive_text(iteration.text)
+                self._stamp_history_pos(content)
                 final_response = CompletionResponse(
                     id="turn-response",
                     content=content,
@@ -1413,6 +2349,7 @@ class SR2:
                 # sr2-93 (FR3/AC2): archive the final SR2-visible assistant
                 # output before finalization.
                 await self._turn_archivist.archive_text(iteration.text)
+                self._stamp_history_pos(content)
                 final_response = CompletionResponse(
                     id="turn-response",
                     content=content,
@@ -1509,6 +2446,7 @@ class SR2:
             # unchanged. The live blocks below keep carrying the note for
             # the bus events, the streamed events and the next request.
             await self._turn_archivist.archive_text(iteration.text)
+            self._stamp_history_pos(intermediate_response.content)
             received_by_id = iteration.received_result_blocks or {}
             for block in tool_use_blocks_for_bus:
                 await self._turn_archivist.archive(
@@ -1518,11 +2456,14 @@ class SR2:
                 )
             for block in tool_result_blocks:
                 archive_block = received_by_id.get(block.tool_use_id, block)
-                await self._turn_archivist.archive(
+                stored_id = await self._turn_archivist.archive(
                     archive_block,
                     ContextReason.TOOL_RESULT,
                     ContextAuthority.AGENT_TENTATIVE,
                 )
+                if stored_id and block is not archive_block:
+                    # The resolver sees the live result, not the snapshot.
+                    block.meta["history_pos"] = archive_block.meta["history_pos"]
             self._engine.bus.queue(
                 Event(
                     name="assistant_iteration_response",
@@ -1568,6 +2509,7 @@ class SR2:
                 escalation = tripwire.message(self._tripwire.escalation)
                 await self._turn_archivist.archive_text(escalation)
                 escalation_block = TextBlock(text=escalation)
+                self._stamp_history_pos([escalation_block])
                 self._stamp_block(escalation_block, origin)
                 final_response = CompletionResponse(
                     id="turn-response",
@@ -1622,6 +2564,7 @@ class SR2:
                 # sr2-93 (AC2): the forced final output is archived at its
                 # own seq, after the executed iteration's calls/results.
                 await self._turn_archivist.archive_text(forced.text)
+                self._stamp_history_pos(forced.assistant_content)
                 final_response = CompletionResponse(
                     id="turn-response",
                     content=list(forced.assistant_content),
@@ -1692,6 +2635,9 @@ class SR2:
         consumer break does not silently skip session-history capture or
         memory extraction.
         """
+        # The final answer is already archived. A cancellation while draining
+        # its events must not append another ending to this turn.
+        self._turn_open = False
         # Queue assistant_response on the engine bus so session resolver captures it.
         self._engine.bus.queue(
             Event(
@@ -1706,6 +2652,9 @@ class SR2:
         # assistant_response subscribers: SessionResolver, MemoryExtractionTransformer),
         # compile, and return PipelineResult.
         await self._engine.end_turn()
+        # sr2-196: every fire of this turn has written what it will write;
+        # sweep any resolver bookkeeping a late-synthesized payload captured.
+        self._purge_history_pos_from_persisted()
 
         # FR4+FR5+FR6: Schedule post_process as a deferred task. The client
         # is freed immediately; the next turn() will await this task before

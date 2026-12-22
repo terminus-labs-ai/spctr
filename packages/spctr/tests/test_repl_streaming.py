@@ -533,3 +533,137 @@ async def test_run_loop_ctrl_c_at_prompt_reprompts(make_mock_agent, monkeypatch)
     out = _output(sink)
     assert "^C" in out
     assert "Bye." in out
+
+
+# ---------------------------------------------------------------------------
+# spctr-43 — turn-end stamp on the completed-turn footer
+# ---------------------------------------------------------------------------
+
+_STAMPED_FOOTER_RE = re.compile(
+    r"— spctr · session test-ses · \d+ msgs · \d+ tools · ~\d+ tok est\."
+    r" · ended (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) —$"
+)
+
+
+def _fully_stripped_footer(output: str) -> str:
+    """The footer line with every escape sequence gone (``_strip_ansi`` is
+    SGR-only; the Live teardown leaves cursor moves in front of the line)."""
+    lines = [re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", ln) for ln in output.splitlines()]
+    footers = [ln for ln in lines if "tok est." in ln]
+    assert len(footers) == 1
+    return footers[0]
+
+
+def test_turn_end_stamp_format_and_clock(monkeypatch) -> None:
+    """Machine-local wall time in exactly ``%Y-%m-%d %H:%M`` — hermetic zone.
+
+    Pins ``TZ`` to a fixed POSIX offset and ``time.tzset()``s around the
+    call (the established pattern in ``test_repl_resume``): an uncontrolled
+    wall-clock comparison is order-dependent, because that file's
+    ``TZ``-monkeypatch finally-tzset leaves the libc zone switched after
+    teardown — a later bare ``astimezone()`` read can resolve in a
+    different zone than the helper just stamped in (full-suite-only skew).
+    """
+    import time
+    from datetime import datetime, timedelta, timezone
+
+    from spctr.interfaces.repl import _turn_end_stamp
+
+    try:
+        monkeypatch.setenv("TZ", "UTC+5")  # POSIX: west of Greenwich => UTC-05:00
+        time.tzset()
+        stamp = _turn_end_stamp()
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+    parsed = datetime.strptime(stamp, "%Y-%m-%d %H:%M")  # exact format or raises
+    assert parsed.strftime("%Y-%m-%d %H:%M") == stamp
+    minus5 = timezone(timedelta(hours=-5))
+    delta = abs(
+        datetime.now(minus5).replace(second=0, microsecond=0)
+        - parsed.replace(tzinfo=minus5)
+    )
+    assert delta <= timedelta(minutes=1)  # the pinned zone IS what got rendered
+
+
+def test_turn_end_stamp_matches_resume_listing_format() -> None:
+    """AC 2: one format covers both surfaces — a fixed instant renders identically.
+
+    The naive instant keeps both code paths timezone-independent: the listing
+    prints naive rows verbatim, and ``naive.astimezone()`` declares the same
+    wall time local without shifting it.
+    """
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from spctr.interfaces import repl as repl_mod
+
+    moment = datetime(2026, 1, 2, 3, 4)
+
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):  # noqa: ANN001, ANN202 - stub keeps astimezone real
+            return moment
+
+    monkeypatched = _FixedDateTime  # readability: the patch target is the module attr
+    original = repl_mod.datetime
+    repl_mod.datetime = monkeypatched
+    try:
+        stamp = repl_mod._turn_end_stamp()
+    finally:
+        repl_mod.datetime = original
+    assert stamp == "2026-01-02 03:04"
+
+    summary = SimpleNamespace(
+        session_id="s1", last_activity=moment, turn_count=1
+    )
+    _lines, rows = repl_mod.render_session_listing([summary], "other")
+    assert any("2026-01-02 03:04" in row for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_footer_ended_with_stamp(make_mock_agent) -> None:
+    """AC 1 + AC 5: after a completed turn the footer ends `· ended <YYYY-MM-DD HH:MM>`."""
+    from datetime import datetime
+
+    from spctr.events import AgentDone, AgentTextDelta
+
+    agent = make_mock_agent(stream_events=[
+        AgentTextDelta(text="done"),
+        AgentDone(tool_calls_executed=0),
+    ])
+    iface, sink = _make_repl_with_sink()
+
+    await iface._stream_turn(agent, "hi")
+
+    footers_line = _fully_stripped_footer(_output(sink))
+    match = _STAMPED_FOOTER_RE.search(footers_line)
+    assert match is not None, repr(footers_line)
+    # Structural validity only here — host-clock equality is order-dependent
+    # under the suite's TZ-state leak (see test_turn_end_stamp_format_and_clock);
+    # localness of the same call is pinned deterministically there and by P.
+    datetime.strptime(match.group(1), "%Y-%m-%d %H:%M")
+
+
+@pytest.mark.asyncio
+async def test_footer_segments_before_stamp_byte_identical(make_mock_agent) -> None:
+    """AC 4: everything before `· ended ` is byte-identical to the shipped line."""
+    from spctr.events import AgentDone, AgentToolResult, AgentToolStart, AgentTextDelta
+
+    agent = make_mock_agent(history=[{"role": "user"}, {"role": "assistant"}], stream_events=[
+        AgentToolStart(name="terminal", input={"command": "ls"}),
+        AgentToolResult(name="terminal", is_error=False),
+        AgentTextDelta(text="done"),
+        AgentDone(tool_calls_executed=1),
+    ])
+    iface, sink = _make_repl_with_sink()
+
+    await iface._stream_turn(agent, "ls")
+
+    footer = _fully_stripped_footer(_output(sink))
+    prefix, sep, _tail = footer.partition(" · ended ")
+    assert sep == " · ended "
+    assert prefix == (
+        f"— spctr · session {'test-session'[:8]} · 2 msgs · 1 tools · ~0 tok est."
+    )

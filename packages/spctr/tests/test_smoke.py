@@ -529,12 +529,12 @@ class TestSmokeDiscordInterface:
         s1_again = sm.get_or_create(111)
         assert s1 is s1_again
 
-        # Reset clears a specific channel
-        s1.history.append({"role": "user", "content": []})
-        assert len(s1.history) == 1
+        # Reset clears a specific channel's streaming placeholder (spctr-47:
+        # history lives in the channel's Session/SR2, not the map entry)
+        s1.pending_message_id = 55
         sm.reset(111)
-        assert len(s1.history) == 0
-        assert len(s2.history) == 0  # unaffected
+        assert s1.pending_message_id is None
+        assert s2.pending_message_id is None  # unaffected
 
     def test_discord_message_chunking(self) -> None:
         """Long messages are chunked correctly for Discord's 2000-char limit."""

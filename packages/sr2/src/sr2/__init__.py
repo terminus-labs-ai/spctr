@@ -12,9 +12,12 @@ from .models import (
     TokenUsage,
 )
 from .sr2 import SR2
+from .orchestrator import ConversationNotEmptyError, LoadResult
 
 __all__ = [
     "SR2",
+    "LoadResult",
+    "ConversationNotEmptyError",
     "TextBlock",
     "ToolUseBlock",
     "ToolResultBlock",
