@@ -537,6 +537,94 @@ async def test_ctrl_c_midturn_cancels_turn_queue_survives(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_midturn_prompt_task_keyboard_interrupt_stops_turn_and_drains(
+    monkeypatch,
+) -> None:
+    """Ctrl-C delivered INSIDE the mid-turn prompt task — the shape the real
+    surface produces (a task that raises, not os.kill) — is converted to the
+    sentinel: the turn is cancelled ("Turn stopped."), the queued message
+    still runs, and no KeyboardInterrupt escapes into the loop (spctr-79).
+    """
+    started = asyncio.Event()
+
+    async def _slow_stream(text: str):
+        if text == "turn one":
+            started.set()
+            # Held until the sentinel cancels the turn below.
+            await asyncio.sleep(60)
+        yield AgentDone(tool_calls_executed=0)
+
+    agent = _make_agent()
+    _install_stream(agent, _slow_stream)
+
+    iface, sink = _make_repl()
+
+    session = _FakeSession([
+        "turn one",             # idle prompt in run()
+        "queued follow-up",     # mid-turn capture while the turn streams
+        KeyboardInterrupt(),    # mid-turn prompt raises inside its task
+        EOFError(),             # idle prompt after the drain: exit
+    ])
+    monkeypatch.setattr(
+        "spctr.interfaces.repl._make_prompt_session",
+        lambda completer: session,
+    )
+
+    # No exception may escape run(): at base the task-raised KeyboardInterrupt
+    # killed the event loop before the queue could drain.
+    await asyncio.wait_for(iface.run(agent), timeout=10)
+
+    assert agent._stream_call_log == ["turn one", "queued follow-up"]
+    assert iface._queue == []
+    out = _output(sink)
+    assert "queued (1) — queued follow-up" in out
+    assert "Turn stopped." in out
+
+
+@pytest.mark.asyncio
+async def test_sentinel_racing_turn_completion_never_loses_queue(monkeypatch) -> None:
+    """The sentinel path racing a turn that finishes simultaneously must not
+    lose a queued message: whichever side of the race wins, the drain runs.
+    """
+    release = asyncio.Event()
+
+    async def _stream(text: str):
+        if text == "turn one":
+            await release.wait()
+        yield AgentDone(tool_calls_executed=0)
+
+    agent = _make_agent()
+    _install_stream(agent, _stream)
+
+    iface, _sink = _make_repl()
+
+    calls = {"n": 0}
+
+    class _RaceSession:
+        async def prompt_async(self):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return "turn one"  # idle prompt in run()
+            if calls["n"] == 2:
+                return "queued A"  # mid-turn capture
+            if calls["n"] == 3:
+                # Turn finishes exactly as the sentinel lands.
+                release.set()
+                raise KeyboardInterrupt()
+            raise EOFError()  # idle prompt after the drain
+
+    monkeypatch.setattr(
+        "spctr.interfaces.repl._make_prompt_session",
+        lambda completer: _RaceSession(),
+    )
+
+    await asyncio.wait_for(iface.run(agent), timeout=10)
+
+    assert agent._stream_call_log == ["turn one", "queued A"]
+    assert iface._queue == []
+
+
+@pytest.mark.asyncio
 async def test_ctrl_c_at_idle_prompt_preserves_and_rerenders_queue(monkeypatch) -> None:
     """AC5 idle-prompt half: Ctrl-C abandons input without touching the queue."""
     agent = _make_agent()
