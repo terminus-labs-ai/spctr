@@ -795,6 +795,29 @@ def render_change_model_command(
     return ([(f"[green]Switched to {arg}.[/green]", ""), (note, "dim")], arg)
 
 
+# Sentinel returned by _prompt_or_interrupt when the real terminal turns a
+# mid-turn Ctrl-C into a KeyboardInterrupt inside the prompt task.
+_PROMPT_INTERRUPTED = object()
+
+
+async def _prompt_or_interrupt(session: "PromptSession"):
+    """Await one mid-turn prompt, converting a prompt-delivered Ctrl-C.
+
+    On a real terminal the mid-turn prompt owns the tty in raw mode
+    (prompt_toolkit's vt100 input clears ISIG) and converts Ctrl-C into a
+    KeyboardInterrupt raised inside this task.  asyncio re-raises
+    KeyboardInterrupt out of a task straight into the event loop — which dies
+    before any ``except`` in the caller can run (spctr-79) — so the
+    conversion must happen here, inside the task: the sentinel lets
+    ``_run_turn_with_queue`` cancel the turn through the same path the SIGINT
+    handler uses.  EOFError and every other exception propagate unchanged.
+    """
+    try:
+        return await session.prompt_async()
+    except KeyboardInterrupt:
+        return _PROMPT_INTERRUPTED
+
+
 class REPLInterface:
     """Interactive terminal REPL backed by prompt_toolkit + Rich."""
 
@@ -951,7 +974,10 @@ class REPLInterface:
         eof_requested = False
 
         while not turn_task.done():
-            prompt_task = asyncio.create_task(session.prompt_async())
+            # The wrapper (spctr-79) converts a prompt-delivered Ctrl-C into
+            # the sentinel inside the task, so it can never escape into the
+            # event loop and kill the process.
+            prompt_task = asyncio.create_task(_prompt_or_interrupt(session))
             done, _pending = await asyncio.wait(
                 {turn_task, prompt_task},
                 return_when=asyncio.FIRST_COMPLETED,
@@ -966,10 +992,23 @@ class REPLInterface:
                     eof_requested = True
                     break
                 except KeyboardInterrupt:
-                    # Ctrl-C at the mid-turn prompt abandons the half-typed
-                    # input; the turn keeps running (FR5 idle-prompt rule).
+                    # Defensive fallback for an interrupt delivered outside
+                    # the wrapped prompt task (e.g. a raw session coroutine):
+                    # stop the turn exactly as the sentinel path does.
+                    # Unreachable while the mid-turn prompt goes through
+                    # _prompt_or_interrupt.
                     self.console.print("[dim]^C[/dim]")
-                    continue
+                    turn_task.cancel()
+                    break
+
+                if submitted is _PROMPT_INTERRUPTED:
+                    # Ctrl-C mid-turn: the prompt task converted it to the
+                    # sentinel.  Fall through to the shared turn cancellation
+                    # below (which prints "Turn stopped." and commits partial
+                    # text), then the FIFO drain still runs any queued
+                    # messages — the queue is never lost (spctr-79).
+                    self.console.print("[dim]^C[/dim]")
+                    break
 
                 if not submitted or not submitted.strip():
                     continue
@@ -993,7 +1032,7 @@ class REPLInterface:
             break
 
         if not turn_task.done():
-            # EOF mid-turn: cancel the turn, then honour the EOF.
+            # Interrupt or EOF mid-turn: cancel the turn, then honour it.
             turn_task.cancel()
         await turn_task
 
