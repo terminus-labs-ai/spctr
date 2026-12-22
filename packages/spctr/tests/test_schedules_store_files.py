@@ -627,16 +627,16 @@ class TestFR37KeySemantics:
 # AC39: concurrency and crash safety
 # ---------------------------------------------------------------------------
 
-# AC39-r1: one coordinator claims every due schedule (flock-serialized by
-# the store) and advances it, then two concurrent claimer processes each
-# poll due() and try to claim again across 5 trials.  The store must
-# refuse every re-claim: a schedule claimed once stays at the sentinel
-# until the winner's advance_after_run restores its next_run_at, and this
-# variant advances to a far-future time so it is never due again.  The
-# claimers print "<id> <win|lose>" per attempt; the parent asserts zero
-# wins across both processes.
+# AC39-r1: two concurrent claimer processes race store.claim() on every
+# seeded id across 5 trials.  Neither claimer ever calls advance_after_run,
+# so the first attempt on an id wins and holds the live claim sentinel and
+# every later attempt on that id is refused by the store's guard.  Each
+# claimer derives the id list from the directory at runtime (no hardcoded
+# ids) and prints "<id> <tag> <win|lose>" per attempt; the parent asserts
+# exactly one win per id across both processes, total attempts > 0, and at
+# least one losing attempt per id (the non-vacuity proof).
 CLAIMERS = r"""
-import json, sys, time
+import json, os, sys, time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from spctr.schedules import Schedule, ScheduleStore
@@ -664,23 +664,14 @@ try:
         for i in range(30):
             store.create(row(i))
         print("seed-done")
-    elif mode == "coord":
-        # Claim and advance every due id; print each win as "<id> coord".
-        due = store.due(NOW + timedelta(hours=1))
-        for s in due:
-            if store.claim(s.id):
-                store.advance_after_run(s.id, NOW + timedelta(days=10), NOW, "ok", None)
-                print(f"{s.id} coord", flush=True)
-        print("coord-done")
     else:
         tag = "A" if mode == "claimer-a" else "B"
+        ids = sorted(p.name[:-3] for p in os.scandir(base)
+                     if p.name.endswith(".md"))
         for i in range(trials):
-            due = store.due(NOW + timedelta(hours=1))
-            for s in due:
-                result = "win" if store.claim(s.id) else "lose"
-                if result == "win":
-                    store.advance_after_run(s.id, NOW + timedelta(days=10), NOW, "ok", None)
-                print(f"{s.id} {tag} {result}", flush=True)
+            for schedule_id in ids:
+                result = "win" if store.claim(schedule_id) else "lose"
+                print(f"{schedule_id} {tag} {result}", flush=True)
             time.sleep(0.005)
         print(f"claimer-done {tag}")
 except Exception as e:
@@ -699,9 +690,12 @@ def _spawn_claimer(base: str, mode: str, trials: int) -> subprocess.Popen:
 
 class TestAC39Concurrency:
     def test_two_claimers_claim_every_schedule_exactly_once(self, tmp_path):
-        """AC39-r1: a coordinator claims and advances 30 due schedules,
-        then two concurrent claimer processes each try to re-claim across
-        5 trials — the store must refuse every re-claim (zero wins)."""
+        """AC39-r1: two concurrent claimer processes each attempt
+        store.claim(id) for every seeded id across 5 trials, never calling
+        advance_after_run.  The first attempt on an id wins and holds the
+        live claim sentinel; every later attempt is refused by the guard.
+        Exactly one win per id across both processes, with substantial
+        attempts and at least one losing attempt per id."""
         base = tmp_path / "schedules"
         base.mkdir()
 
@@ -718,21 +712,8 @@ class TestAC39Concurrency:
         assert sorted((p.name[:-3] for p in base.glob("*.md")),
                       key=lambda stem: int(stem[1:])) == seeded
 
-        # Coordinator: claim and advance every due id (flock-serialized).
-        coord = subprocess.Popen(
-            [sys.executable, "-c", CLAIMERS, str(base), "coord", "1"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            cwd=str(Path(__file__).resolve().parents[1]),
-        )
-        coord_out, coord_err = coord.communicate(timeout=120)
-        assert coord.returncode == 0, coord_err
-        coord_lines = coord_out.strip().splitlines()
-        assert coord_lines[-1] == "coord-done"
-        coord_wins = [l.split(" ")[0] for l in coord_lines[:-1]
-                      if l.split(" ")[1] == "coord"]
-        assert sorted(coord_wins, key=lambda s: int(s[1:])) == seeded
-
-        # Two concurrent claimers each poll due() and try to re-claim.
+        # Two concurrent claimers each attempt claim() on every seeded id
+        # for 5 trials, without ever advancing a schedule.
         trials = 5
         procs = [_spawn_claimer(str(base), "claimer-a", trials),
                  _spawn_claimer(str(base), "claimer-b", trials)]
@@ -742,23 +723,34 @@ class TestAC39Concurrency:
             outs.append(out.strip())
             assert p.returncode == 0, err
 
-        # Zero re-claim wins across both processes: the store serializes
-        # claim() via flock and a claimed+advanced schedule is never due
-        # again, so no schedule is double-claimed.
-        total_wins = 0
+        # Per-id win/loss accounting across both processes: every id is
+        # won exactly once (no double-run), total attempts are substantial,
+        # and every id has at least one losing attempt.
+        wins = {schedule_id: 0 for schedule_id in seeded}
+        losses = {schedule_id: 0 for schedule_id in seeded}
+        total_attempts = 0
         for out in outs:
             lines = out.splitlines()
             assert lines[-1].startswith("claimer-done")
             for line in lines[:-1]:
-                schedule_id, winner, result = line.split(" ")
-                assert winner in ("A", "B"), line
+                schedule_id, tag, result = line.split(" ")
+                assert tag in ("A", "B"), line
                 assert result in ("win", "lose"), line
+                assert schedule_id in wins, line
+                total_attempts += 1
                 if result == "win":
-                    total_wins += 1
-        assert total_wins == 0, (
-            f"double-claim detected: {total_wins} re-claim wins "
-            "across both claimers"
-        )
+                    wins[schedule_id] += 1
+                else:
+                    losses[schedule_id] += 1
+        assert total_attempts > 0
+        for schedule_id in seeded:
+            assert wins[schedule_id] == 1, (
+                f"{schedule_id}: claimed {wins[schedule_id]} times "
+                "(double-run or never claimed)"
+            )
+            assert losses[schedule_id] >= 1, (
+                f"{schedule_id}: no losing attempt — race not exercised"
+            )
 
         # No schedule lost and none left corrupted: a fresh store
         # re-parses every surviving file identically, nothing invalid.
@@ -769,10 +761,10 @@ class TestAC39Concurrency:
         fresh = ScheduleStore(base, agent="miranda")
         for s in valid:
             assert fresh.get(s.id) == s
-        # Every schedule was claimed and advanced by the coordinator.
+        # Nothing ran or advanced: every row still holds its winner's live
+        # claim sentinel (last_run_at stays None).
         for s in valid:
-            assert s.last_run_at is not None
-            assert s.last_status == "ok"
+            assert s.last_run_at is None
         # No temp files remain for finished work.
         assert [p.name for p in base.iterdir() if p.name.startswith(".tmp-")] == []
 
