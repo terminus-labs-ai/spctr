@@ -121,9 +121,48 @@ class TestRuntimeInitializeProvenance:
             MockStore.return_value = mock_instance
             await runtime.initialize()
 
-        MockStore.assert_called_once_with(db_path=runtime._provenance_store_path)
+        MockStore.assert_called_once_with(
+            db_path=runtime._provenance_store_path,
+            # sr2-198: default config value threaded from PipelineConfig.
+            busy_timeout_ms=5000,
+        )
         mock_instance.connect.assert_awaited_once()
         assert runtime._provenance_store is mock_instance
+
+    @pytest.mark.asyncio
+    async def test_ac2_r2_configured_timeout_reaches_persistent_store(
+        self, tmp_path
+    ):
+        """AC2-r2: a pipeline YAML value of 1234 lands on the persistent
+        store's OWN connection after Runtime.initialize()."""
+        from spctr.runtime import Runtime
+
+        config = _make_config(
+            provenance_store_path=str(tmp_path / "prov.db"),
+            pipeline={
+                "layers": [
+                    {"name": "system", "target": "system", "resolvers": [
+                        {"type": "static", "config": {"text": "You are helpful."}}
+                    ]},
+                ],
+                "provenance_busy_timeout_ms": 1234,
+            },
+        )
+        assert config.pipeline.provenance_busy_timeout_ms == 1234
+        with patch("spctr.live_llm.LiteLLMCallable"):
+            runtime = Runtime(config=config)
+
+        await runtime.initialize()
+        try:
+            store = runtime._provenance_store
+            cursor = await store._db.execute("PRAGMA busy_timeout")
+            row = await cursor.fetchone()
+            assert row[0] == 1234, (
+                "the persistent store must carry the configured timeout; "
+                "reading 5000 means the wiring never passed it"
+            )
+        finally:
+            await runtime.aclose()
 
     @pytest.mark.asyncio
     async def test_initialize_skips_when_disabled(self):
@@ -471,3 +510,52 @@ class TestProvenanceWritesLandOnTurns:
         )
 
         await store.close()
+
+
+# ---------------------------------------------------------------------------
+# G. Docs pin (sr2-198 AC3-r1)
+# ---------------------------------------------------------------------------
+
+_DOCS_ROOT = Path(__file__).resolve().parent.parent
+
+
+class TestBusyTimeoutDocs:
+    """AC3-r1: the example config and configuration reference both name the
+    key, its unit (milliseconds), default (5000), validation (nonnegative)
+    and restart requirement."""
+
+    def test_config_example_yaml_documents_field(self):
+        example = (_DOCS_ROOT / "config.example.yaml").read_text(encoding="utf-8")
+        entry = [
+            line
+            for line in example.splitlines()
+            if "provenance_busy_timeout_ms" in line
+        ]
+        assert entry, "config.example.yaml has no provenance_busy_timeout_ms entry"
+        line = entry[0]
+        assert "5000" in line, "example entry does not show the 5000 default"
+        assert "ms" in line.lower() or "millisecond" in line.lower(), (
+            "example entry does not state the units"
+        )
+
+    def test_reference_documents_field_completely(self):
+        reference = (_DOCS_ROOT / "docs" / "CONFIG-REFERENCE.md").read_text(
+            encoding="utf-8"
+        )
+        import re
+
+        heading = re.search(
+            r"^### `pipeline\.provenance_busy_timeout_ms`.*$",
+            reference,
+            re.MULTILINE,
+        )
+        assert heading, "no ### `pipeline.provenance_busy_timeout_ms` heading"
+        body = reference[heading.start(): heading.start() + 1200]
+        assert "millisecond" in body.lower(), "field entry does not state the units"
+        assert "5000" in body, "field entry does not state the default"
+        assert "nonnegative" in body.lower() or "negative" in body.lower(), (
+            "field entry does not state the validation"
+        )
+        assert "restart" in body.lower(), (
+            "field entry does not state the restart requirement"
+        )

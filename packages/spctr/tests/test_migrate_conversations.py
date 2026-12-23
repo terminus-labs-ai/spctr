@@ -34,6 +34,7 @@ assertion runs.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -282,3 +283,85 @@ async def test_r5_three_agents_one_warning_naming_all_sources(tmp_path, capsys):
     assert await _session_texts(tmp_path / "prov.db", ALPHA_TARGET) == []
     assert foreign_id not in out
     assert await _session_texts(tmp_path / "prov.db", foreign_id) == ["f0"]
+
+
+# ---------------------------------------------------------------------------
+# sr2-198: busy timeout threading through migrate-conversations (AC2)
+# ---------------------------------------------------------------------------
+
+
+class TestMigrateBusyTimeout:
+    """The config-resolved migration path passes the pipeline's
+    provenance_busy_timeout_ms to the store; an explicit --db invocation
+    without a resolvable config keeps the 5000 ms default."""
+
+    def _capture_store_kwargs(self, monkeypatch):
+        import sr2.pipeline.stores.sqlite as sqlite_mod
+
+        recorded: list[dict] = []
+        Real = sqlite_mod.SQLiteProvenanceStore
+
+        class Spy(Real):
+            def __init__(self, *args, **kwargs):
+                recorded.append(kwargs)
+                super().__init__(*args, **kwargs)
+
+        monkeypatch.setattr(sqlite_mod, "SQLiteProvenanceStore", Spy)
+        return recorded
+
+    async def test_explicit_db_keeps_default_5000(self, tmp_path, capsys, monkeypatch):
+        recorded = self._capture_store_kwargs(monkeypatch)
+        db = tmp_path / "prov.db"
+        await _seed(db, [])
+        recorded.clear()
+        from spctr.cli import _migrate_conversations
+
+        rc = await _migrate_conversations(str(db), {"miranda"})
+        assert rc == 0
+        # Direct async entry defaults to 5000 (no config in play).
+        assert recorded and recorded[0].get("busy_timeout_ms", 5000) == 5000
+
+    def test_cli_explicit_db_bypasses_config_and_keeps_default(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        recorded = self._capture_store_kwargs(monkeypatch)
+        db = tmp_path / "prov.db"
+        asyncio.run(_seed(db, []))
+        recorded.clear()
+
+        def _boom(*args, **kwargs):
+            raise AssertionError("resolve_config must not run for --db")
+
+        monkeypatch.setattr("spctr.cli.resolve_config", _boom)
+        from spctr.cli import _run_migrate_conversations
+
+        rc = _run_migrate_conversations(["--db", str(db)])
+        assert rc == 0
+        assert recorded and recorded[0].get("busy_timeout_ms", 5000) == 5000
+
+    def test_cli_config_resolved_path_passes_configured_value(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        recorded = self._capture_store_kwargs(monkeypatch)
+        db = tmp_path / "prov.db"
+        asyncio.run(_seed(db, []))
+        recorded.clear()
+
+        class _FakePipeline:
+            provenance_busy_timeout_ms = 1234
+
+        class _FakeConfig:
+            pipeline = _FakePipeline()
+            provenance_store_path = ""
+
+        monkeypatch.setattr("spctr.cli.resolve_config", lambda *a, **k: _FakeConfig())
+        monkeypatch.setattr(
+            "spctr.runtime.Runtime._resolve_provenance_path",
+            staticmethod(lambda config: str(db)),
+        )
+        from spctr.cli import _run_migrate_conversations
+
+        rc = _run_migrate_conversations(["fake-config.yaml"])
+        assert rc == 0
+        assert recorded, "the store was never constructed"
+        assert recorded[0]["busy_timeout_ms"] == 1234

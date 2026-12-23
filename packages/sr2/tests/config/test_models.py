@@ -562,3 +562,49 @@ class TestNamedMergeField:
         assert tp.name is None
         assert tp.type == "mcp"
         assert tp.config == {"server_url": "http://localhost:8080"}
+
+
+class TestProvenanceBusyTimeoutMs:
+    """sr2-198: PipelineConfig.provenance_busy_timeout_ms (AC2-r1, AC2-r3)."""
+
+    def _pipeline(self, **overrides):
+        from sr2.config.models import LayerConfig, PipelineConfig, ResolverConfig
+
+        return PipelineConfig(
+            layers=[
+                LayerConfig(name="system", target="system", resolvers=[ResolverConfig(type="input")]),
+            ],
+            **overrides,
+        )
+
+    def test_ac2_r1_defaults_to_5000_when_omitted(self):
+        """AC2-r1: YAML with the field omitted resolves to 5000."""
+        cfg = self._pipeline()
+        assert cfg.provenance_busy_timeout_ms == 5000
+
+    def test_explicit_value_is_preserved(self):
+        cfg = self._pipeline(provenance_busy_timeout_ms=1234)
+        assert cfg.provenance_busy_timeout_ms == 1234
+
+    def test_zero_is_valid(self):
+        cfg = self._pipeline(provenance_busy_timeout_ms=0)
+        assert cfg.provenance_busy_timeout_ms == 0
+
+    def test_ac2_r3_negative_value_rejected(self):
+        """AC2-r3: a negative value fails config validation."""
+        with pytest.raises(ValidationError):
+            self._pipeline(provenance_busy_timeout_ms=-1)
+
+    def test_model_yaml_round_trip(self):
+        """The field survives a model_validate over a parsed YAML dict."""
+        from sr2.config.models import PipelineConfig
+
+        cfg = PipelineConfig.model_validate(
+            {
+                "layers": [
+                    {"name": "system", "target": "system", "resolvers": [{"type": "input"}]}
+                ],
+                "provenance_busy_timeout_ms": 1234,
+            }
+        )
+        assert cfg.provenance_busy_timeout_ms == 1234

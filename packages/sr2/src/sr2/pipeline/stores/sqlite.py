@@ -262,11 +262,20 @@ class SQLiteProvenanceStore:
         await store.close()
     """
 
-    def __init__(self, path: str | Path | None = None, *, db_path: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        db_path: str | Path | None = None,
+        busy_timeout_ms: int = 5000,
+    ) -> None:
         resolved = db_path if path is None else path
         if resolved is None:
             raise ValueError("Either 'path' or 'db_path' must be provided")
+        if busy_timeout_ms < 0:
+            raise ValueError("busy_timeout_ms must be nonnegative")
         self._path = Path(resolved)
+        self._busy_timeout_ms = busy_timeout_ms
         self._db: aiosqlite.Connection | None = None
 
     async def connect(self) -> None:
@@ -281,7 +290,11 @@ class SQLiteProvenanceStore:
         # FR 12 (spctr-47): WAL + busy timeout so several processes can append
         # to one shared conversation DB without serializing errors.
         await self._db.execute("PRAGMA journal_mode = WAL")
-        await self._db.execute("PRAGMA busy_timeout = 5000")
+        # sr2-198: the timeout is configurable (PipelineConfig
+        # provenance_busy_timeout_ms); only a validated nonnegative integer
+        # is ever interpolated here. Changing it for a connected store
+        # requires a reconnect/restart.
+        await self._db.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
         await self._db.execute("PRAGMA foreign_keys = ON")
         for statement in _DDL.strip().split(";\n"):
             stmt = statement.strip()

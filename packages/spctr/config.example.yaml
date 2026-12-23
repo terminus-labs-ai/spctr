@@ -142,6 +142,7 @@ models:
 pipeline:
   token_budget: 200000
   max_tool_iterations: 40   # max LLM → tool → LLM cycles per turn (SR2 enforces this)
+  # provenance_busy_timeout_ms: 5000  # SQLite provenance store busy wait (ms, >=0). Restart required to change.
 
   # SR2 restores the session and marks cancelled or interrupted turns.
   # history:

@@ -312,6 +312,12 @@ Maximum total tokens across all compiled context layers.
 
 Maximum number of LLM → tool → LLM cycles per turn. Prevents infinite tool-use loops.
 
+### `pipeline.provenance_busy_timeout_ms` (int, default: `5000`)
+
+SQLite `PRAGMA busy_timeout` for the persistent provenance store, in **milliseconds**. Must be nonnegative; negative values fail config validation. Several processes appending to one shared conversation DB wait up to this long for the write lock before erroring.
+
+**Restart required to change.** The pragma is set when the store connects at startup; an already-connected Runtime store keeps its value until the process restarts. There is no reconnect or reconfigure API.
+
 ### `pipeline.history`
 
 The session summarizer records a cumulative checkpoint. SR2 restores the protected opening prompt, the latest valid summary and the remaining messages without executing tools again.
@@ -1188,6 +1194,7 @@ value the process started with stays in force.
 | `agent.mcp_servers` | Each server owns a connected transport; `stdio` owns a subprocess |
 | `memory_store_dsn` | Backs a connection opened once at startup |
 | `provenance_store_path` | Backs a connection opened once at startup |
+| `pipeline.provenance_busy_timeout_ms` | The pragma is set on the store's connection at startup; no reconnect API exists |
 | `discord.token` | The gateway session was opened with it |
 | `zulip.zuliprc`, `zulip.api_url` | The transport, registered event queue and Session identities were built from them |
 | `zulip.idle_ttl`, `zulip.wake_anchor`, `zulip.wake_catch_up_limit` | The idle timer and the wake fetch are armed from the startup-pinned block before any config reload |

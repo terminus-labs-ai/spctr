@@ -626,3 +626,62 @@ class TestContentHash:
         # SHA-256 produces 32 bytes = 64 hex characters
         assert len(content_hash) == 64
         assert all(c in "0123456789abcdef" for c in content_hash)
+
+
+# ---------------------------------------------------------------------------
+# sr2-198: configurable PRAGMA busy_timeout (AC1)
+# ---------------------------------------------------------------------------
+
+
+class TestBusyTimeoutConfig:
+    @pytest.mark.asyncio
+    async def test_ac1_r1_default_reads_back_5000(self, tmp_path):
+        """AC1-r1: with no busy_timeout_ms argument the store connection
+        reports PRAGMA busy_timeout = 5000."""
+        store = SQLiteProvenanceStore(path=tmp_path / "default.db")
+        await store.connect()
+        try:
+            cursor = await store._db.execute("PRAGMA busy_timeout")
+            row = await cursor.fetchone()
+            assert row[0] == 5000
+        finally:
+            await store.close()
+
+    @pytest.mark.asyncio
+    async def test_ac1_r2_non_default_readback_on_own_connection(self, tmp_path):
+        """AC1-r2: an explicit non-default value is set on the store's OWN
+        connection. The readback happens on the store handle, not a fresh
+        connection, which distinguishes the setter from sqlite3/aiosqlite's
+        5000 ms connect-time default (a missing setter still reads 5000)."""
+        store = SQLiteProvenanceStore(
+            path=tmp_path / "custom.db", busy_timeout_ms=1234
+        )
+        await store.connect()
+        try:
+            cursor = await store._db.execute("PRAGMA busy_timeout")
+            row = await cursor.fetchone()
+            assert row[0] == 1234, (
+                "the store must issue PRAGMA busy_timeout with its own value; "
+                "reading 5000 here means the setter never ran"
+            )
+        finally:
+            await store.close()
+
+    @pytest.mark.asyncio
+    async def test_zero_is_a_valid_busy_timeout(self, tmp_path):
+        """ge=0 at the config layer; the store accepts 0 and sets it."""
+        store = SQLiteProvenanceStore(path=tmp_path / "zero.db", busy_timeout_ms=0)
+        await store.connect()
+        try:
+            cursor = await store._db.execute("PRAGMA busy_timeout")
+            row = await cursor.fetchone()
+            assert row[0] == 0
+        finally:
+            await store.close()
+
+    def test_negative_busy_timeout_rejected_at_construction(self, tmp_path):
+        """The store refuses a negative timeout before any connection."""
+        with pytest.raises(ValueError):
+            SQLiteProvenanceStore(
+                path=tmp_path / "neg.db", busy_timeout_ms=-1
+            )

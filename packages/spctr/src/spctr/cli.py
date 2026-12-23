@@ -637,6 +637,7 @@ def _known_agent_names(explicit: list[str]) -> set[str]:
 def _run_migrate_conversations(argv: list[str]) -> int:
     args = _parse_migrate_args(argv)
     db_path = args.db_path
+    busy_timeout_ms = 5000
     if db_path is None:
         try:
             config = resolve_config(args.config or "")
@@ -646,6 +647,9 @@ def _run_migrate_conversations(argv: list[str]) -> int:
         from spctr.runtime import Runtime
 
         db_path = Runtime._resolve_provenance_path(config)
+        # sr2-198: config-resolved migrations use the configured busy
+        # timeout; an explicit --db invocation keeps the 5000 ms default.
+        busy_timeout_ms = config.pipeline.provenance_busy_timeout_ms
         if db_path is None:
             print(
                 "migrate-conversations: in-memory store (provenance_store_path: \"\") "
@@ -654,15 +658,21 @@ def _run_migrate_conversations(argv: list[str]) -> int:
             )
             return 2
     agent_names = _known_agent_names(args.agents)
-    return asyncio.run(_migrate_conversations(db_path, agent_names))
+    return asyncio.run(
+        _migrate_conversations(db_path, agent_names, busy_timeout_ms)
+    )
 
 
-async def _migrate_conversations(db_path: str, agent_names: set[str]) -> int:
+async def _migrate_conversations(
+    db_path: str, agent_names: set[str], busy_timeout_ms: int = 5000
+) -> int:
     from sr2.pipeline.provenance import TURN_ARCHIVE_LAYER
     from sr2.pipeline.stores.sqlite import SQLiteProvenanceStore
     from spctr.interfaces.zulip.interface import agent_agnostic_frame_id
 
-    store = SQLiteProvenanceStore(db_path=db_path)
+    store = SQLiteProvenanceStore(
+        db_path=db_path, busy_timeout_ms=busy_timeout_ms
+    )
     await store.connect()
     try:
         sessions = await store.list_sessions(TURN_ARCHIVE_LAYER, limit=1_000_000)

@@ -959,7 +959,10 @@ class Runtime:
             from sr2.pipeline.stores.sqlite import SQLiteProvenanceStore
 
             self._provenance_store = SQLiteProvenanceStore(
-                db_path=self._provenance_store_path
+                db_path=self._provenance_store_path,
+                # sr2-198: configurable busy timeout; requires a restart for
+                # an already-connected store (no reconnect API).
+                busy_timeout_ms=self.config.pipeline.provenance_busy_timeout_ms,
             )
             await self._provenance_store.connect()
             for session in list(self._sessions):

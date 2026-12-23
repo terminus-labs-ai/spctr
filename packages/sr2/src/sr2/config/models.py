@@ -447,6 +447,9 @@ class PipelineConfig(BaseModel):
   llm_timeout_seconds: float | None = None
   circuit_breaker_failure_threshold: int = 3
   circuit_breaker_recovery_timeout: float = 60.0
+  # sr2-198: SQLite provenance store PRAGMA busy_timeout, in milliseconds.
+  # Changing it for an already-connected Runtime store requires a restart.
+  provenance_busy_timeout_ms: int = Field(5000, ge=0)
   degradation: DegradationConfig | None = None
   final_answer: FinalAnswerConfig = FinalAnswerConfig()
   repeat_guard: RepeatGuardConfig = RepeatGuardConfig()
