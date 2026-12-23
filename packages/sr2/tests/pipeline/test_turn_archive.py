@@ -834,10 +834,11 @@ class TestLCListContentReceivedPayload:
         notes_before_stop=5, max_tool_iterations=50) with a list-valued
         result per call. The tripwire keys on the command, not the result
         shape, so the first same-failure detection appends its note to the
-        list content of the triggering caller-visible result. The archived
-        TOOL_RESULT for the noted call still equals the pristine received
-        list payload block-for-block, and no archived entry carries the
-        note text — while the visible stream kept it.
+        list content of the triggering caller-visible result. Every one of
+        the six archived TOOL_RESULT entries still equals the pristine
+        received list payload block-for-block (including the noted call),
+        and no archived entry carries the note text — while the visible
+        stream kept it.
 
         The list content here is a two-TextBlock payload whose second block
         carries the failing test-run output (the same shape the tripwire
@@ -902,15 +903,33 @@ class TestLCListContentReceivedPayload:
         assert len(results) == 6, (
             f"every executed call archives one result; got {len(results)}"
         )
-        # The noted call's archived entry equals the pristine received list
-        # payload, block-for-block (same TextBlocks, same order).
+        # Every one of the six archived TOOL_RESULT entries equals the
+        # pristine received list payload, block-for-block (same TextBlocks,
+        # same order) — the noted call included: the tripwire note is
+        # visible-stream-only control substitution (FR3 / AC2 received-
+        # payload clause), never part of the archived received payload.
         received_by_id = {r.tool_use_id: r for r in executor.pristine}
-        noted_archived = by_id[noted_id]
-        assert isinstance(noted_archived.content, list), (
-            f"noted TOOL_RESULT must keep list content, got {noted_archived.content!r}"
+        assert set(by_id) == set(received_by_id) == {
+            f"lc{i}" for i in range(1, 7)
+        }, (
+            f"archived result ids must cover exactly the six executed calls: "
+            f"archived {sorted(by_id)!r}, received {sorted(received_by_id)!r}"
         )
+        for tool_use_id in received_by_id:
+            archived = by_id[tool_use_id]
+            assert isinstance(archived.content, list), (
+                f"TOOL_RESULT {tool_use_id} must keep list content, "
+                f"got {archived.content!r}"
+            )
+            _assert_payload_equal(
+                archived,
+                received_by_id[tool_use_id],
+                where=f"TOOL_RESULT {tool_use_id}",
+            )
+        # The noted call's archived entry in particular is the pristine
+        # received list payload — no appended note TextBlock.
         _assert_payload_equal(
-            noted_archived, received_by_id[noted_id], where="noted TOOL_RESULT"
+            by_id[noted_id], received_by_id[noted_id], where="noted TOOL_RESULT"
         )
         # Every archived result is the received payload; no archived entry
         # carries the note text anywhere in its content.
