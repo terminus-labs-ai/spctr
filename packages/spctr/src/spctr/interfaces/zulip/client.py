@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import configparser
 import json
+import logging
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
@@ -25,6 +26,8 @@ from urllib.parse import urlencode
 import aiohttp
 
 from spctr.interfaces.zulip.config import ZulipConfig
+
+logger = logging.getLogger(__name__)
 
 _REQUIRED_FIELDS = ("email", "key", "site")
 _API_PREFIX = "/api/v1"
@@ -50,6 +53,17 @@ _DEFAULT_IDLE_QUEUE_TIMEOUT = 3600
 #: queue delivers; the REST default is rendered HTML, in which mention,
 #: ownership and stop detection (all matching ``@**Name**`` text) find nothing.
 RAW_MARKDOWN = {"apply_markdown": "false"}
+
+# spctr-88 (realm evidence spctr-69): on some Zulip 12.3 realms an
+# exact-topic history request with a string anchor (``anchor=newest`` or
+# ``anchor=oldest``) answers ``result: success`` with an EMPTY ``messages``
+# list even when the topic has history, while a numeric anchor returns the
+# messages correctly. A topic-history read that comes back empty therefore
+# retries ONCE with a numeric anchor over the SAME bounded window. The
+# anchor is a fixed sentinel larger than any real message id, so a bounded
+# ``num_before`` with ``num_after: 0`` reads the topic's newest messages;
+# it is code structure (one fixed retry, FR 8), not a deployment tunable.
+_NUMERIC_FALLBACK_ANCHOR = 2**63 - 1
 
 class ZulipError(Exception):
     """Base for the declared Zulip failure boundaries below."""
@@ -293,18 +307,38 @@ class ZulipClient:
         key holds the protocol message list. ``num_before`` bounds the
         read from the newest anchor (the cold-topic restore, FR 37,
         carries its configured ``history_restore_limit``).
+
+        spctr-88: when the string-anchor response is successful but its
+        ``messages`` list is empty, the realm may be silently dropping the
+        history (spctr-69). The read then retries ONCE with a numeric
+        anchor over the same bounded window and returns that response —
+        non-empty or empty. A fallback that is also empty stays empty; no
+        further requests are made. Transport, authentication and malformed
+        responses raise before any fallback, exactly as before.
         """
-        return await self._request(
-            "GET",
-            "/messages",
-            query={
-                "narrow": json.dumps(self._topic_narrow(channel_id, topic)),
-                "anchor": "newest",
-                "num_before": num_before,
-                "num_after": 0,
-                **RAW_MARKDOWN,
-            },
-        )
+        query = {
+            "narrow": json.dumps(self._topic_narrow(channel_id, topic)),
+            "anchor": "newest",
+            "num_before": num_before,
+            "num_after": 0,
+            **RAW_MARKDOWN,
+        }
+        response = await self._request("GET", "/messages", query=query)
+        messages = response.get("messages")
+        if isinstance(messages, list) and not messages:
+            logger.info(
+                "Zulip topic history fallback: channel %s topic %r returned "
+                "no messages with string anchor 'newest'; retrying once "
+                "with a numeric anchor over the same window",
+                channel_id,
+                topic,
+            )
+            response = await self._request(
+                "GET",
+                "/messages",
+                query={**query, "anchor": _NUMERIC_FALLBACK_ANCHOR},
+            )
+        return response
 
     async def get_topic_window(
         self, channel_id: int, topic: str, *, num_before: int
