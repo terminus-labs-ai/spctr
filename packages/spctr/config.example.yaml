@@ -251,6 +251,11 @@ pipeline:
 #   channel_areas:          # string channel ID -> area; "" = no area; else the channel name
 #     "2": ""
 #   history_restore_limit: 100  # stream mode: newest messages restored into a cold topic's Session
+#   # reply state (spctr-86): a placeholder reads working, ended or died — never stale
+#   working_footer: ""                # stream mode: appended to every progress render; {time} = turn start; "" disables
+#   ended_message: "✓ turn ended {time} — reply below"  # written when the answer goes out as new messages
+#   died_message: "⚠ turn died around {time} (process exited mid-reply)"  # startup reconciliation
+#   crash_state_path: null            # stream mode: in-flight turn record; null disables crash marking
 #   # ephemeral chat instance (spc-1136): read once at startup; a restart
 #   # (not a config reload) is required to change these
 #   idle_ttl: 0                       # stream mode: exit 0 after this many idle seconds; 0 = never

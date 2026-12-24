@@ -249,9 +249,15 @@ async def test_AC8_b_failed_final_edit_posts_answer_as_new_messages(monkeypatch)
     chunks = chunk_message(LONG_ANSWER, 50)
     log = await _drive(monkeypatch, [[_msg("hi")]], {"hi": [LONG_ANSWER]},
                        max_message_length=50, fail_patch={500})
-    assert log == [_post(THINKING), ("STREAM", "hi"),
-                   ("PATCH", 500, chunks[0], False),
-                   *[_post(chunk) for chunk in chunks]]
+    # spctr-86: after the failed answer edit, the placeholder is explicitly
+    # edited to the ended state so it no longer reads as a reply in flight;
+    # that edit fails here too (the same broken patch seam) and is logged.
+    assert log[:3] == [_post(THINKING), ("STREAM", "hi"),
+                       ("PATCH", 500, chunks[0], False)]
+    ended = log[3]
+    assert ended[:2] == ("PATCH", 500) and ended[3] is False
+    assert ended[2].startswith("✓ turn ended ") and ended[2].endswith("— reply below")
+    assert log[4:] == [_post(chunk) for chunk in chunks]
 
 
 @pytest.mark.parametrize("template,expected", [

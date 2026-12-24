@@ -148,6 +148,26 @@ class ZulipConfig(BaseModel):
             scanned to seed an unrecorded topic's owner — the most recent
             bot mention in that window, else ``unowned``. Strict positive
             integer.
+        working_footer: Stream mode (spctr-86): appended to every progress
+            render of the placeholder so a reply in flight visibly reads
+            working; ``{time}`` is the turn's local start time. Empty —
+            the default — appends nothing; the final answer never
+            carries the footer.
+        ended_message: Stream mode (spctr-86): written over the placeholder
+            when the turn ended but the answer went out as new messages
+            (the chunked-fallback path), so the placeholder reads ended
+            instead of looking alive; ``{time}`` is the local time of the
+            write. When the answer replaces the placeholder by edit this
+            template is unused.
+        died_message: Stream mode (spctr-86): written over a placeholder
+            left in flight by a process that exited mid-turn (spctr-86
+            crash reconciliation); ``{time}`` is the recorded turn start.
+        crash_state_path: Stream mode (spctr-86): file recording the
+            placeholder ids of turns currently in flight, so the next
+            startup can mark the ones a dead process left behind.
+            ``None`` — the default — disables crash marking entirely;
+            set a path (for example ``~/.sr2/state/zulip-turns.json``)
+            to enable.
     """
     model_config = ConfigDict(strict=True)
 
@@ -199,6 +219,14 @@ class ZulipConfig(BaseModel):
     # Owner seed (spc-1137, FR 38): the newest messages of an unrecorded
     # topic scanned for the owner's most recent bot mention.
     owner_window: int = 50
+    # Reply state (stream mode, spctr-86): a placeholder always reads
+    # exactly one of working (footer on every progress render), ended
+    # (explicit edit on the fallback path) or died (startup
+    # reconciliation of a dead process's in-flight turns).
+    working_footer: str = ""
+    ended_message: str = "✓ turn ended {time} — reply below"
+    died_message: str = "⚠ turn died around {time} (process exited mid-reply)"
+    crash_state_path: str | None = None
 
     @field_validator("history_restore_limit", "owner_window")
     @classmethod

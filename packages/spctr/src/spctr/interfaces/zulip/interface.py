@@ -92,6 +92,7 @@ import asyncio
 import collections
 import contextlib
 import enum
+import json
 import logging
 import os
 import tempfile
@@ -114,6 +115,7 @@ from spctr.interfaces.common import (
     chunk_message,
     render_progress_message,
     render_tool_line,
+    tail_for_stream,
 )
 from spctr.interfaces.zulip.client import (
     ZulipClient,
@@ -255,11 +257,15 @@ class _ProgressView:
         placeholder_id: Any,
         config: ZulipConfig,
         clock: Callable[[], float],
+        footer: str = "",
     ) -> None:
         self._client = client
         self._placeholder_id = placeholder_id
         self._config = config
         self._now = clock
+        # spctr-86: appended to every progress render, so a reply in
+        # flight visibly reads working; the final answer never carries it.
+        self._footer = footer
         self._lines: list[str] = []
         self._text = ""
         self._last_text_edit: float | None = None
@@ -379,6 +385,11 @@ class _ProgressView:
                 self._config.thinking_message,
                 self._config.max_message_length,
             )
+        if self._footer:
+            # spctr-86: the footer rides every render and the tail leaves
+            # room for it, so the state line is never cut off.
+            budget = self._config.max_message_length - len(self._footer)
+            content = tail_for_stream(content, budget) + self._footer
         self._render_seq += 1
         seq = self._render_seq
         self._pending = asyncio.ensure_future(self._edit(content, seq))
@@ -602,6 +613,7 @@ class ZulipInterface:
             credentials=self._credentials, config=self._config
         )
         await self._register()
+        await self._reconcile_crashed_turns()
         await self._wake_catch_up()
         self._wire_reminder_channel_lookup(agent)
         self._start_reminders(agent)
@@ -657,6 +669,88 @@ class ZulipInterface:
                 return
             self._handled_ids.append(message_id)
         self._dispatch(message, batch_ids, config)
+
+    # ---- reply state (spctr-86) -----------------------------------------------
+
+    @staticmethod
+    def _hhmm_now() -> str:
+        return datetime.now().strftime("%H:%M")
+
+    def _crash_state_read(self) -> list[dict[str, Any]]:
+        """The recorded in-flight turns; unreadable or malformed → empty."""
+        path = self._startup_config.crash_state_path
+        if path is None:
+            return []
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        turns = data.get("turns") if isinstance(data, dict) else None
+        return [t for t in turns if isinstance(t, dict)] if isinstance(turns, list) else []
+
+    def _crash_state_write(self, turns: list[dict[str, Any]]) -> None:
+        path = self._startup_config.crash_state_path
+        if path is None:
+            return
+        tmp = f"{path}.tmp"
+        Path(tmp).write_text(json.dumps({"turns": turns}), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _crash_record_turn(self, placeholder_id: Any, topic: str) -> None:
+        """Record a placeholder now in flight (no awaits: race-free in-loop)."""
+        if placeholder_id is None or self._startup_config.crash_state_path is None:
+            return
+        turns = self._crash_state_read()
+        turns = [t for t in turns if t.get("message_id") != placeholder_id]
+        turns.append({"message_id": int(placeholder_id), "pid": os.getpid(),
+                      "topic": topic, "started": self._hhmm_now()})
+        self._crash_state_write(turns)
+
+    def _crash_clear_turn(self, placeholder_id: Any) -> None:
+        """The turn ended; its placeholder no longer needs a died marker."""
+        if placeholder_id is None or self._startup_config.crash_state_path is None:
+            return
+        turns = self._crash_state_read()
+        remaining = [t for t in turns if t.get("message_id") != placeholder_id]
+        if len(remaining) != len(turns):
+            self._crash_state_write(remaining)
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True  # exists, owned by someone else
+        return True
+
+    async def _reconcile_crashed_turns(self) -> None:
+        """spctr-86: mark placeholders a dead process left mid-turn.
+
+        Entries whose recording pid is still alive belong to a running
+        process and are left alone; everything else is edited to
+        ``died_message`` and dropped from the file, whatever the edit's
+        outcome (a deleted message must not wedge the file forever).
+        """
+        if self._startup_config.crash_state_path is None:
+            return
+        turns = self._crash_state_read()
+        kept: list[dict[str, Any]] = []
+        for entry in turns:
+            pid = entry.get("pid")
+            if isinstance(pid, int) and self._pid_alive(pid):
+                kept.append(entry)
+                continue
+            text = self._startup_config.died_message.format(
+                time=entry.get("started", "unknown"))
+            try:
+                await self._client.update_message(int(entry["message_id"]), text)
+            except ZulipError as exc:
+                logger.error("Zulip died-turn mark for message %s failed: %s",
+                             entry.get("message_id"), exc)
+        if kept != turns:
+            self._crash_state_write(kept)
 
     # ---- idle TTL (spc-1136, FR 35) -------------------------------------------
 
@@ -1700,6 +1794,8 @@ class ZulipInterface:
                     origin=self._schedules_origin_for(channel_id, message)
                 )
             )
+        turn_cancelled = False
+        placeholder_id: Any = None
         try:
             # Live reload happens upstream once per batch; re-seat the
             # delivery loop here so an enable/settings change lands before
@@ -1710,8 +1806,14 @@ class ZulipInterface:
                 channel_id, topic, config.thinking_message
             )
             progress = _ProgressView(
-                self._client, placeholder_id, config, self._progress_clock
+                self._client, placeholder_id, config, self._progress_clock,
+                footer=(config.working_footer.format(time=self._hhmm_now())
+                        if placeholder_id is not None else ""),
             )
+            # spctr-86: from here until the turn ends the placeholder is a
+            # working reply; the record lets a later startup mark it died
+            # if this process exits before the finally below runs.
+            self._crash_record_turn(placeholder_id, topic)
             parts: list[str] = []
             try:
                 async for event in session.stream_message(
@@ -1760,7 +1862,13 @@ class ZulipInterface:
             await self._deliver_answer(
                 channel_id, topic, placeholder_id, text, config
             )
+        except asyncio.CancelledError:
+            # spctr-86: the process is going away mid-turn — keep the
+            # record so the next startup marks the placeholder died.
+            turn_cancelled = True
+            raise
         finally:
+            self._crash_clear_turn(placeholder_id)
             if schedule_token is not None:
                 schedule_turn_scope.reset(schedule_token)
             reminders_tool.turn_scope.reset(scope_token)
@@ -1787,6 +1895,17 @@ class ZulipInterface:
                 await self._client.update_message(placeholder_id, chunks[0])
             except ZulipError as exc:
                 logger.error("Zulip reply edit failed: %s", exc)
+                # spctr-86: the answer follows as new messages below, so
+                # the placeholder must be edited out of its working state
+                # explicitly — a stale progress render would read as a
+                # reply still being written.
+                try:
+                    await self._client.update_message(
+                        placeholder_id,
+                        config.ended_message.format(time=self._hhmm_now()),
+                    )
+                except ZulipError as ended_exc:
+                    logger.error("Zulip ended-state edit failed: %s", ended_exc)
             else:
                 chunks = chunks[1:]
         for chunk in chunks:
