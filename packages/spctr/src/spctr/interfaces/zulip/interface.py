@@ -90,6 +90,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import enum
 import logging
 import os
@@ -240,9 +241,12 @@ class _ProgressView:
     Tool lines accumulate and the streamed text is remembered; every render
     shows the tool lines, a blank line, then the text so far plus ``...``
     (``thinking_message`` before any text), tailed to
-    ``max_message_length``. Edits run as one tracked background task so the
-    stream never waits on the transport; a newer render supersedes a
-    pending one, and :meth:`cancel` drops it before the final edit.
+    ``max_message_length``. Edits run as tracked background tasks so the
+    stream never waits on the transport; a superseded render is skipped
+    before its request is dispatched, and :meth:`cancel` waits out any
+    edit already dispatched before the answer lands — a request that
+    reached the server is applied even if the client stops awaiting it
+    (obsidian-b54k), so an abandoned edit could clobber the answer.
     """
 
     def __init__(
@@ -260,6 +264,16 @@ class _ProgressView:
         self._text = ""
         self._last_text_edit: float | None = None
         self._pending: asyncio.Task | None = None
+        # obsidian-b54k: placeholder edits are serialized and never
+        # abandoned mid-wire. A PATCH that already reached the server is
+        # applied even when the awaiting task is cancelled, so an
+        # abandoned progress edit would land after (and overwrite) the
+        # answer edit. _edit_lock orders every dispatch; _render_seq
+        # skips superseded renders before they dispatch; _stopped stops
+        # all dispatches once cancel() has drained the last one.
+        self._edit_lock = asyncio.Lock()
+        self._render_seq = 0
+        self._stopped = False
         # spctr-44: while set, renders show the running-handoff indicator
         # instead of the caller's own tool lines and text.
         self._handoff: _HandoffState | None = None
@@ -331,14 +345,25 @@ class _ProgressView:
             self._render()
 
     async def cancel(self) -> None:
-        """Drop a pending progress edit and wait until it has stopped."""
+        """Stop progress edits and wait out any edit already dispatched.
+
+        A request that already reached the server is applied regardless of
+        what the client does with its awaiting task, so the pending task
+        is never cancelled mid-wire: cancel() stops future dispatches and
+        waits until any in-flight edit has fully completed. The answer
+        edit that follows is therefore always applied AFTER every
+        progress edit for this placeholder (obsidian-b54k).
+        """
+        self._stopped = True
         pending, self._pending = self._pending, None
         if pending is not None and not pending.done():
-            pending.cancel()
-            await asyncio.wait([pending])
+            with contextlib.suppress(asyncio.CancelledError):
+                await pending
+        async with self._edit_lock:
+            pass  # drain: any dispatched edit has completed
 
     def _render(self) -> None:
-        if self._placeholder_id is None:
+        if self._placeholder_id is None or self._stopped:
             return
         handoff = self._handoff
         if handoff is not None:
@@ -354,15 +379,22 @@ class _ProgressView:
                 self._config.thinking_message,
                 self._config.max_message_length,
             )
-        if self._pending is not None and not self._pending.done():
-            self._pending.cancel()
-        self._pending = asyncio.ensure_future(self._edit(content))
+        self._render_seq += 1
+        seq = self._render_seq
+        self._pending = asyncio.ensure_future(self._edit(content, seq))
 
-    async def _edit(self, content: str) -> None:
-        try:
-            await self._client.update_message(self._placeholder_id, content)
-        except ZulipError as exc:
-            logger.error("Zulip progress edit failed: %s", exc)
+    async def _edit(self, content: str, seq: int) -> None:
+        # The lock is acquired before any dispatch and held until the
+        # request completed, so edits reach the server one at a time in
+        # render order and a superseded render (seq stale under the
+        # lock) is skipped before its request is ever sent.
+        async with self._edit_lock:
+            if self._stopped or seq != self._render_seq:
+                return
+            try:
+                await self._client.update_message(self._placeholder_id, content)
+            except ZulipError as exc:
+                logger.error("Zulip progress edit failed: %s", exc)
 
 
 def topic_frame_id(agent_name: str, origin: str, channel_id: int, topic: str) -> str:

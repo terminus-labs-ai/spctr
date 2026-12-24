@@ -105,11 +105,15 @@ class _FakeAgent:
 
 
 class _FakeClient:
-    """One scripted message; logs ("PATCH", id, content) when an edit lands.
+    """One scripted message; logs each edit at dispatch and completion.
 
-    With ``hold`` set, an edit whose content is not *final* blocks until
-    the final edit has landed, then logs — so a progress edit that was not
-    cancelled lands after the answer and shows up last in the log.
+    ``update_message`` logs ``("PATCH-STARTED", id, content)`` when the
+    request is dispatched and ``("PATCH", id, content)`` when it
+    completes — the pair models a real server, which applies a request
+    that was already sent even if the client stops awaiting it. With
+    ``hold`` set, a non-final edit sleeps before completing, so an edit
+    still in flight at turn end is visible as a STARTED without a PATCH
+    unless the interface waited it out (obsidian-b54k).
     """
 
     def __init__(self, interface: Any, log: list, hold: bool = False,
@@ -123,7 +127,6 @@ class _FakeClient:
         }]]
         self._hold = hold
         self._final = final
-        self._final_landed = asyncio.Event()
 
     async def register(self) -> dict:
         return {"queue_id": "q", "last_event_id": 0, "user_id": BOT_ID,
@@ -149,13 +152,10 @@ class _FakeClient:
         return 500
 
     async def update_message(self, message_id: int, content: str) -> None:
+        self._log.append(("PATCH-STARTED", message_id, content))
         if self._hold and content != self._final:
-            self._log.append(("PATCH-STARTED", message_id, content))
-            await self._final_landed.wait()
+            await asyncio.sleep(0.05)  # an edit still in flight at turn end
         self._log.append(("PATCH", message_id, content))
-        if content == self._final:
-            self._final_landed.set()
-            await _yield_to_loop(10)
 
     async def aclose(self) -> None:
         pass
@@ -302,13 +302,45 @@ async def test_AC10_c_progress_keeps_tail_within_max_length(monkeypatch):
 
 
 async def test_AC10_d_pending_progress_edit_never_lands_after_answer(monkeypatch):
+    # obsidian-b54k: a request already dispatched to the server is applied
+    # even if the client abandons it, so the interface must wait the
+    # in-flight edit out — the answer may not be dispatched over it.
     log = await _drive(monkeypatch, [(0.0, _delta("done"))],
                        hold=True, final="done")
-    # The progress edit really was in flight when the turn finished ...
+    # The progress edit really was dispatched before the turn finished ...
     assert ("PATCH-STARTED", 500, "done...") in log
+    # ... it completed (was never abandoned mid-wire) ...
+    assert "done..." in _patches(log)
     # ... and the answer is the last edit of the placeholder.
     assert _patches(log)[-1] == "done"
-    assert "done..." not in _patches(log)
+
+
+async def test_AC10_f_cancel_waits_for_in_flight_edit(monkeypatch):
+    # Direct seam: cancel() may not return while an edit request it
+    # dispatched is still in flight — the answer edit follows it.
+    import spctr.interfaces.zulip.interface as iface_mod
+
+    log: list = []
+
+    class SlowClient:
+        delay = 0.05
+
+        async def update_message(self, message_id: int, content: str) -> None:
+            await asyncio.sleep(self.delay)
+            log.append(content)
+
+    client = SlowClient()
+    view = iface_mod._ProgressView(
+        client, 1, ZulipConfig(zuliprc="/unused.zuliprc"), clock=lambda: 0.0
+    )
+    view.text("in flight")
+    await _yield_to_loop()  # the edit task starts and enters the request
+    await view.cancel()
+    assert log == ["in flight..."]  # completed, not abandoned
+
+    client.delay = 0.0
+    await client.update_message(1, "answer")
+    assert log == ["in flight...", "answer"]  # answer strictly after
 
 
 async def test_AC10_e_tool_lines_then_blank_line_then_text(monkeypatch):
