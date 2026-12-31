@@ -398,7 +398,7 @@ Ordered list of context compilation layers. Each layer:
 
 Off by default. To keep a long tool loop under the model's context limit, give the layer holding the `session` resolver a token budget, a threshold and a `summarize` transformer subscribed to `token_threshold`. Session content grows with every tool iteration; once it passes the threshold, the transformer replaces everything between the first user prompt and the kept window with one user message (`summary_header`, then the summary text), and the loop's next request is compiled from the shortened content.
 
-A summariser subscribed to `token_threshold` or `overflow` compacts on every crossing: `max_executions` defaults to 1, which would stop the transformer after its first pass and leave the layer to grow back into the provider's limit, so an unset `max_executions` is treated as unbounded for those subscriptions (a WARNING names it at startup). Set `max_executions` explicitly to pin a cap. Compaction is not the layer's only relief: over `token_budget` the layer force-truncates, and a messages-target layer drops whole tool pairs and never the run's prompt — a request whose prompt was truncated away carries no user-role message at all (tool results travel as `role="tool"`) and the provider rejects it with `400 'No user query found in messages'`.
+A summariser subscribed to `token_threshold` or `overflow` compacts on every crossing: `max_executions` defaults to 1, which would stop the transformer after its first pass and leave the layer to grow back into the provider's limit, so an unset `max_executions` is treated as unbounded for those subscriptions (a WARNING names it at startup). Set `max_executions` explicitly to pin a cap; it counts summary calls in a turn, failed ones included, and not firings that had nothing to summarise or were waiting out `retry_growth_tokens`. Compaction is not the layer's only relief: over `token_budget` the layer force-truncates, and a messages-target layer drops whole tool pairs and never the run's prompt — a request whose prompt was truncated away carries no user-role message at all (tool results travel as `role="tool"`) and the provider rejects it with `400 'No user query found in messages'`.
 
 ```yaml
     - name: conversation
@@ -425,7 +425,8 @@ A summariser subscribed to `token_threshold` or `overflow` compacts on every cro
 | `keep_strategy` | `keep_last_n` | Use `keep_within_tokens` for session messages |
 | `keep_tokens` | `0` | Newest messages kept verbatim, extended back so a tool call is never split from its results |
 | `retry_growth_tokens` | `10000` | After a failed summary (call raised, empty text, or not smaller than the span) content is left unchanged, a WARNING is logged, and no new summary call is made until content grows by this many tokens |
-| `summarization_prompt` | `"Summarize the following conversation turns concisely."` | System prompt of the summary call |
+| `summarization_prompt` | `"Summarize the following conversation turns concisely."` | System prompt of the summary call, repeated after the transcript through `request_template` |
+| `request_template` | transcript in `<transcript>` tags, then "do not continue it", then the prompt | User message of the summary call; `{transcript}` and `{prompt}` are filled in. Keep the instruction after the transcript: a request that ends with the raw transcript makes the model write the conversation's next message instead of a summary |
 | `summary_header` | `"[Summary of {count} earlier messages]"` | First line of the summary message; `{count}` is the number of messages replaced |
 | `model` | `default` | Key under `models` for the summary call; it goes through that model's context guard |
 

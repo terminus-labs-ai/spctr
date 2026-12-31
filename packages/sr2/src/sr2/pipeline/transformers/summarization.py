@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
+from dataclasses import replace
 
 from sr2.config.models import ConfigError, TransformerConfig
 from sr2.models import (
@@ -26,6 +27,13 @@ from sr2.protocols.llm import CompletionRequest, LLMCallable
 logger = logging.getLogger(__name__)
 
 _DEFAULT_SUMMARIZATION_PROMPT = "Summarize the following conversation turns concisely."
+# The instruction follows the transcript: a request that ends with the raw
+# transcript makes the model write the conversation's next message (spctr-185).
+_DEFAULT_REQUEST_TEMPLATE = (
+    "<transcript>\n{transcript}\n</transcript>\n\n"
+    "The transcript above has ended. Do not continue it, reply to it or call tools.\n\n"
+    "{prompt}"
+)
 _DEFAULT_SUMMARY_HEADER = "[Summary of {count} earlier messages]"
 _DEFAULT_RETRY_GROWTH_TOKENS = 10000
 
@@ -160,13 +168,7 @@ class SummarizationTransformer:
 
         # No-op: nothing to summarize
         if not to_summarize:
-            return TransformationResult(
-                transformer_name=self.name,
-                source_layer="summarization",
-                content=None,
-                events=[],
-                entries=[],
-            )
+            return self._noop()
 
         # Call LLM to summarize
         summary_block = await self._summarize(to_summarize)
@@ -261,12 +263,15 @@ class SummarizationTransformer:
     async def _complete(self, turns_text: str) -> TextBlock:
         cfg = self._config.config or {}
         prompt = cfg.get("summarization_prompt") or _DEFAULT_SUMMARIZATION_PROMPT
+        template = cfg.get("request_template") or _DEFAULT_REQUEST_TEMPLATE
         request = CompletionRequest(
             system=[TextBlock(text=prompt)],
             messages=[
                 Message(
                     role="user",
-                    content=[TextBlock(text=turns_text)],
+                    content=[
+                        TextBlock(text=template.format(transcript=turns_text, prompt=prompt))
+                    ],
                 )
             ],
         )
@@ -288,12 +293,14 @@ class SummarizationTransformer:
             content=None,
             events=[],
             entries=[],
+            skipped=True,
         )
 
     def _fail(self, total_tokens: int, reason: str) -> TransformationResult:
         logger.warning("summarization: %s; content left unchanged", reason)
         self._failed_at_tokens = total_tokens
-        return self._noop()
+        # A failed call still counts against max_executions, so it is not skipped.
+        return replace(self._noop(), skipped=False)
 
     @staticmethod
     def _is_user_text(item: ContentBlock | Message) -> bool:

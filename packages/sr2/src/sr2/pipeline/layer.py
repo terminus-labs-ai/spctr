@@ -487,6 +487,8 @@ class Layer:
         self._content: list[ContentBlock | Message] = []
         self._tool_definitions: list[ToolDefinition] = []
         self._force_truncated: bool = False
+        # Token count last announced as over the threshold; None when under it.
+        self._threshold_announced_at: int | None = None
         # Collected events from bus callbacks — processed by engine after drain
         self._pending_events: list[Event] = []
         # Entries buffered for store write — flushed in process_pending
@@ -556,6 +558,7 @@ class Layer:
         self._next_firing_seq = next_firing_seq_fn
         self.set_content([])
         self._pending_events = []
+        self._threshold_announced_at = None
         if self.tool_providers:
             self.reset_tools()
 
@@ -802,7 +805,7 @@ class Layer:
             for transformer in self._eligible(self.transformers, events):
                 _count_before = transformer.execution_count
                 result = await self._fire_component(comp=transformer, kind="transformer", events=events)
-                if transformer.execution_count == _count_before:
+                if transformer.execution_count == _count_before and not result.skipped:
                     transformer.execution_count += 1
                 # set_content already applied inside _fire_component
                 if result.entries:
@@ -923,14 +926,21 @@ class Layer:
             return
         used = self._token_counter.count(self._content)
         if self.token_threshold_pct is not None and used >= self.token_budget * self.token_threshold_pct:
-            self._event_bus.queue(
-                Event(
-                    name="token_threshold",
-                    phase=EventPhase.COMPLETED,
-                    source_layer=self.name,
-                    data={"used": used, "budget": self.token_budget, "pct": self.token_threshold_pct},
+            # Announce a given size once. A subscriber that left the content
+            # alone would only see the same event again, until the engine's
+            # cycle limit (spctr-184).
+            if used != self._threshold_announced_at:
+                self._threshold_announced_at = used
+                self._event_bus.queue(
+                    Event(
+                        name="token_threshold",
+                        phase=EventPhase.COMPLETED,
+                        source_layer=self.name,
+                        data={"used": used, "budget": self.token_budget, "pct": self.token_threshold_pct},
+                    )
                 )
-            )
+        else:
+            self._threshold_announced_at = None
         if used > self.token_budget:
             self._event_bus.queue(
                 Event(
