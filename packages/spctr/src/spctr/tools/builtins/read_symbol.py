@@ -321,8 +321,8 @@ class ReadSymbolTool:
     name = "read_symbol"
     description = (
         "Read a class or function's full definition — signature, docstring, "
-        "body — from a Python or GDScript file. Use before constructing an "
-        "instance or calling it."
+        "body — from a Python or GDScript file. Use for building or fixing "
+        "code before constructing an instance or calling it."
     )
     input_schema = {
         "type": "object",

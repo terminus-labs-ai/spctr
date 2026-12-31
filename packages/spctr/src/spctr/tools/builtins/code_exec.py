@@ -99,7 +99,7 @@ class CodeExecTool:
     description = (
         "Run a short Python snippet in a fresh interpreter with a scrubbed "
         "environment and get its stdout, stderr and return value. Use for "
-        "calculations or quick scripted checks."
+        "calculations or checks, including quick scripted checks."
     )
     input_schema = {
         "type": "object",

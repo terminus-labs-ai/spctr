@@ -18,7 +18,7 @@ class FileReadTool:
     name = "file_read"
     description = (
         "Read a file's contents from disk and return them as a string. Use "
-        "to look at code, configs, logs or any file the request mentions."
+        "to inspect source, config, or notes and any file the request mentions."
     )
     input_schema = {
         "type": "object",

@@ -45,10 +45,9 @@ class GuardTool:
 
     name = "test_guard"
     description = (
-        "Check for authored-but-uncollected tests (phantom coverage): "
-        "compares 'def test_*' definitions in test_*.py files against "
-        "pytest's collection. Run AFTER pytest to confirm a green suite "
-        "is genuine."
+        "Check for authored-but-uncollected tests when verifying a test fix "
+        "or build: compare 'def test_*' in test_*.py with pytest collection. "
+        "Run AFTER pytest to confirm a green suite."
     )
     input_schema = {
         "type": "object",

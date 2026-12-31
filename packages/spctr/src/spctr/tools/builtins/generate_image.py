@@ -80,9 +80,10 @@ class GenerateImageTool:
 
     name = "generate_image"
     description = (
-        "Generate an image from a natural-language intent — not a literal "
-        "SDXL prompt; the tool compiles it. The negative prompt is "
-        "tool-owned. Returns the image file path."
+        "Generate an image from a natural-language intent for an "
+        "image-creation request — not a literal SDXL prompt; the tool "
+        "compiles it. The negative prompt is tool-owned. Returns the image "
+        "file path."
     )
     input_schema = {
         "type": "object",

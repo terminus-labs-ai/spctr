@@ -48,8 +48,8 @@ class HandoffTool:
         default_timeout: int = 5400,
         description: str = (
             "Hand the session to another agent in a fresh frame and return "
-            "its envelope when the frame ends. Use to delegate a task to a "
-            "named agent."
+            "its envelope when the frame ends. Use to delegate a work task "
+            "to a named agent."
         ),
         agent_description: str = "Agent config name under <agents_root>/agents/",
         prompt_description: str = "Instructions for the target agent.",

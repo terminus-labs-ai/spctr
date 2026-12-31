@@ -103,9 +103,10 @@ class BeadsQueryTool(_BeadsTool):
     name = "beads_query"
     endpoint = "/beads/query"
     description = (
-        "Query the studio's issue tracker (beads). Use op=list for open issues, "
-        "ready for unblocked work, blocked, show for one issue by id, search by "
-        "text, or stats for a summary."
+        "Query the studio's issue tracker (beads) to find or assess work to "
+        "claim, build, or report. Use op=list for open issues, ready for "
+        "unblocked work, blocked, show for one issue by id, search by text, "
+        "or stats for a summary."
     )
     input_schema = {
         "type": "object",
@@ -155,7 +156,10 @@ class BeadsCreateTool(_BeadsTool):
 
     name = "beads_create"
     endpoint = "/beads/create"
-    description = "File a new issue in the studio's issue tracker (beads)."
+    description = (
+        "File a new issue in the studio's issue tracker (beads) when work needs "
+        "to be claimed, tracked, or reported."
+    )
     input_schema = {
         "type": "object",
         "properties": {
@@ -196,8 +200,9 @@ class BeadsUpdateTool(_BeadsTool):
     name = "beads_update"
     endpoint = "/beads/update"
     description = (
-        "Update an issue in the studio's issue tracker (beads). Set status=closed "
-        "to close it. Pass only the fields you are changing."
+        "Update an issue in the studio's issue tracker (beads) to claim, advance, "
+        "or report on work. Set status=closed to close it. Pass only the fields "
+        "you are changing."
     )
     input_schema = {
         "type": "object",
@@ -250,7 +255,10 @@ class BeadsCommentTool(_BeadsTool):
 
     name = "beads_comment"
     endpoint = "/beads/comment"
-    description = "Add a comment to an issue in the studio's issue tracker (beads)."
+    description = (
+        "Add a comment to an issue in the studio's issue tracker (beads) to "
+        "record progress, findings, or a report on the work."
+    )
     input_schema = {
         "type": "object",
         "properties": {
@@ -271,7 +279,7 @@ class BeadsDepTool(_BeadsTool):
     endpoint = "/beads/dep"
     description = (
         "Link or unlink a dependency between two issues in the studio's issue "
-        "tracker (beads)."
+        "tracker (beads) to organize or unblock planned work."
     )
     input_schema = {
         "type": "object",
