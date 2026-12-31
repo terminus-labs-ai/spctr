@@ -29,7 +29,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import re
 import signal
 import textwrap
 import time
@@ -514,11 +513,16 @@ def _mint_repl_key(name: str, now: datetime | None = None) -> str:
     """Fresh unique REPL session key: ``<name>-repl-<YYYYmmdd-HHMMSS>`` (FR 9).
 
     Local time, as the listing shows local time.  Uniqueness comes from the
-    clock: one mint per REPL start (and one per ``/new``) can only collide
-    with another inside the same second.
+    clock: one mint per REPL start can only collide with another inside the
+    same second.
     """
     moment = now if now is not None else datetime.now()
     return f"{name}-repl-{moment.strftime('%Y%m%d-%H%M%S')}"
+
+
+def _fresh_session_key(name: str) -> str:
+    """Key for ``/new`` and ``/load``: unique even within one clock second (FR 15)."""
+    return f"{_mint_repl_key(name)}-{uuid4().hex}"
 
 
 def _turn_end_stamp() -> str:
@@ -544,18 +548,8 @@ def _needs_repl_key(session_id: str, name: str) -> bool:
 
 async def _import_session(agent: "Agent", messages: list) -> None:
     """Each /load gets a fresh key, even within the same clock second."""
-    key = f"{_mint_repl_key(agent.config.agent.name)}-{uuid4().hex}"
+    key = _fresh_session_key(agent.config.agent.name)
     await agent.import_history(messages, session_id=key)
-
-
-def _is_repl_minted_key(session_id: str, name: str) -> bool:
-    """True when ``session_id`` was minted by this interface (``/new``).
-
-    ``/new`` replaces a key the REPL minted (``<name>-repl-<stamp>``) with a
-    fresh stamp; a key the operator supplied keeps the shipped fallback.
-    """
-    pattern = rf"{re.escape(name)}-repl-\d{{8}}-\d{{6}}(?:-[0-9a-f]{{32}})?"
-    return re.fullmatch(pattern, session_id) is not None
 
 
 def render_session_listing(
@@ -1571,37 +1565,16 @@ class REPLInterface:
             )
 
     async def _cmd_reset(self, agent: "Agent") -> None:
-        # A key matching <name>-repl-\d{8}-\d{6} is this interface's own
-        # mint, so /new replaces it with a fresh stamp (FR 9) — never the
-        # shared <name>-default.  A stamp cannot be reused inside its own
-        # second: the key in force may already have archived a turn under
-        # exactly that stamp since the mint, so the fresh mint is checked
-        # against the archive.  A key the operator supplied (--session-id)
-        # is left to the shipped fallback.
+        # Whatever key is in force (minted, --session-id or taken over by
+        # /resume), /new moves to one no other session can hold — never the
+        # shared <name>-default — and the old key's archive stays untouched
+        # (FR 15).
         config = getattr(agent, "config", None)
         name = getattr(getattr(config, "agent", None), "name", None)
-        previous = getattr(agent, "session_id", "")
-        key = None
-        if isinstance(name, str) and name and _is_repl_minted_key(previous, name):
-            key = _mint_repl_key(name)
-            store = getattr(agent, "provenance_store", None)
-            if store is not None:
-                try:
-                    archived = {
-                        s.session_id
-                        for s in await self._list_sessions(store, _RESUME_LIST_LIMIT)
-                    }
-                    while key in archived:
-                        key = _mint_repl_key(name)
-                except Exception as exc:
-                    logger.warning("Key-collision probe skipped, store unreadable: %s", exc)
-        # No key minted (operator-supplied identity, or no name in config):
-        # the shipped fallback — new_session with no argument resets to
-        # <name>-default.
-        if key is None:
-            agent.new_session()
+        if isinstance(name, str) and name:
+            agent.new_session(_fresh_session_key(name))
         else:
-            agent.new_session(key)
+            agent.new_session()
         self._listing = []
         self._listing_page = 0
         self.console.print("[green]New session started[/green]")
