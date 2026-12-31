@@ -173,6 +173,48 @@ register_interface_tool(
   )
 )
 
+# The explicit-target Discord tool (spctr-68): posts text and/or a file
+# to a channel/thread the agent names — by numeric channel ID or by
+# thread name — so an agent never falls back to raw curl with the bot
+# token. Registers beside discord_send_file at import time and is
+# advertised through the same refcounted turn-scoped registration; the
+# origin-targeted discord_send_file is untouched.
+register_interface_tool(
+  InterfaceTool(
+    interface="discord",
+    name="discord_send",
+    description=(
+      "Send text and/or a file to an explicit Discord channel or thread: "
+      "by channel_id, or by thread_name (resolved among the bot's "
+      "accessible threads). content is the message text, or the caption "
+      "when file_path is given; file_path must be an absolute path to an "
+      "existing file. Exactly one target (channel_id or thread_name)."
+    ),
+    input_schema={
+      "type": "object",
+      "properties": {
+        "channel_id": {
+          "type": "integer",
+          "description": "Numeric ID of the Discord channel to send to.",
+        },
+        "thread_name": {
+          "type": "string",
+          "description": "Exact name of an accessible thread to send to.",
+        },
+        "content": {
+          "type": "string",
+          "description": "Message text, or the caption when file_path is given.",
+        },
+        "file_path": {
+          "type": "string",
+          "description": "Absolute path of an existing file to attach.",
+        },
+      },
+    },
+    bind=lambda interface: interface.discord_send,
+  )
+)
+
 
 class DiscordInterface:
   """Discord interface for SR2 spctr.
@@ -1798,6 +1840,79 @@ class DiscordInterface:
       f"Delivered {file_path.name} as a file attachment to channel "
       f"{channel_id}."
     )
+
+  async def discord_send(
+    self,
+    channel_id: int | None = None,
+    thread_name: str | None = None,
+    content: str | None = None,
+    file_path: str | None = None,
+  ) -> str:
+    """Send text and/or a file to an explicit Discord target (spctr-68).
+
+    The target is exactly one of ``channel_id`` (numeric) or
+    ``thread_name`` (resolved case-insensitively among the bot's
+    accessible threads) — never the origin channel and never channel
+    discovery. ``content`` is the message text, or the caption when
+    ``file_path`` is given; a file send requires an absolute path to an
+    existing file. Returns a confirmation containing the sent message's
+    ID, or an error string the agent sees — never a raised exception.
+    Every successful send logs an audit line naming the actor and target
+    (never the message text or file contents).
+    """
+    if self._adapter is None:
+      return "Error: the Discord connection is not available."
+    if (channel_id is None) == (thread_name is None):
+      return (
+        "Error: provide exactly one target — channel_id or thread_name."
+      )
+
+    target = channel_id
+    if thread_name is not None:
+      target = await self._adapter.resolve_thread_by_name(thread_name)
+      if target is None:
+        return f"Error: no accessible thread named {thread_name}."
+
+    if file_path is not None:
+      path = Path(file_path).expanduser()
+      if not path.is_absolute():
+        return (
+          f"Error: file_path must be an absolute path, got {file_path}."
+        )
+      if not path.is_file():
+        return f"Error: no file at {file_path}."
+      message = await self._adapter.send_image(target, path, content or "")
+      if message is None:
+        logger.warning(
+          "discord_send file send failed for %s in channel %s",
+          path, target,
+        )
+        return f"Error: could not deliver the file to channel {target}."
+    else:
+      if content is None:
+        return "Error: provide content or file_path to send."
+      message, error = await self._adapter.try_send_message(target, content)
+      if error is not None or message is None:
+        logger.warning(
+          "discord_send text send failed for channel %s: %s",
+          target, error,
+        )
+        return f"Error: could not send to channel {target}."
+
+    message_id = getattr(message, "id", None)
+    actor = "unknown"
+    if self._agent is not None:
+      agent_config = getattr(self._agent, "config", None)
+      agent_name = getattr(
+        getattr(agent_config, "agent", None), "name", None
+      )
+      if agent_name:
+        actor = str(agent_name)
+    logger.info(
+      "discord_send: actor=%s target=%s message_id=%s",
+      actor, target, message_id,
+    )
+    return f"Sent message {message_id} to channel {target}."
 
   def _cancel_pending_stream_edit(self) -> None:
     """Cancel any pending streaming edit future to prevent it from

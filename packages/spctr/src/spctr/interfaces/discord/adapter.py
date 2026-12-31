@@ -707,3 +707,31 @@ class DiscordBotAdapter:
             if getattr(guild, "id", None) == guild_id:
                 return list(getattr(guild, "text_channels", []))
         return []
+
+    async def resolve_thread_by_name(self, name: str) -> int | None:
+        """Resolve an accessible thread by case-insensitive exact name.
+
+        Walks every cached guild's thread listings (discord.py exposes
+        active threads on ``guild.threads``; the cached channel list is
+        walked too, since it can carry thread objects). Threads only — a
+        same-named text channel is never a thread target (spctr-68
+        AC4-r3). Not connected, or no thread matches, answers None: the
+        caller reports an error naming the requested name rather than
+        guessing a destination.
+        """
+        if self._bot is None:
+            return None
+        wanted = name.lower()
+        for guild in getattr(self._bot, "guilds", []):
+            candidates = list(getattr(guild, "threads", []) or [])
+            candidates += list(getattr(guild, "text_channels", []) or [])
+            for thread in candidates:
+                if not self.is_thread_channel(thread):
+                    continue
+                thread_name = getattr(thread, "name", None)
+                if (
+                    thread_name is not None
+                    and str(thread_name).lower() == wanted
+                ):
+                    return getattr(thread, "id", None)
+        return None
