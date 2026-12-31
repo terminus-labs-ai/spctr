@@ -48,6 +48,7 @@ from spctr.events import (
     AgentToolStart,
 )
 from spctr.live_llm import LoggedLLM, RetryingLLM
+from spctr.permissions import denying_policy
 from spctr.run_log import SessionLog, SessionLogManager, SessionTracer
 from spctr.session_identity import current_interface, current_session_id
 from spctr.tools.output import ToolOutput
@@ -464,7 +465,7 @@ class Session:
         return result
 
     async def _run_tool(self, block: ToolUseBlock) -> tuple[ToolResultBlock, int]:
-        """Execute a tool via the shared registry.
+        """Execute a tool via the shared registry, if permissions let it run.
 
         Truncates oversized results before they enter context.
         Dispatches post-execute bus events declared in ``ToolOutput`` wrappers.
@@ -487,6 +488,23 @@ class Session:
             )
 
         try:
+            denied_by = denying_policy(
+                self.config.agent.permissions,
+                self._registry.names_for(block.name),
+                block.input,
+            )
+            if denied_by is not None:
+                logger.info("Tool %r denied by agent.permissions", block.name)
+                content = _truncate(
+                    denied_by.denied_message.format(tool=block.name), block.name
+                )
+                return (
+                    ToolResultBlock(
+                        tool_use_id=block.id, content=content, is_error=True
+                    ),
+                    original_bytes,
+                )
+
             if block.name == "handoff":
                 from spctr.tools.builtins.handoff import bind_caller
 

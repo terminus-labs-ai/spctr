@@ -18,10 +18,10 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sr2.config.models import PipelineConfig
 
 from spctr.config_merge import merge_configs
@@ -390,6 +390,54 @@ class ResumeConfig(BaseModel):
     """One-shot notice prepended to the next reply when a load fails."""
 
 
+class PermissionRule(BaseModel):
+    """One ``agent.permissions`` rule: a tool glob plus optional argument globs.
+
+    Every field listed in ``args`` has to match. A field the rule does not
+    list is not checked.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    tool: str = Field(min_length=1)
+    args: dict[str, str] = Field(default_factory=dict)
+
+
+class PermissionPolicy(BaseModel):
+    """The ``agent.permissions`` block of one config file.
+
+    Unknown keys are errors: a mistyped rule must not silently allow a call.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    default: Literal["allow", "deny"] = "allow"
+    deny: list[PermissionRule] = Field(default_factory=list)
+    allow: list[PermissionRule] = Field(default_factory=list)
+    # Arguments holding shell commands, where compound commands are checked.
+    shell_args: list[str] = Field(default_factory=lambda: ["command"])
+    # Tool result the model gets for a denied call; {tool} is the called name.
+    denied_message: str = (
+        "Permission denied: this agent's permission rules blocked the {tool} "
+        "call, so it did not run. Do not retry it unchanged."
+    )
+
+    @field_validator("denied_message")
+    @classmethod
+    def _denied_message_formats(cls, value: str) -> str:
+        try:
+            value.format(tool="")
+        except (LookupError, ValueError, AttributeError) as exc:
+            raise ValueError(f"only the {{tool}} placeholder is available: {exc!r}")
+        return value
+
+    @model_validator(mode="after")
+    def _allow_needs_default_deny(self) -> PermissionPolicy:
+        if self.allow and self.default != "deny":
+            raise ValueError("allow rules restrict nothing without 'default: deny'")
+        return self
+
+
 class AgentConfig(BaseModel):
     """Agent-level configuration — spctr-owned concerns only.
 
@@ -426,6 +474,19 @@ class AgentConfig(BaseModel):
     schedules: SchedulesConfig = Field(default_factory=SchedulesConfig)
     image_read: ImageReadConfig = Field(default_factory=ImageReadConfig)
     resume: ResumeConfig = Field(default_factory=ResumeConfig)
+    permissions: list[PermissionPolicy] = Field(
+        default_factory=list,
+        description=(
+            "Allow/deny rules checked before every tool call. A config file "
+            "writes one mapping; merging collects one policy per file, and a "
+            "call has to pass all of them."
+        ),
+    )
+
+    @field_validator("permissions", mode="before")
+    @classmethod
+    def _single_policy_to_list(cls, value: Any) -> Any:
+        return value if isinstance(value, list) else [value]
 
 
 class SpctrConfig(BaseModel):
