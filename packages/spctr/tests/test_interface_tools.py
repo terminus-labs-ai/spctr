@@ -254,7 +254,9 @@ async def test_discord_turn_advertises_discord_send_file() -> None:
     with patch.object(interface, "_drive_agent_stream", side_effect=_drive):
         await interface._process_through_agent("hi", 12345, None)
 
-    assert captured["names"] == ["discord_send_file"]
+    # Trigger-6 amendment: a Discord turn advertises BOTH Discord tools.
+    assert set(captured["names"]) == {"discord_send_file", "discord_send"}
+    assert len(captured["names"]) == 2
     assert "discord_send_file" in captured["definitions"]
     assert "discord_send_file" not in registry.list_names()
 
@@ -330,7 +332,20 @@ async def test_current_interface_tool_tracks_the_contextvar() -> None:
     try:
         tool = get_interface_tool(current_interface.get())
         assert tool is not None
+        # Primary contract for FR 7 delivery instructions is unchanged.
         assert tool.name == "discord_send_file"
+        # Trigger-6 amendment: the plural Discord contract set (through the
+        # registration surface, not a new accessor) holds both tools.
+        registry = ToolRegistry()
+        owner = _discord_interface()[0]
+        discord_token = register_interface_tools(registry, "discord", owner)
+        assert discord_token is not None
+        try:
+            assert set(registry.list_names()) == {
+                "discord_send_file", "discord_send"
+            }
+        finally:
+            unregister_interface_tools(discord_token)
     finally:
         current_interface.reset(token)
     assert get_interface_tool(current_interface.get()) is None
@@ -590,13 +605,18 @@ async def test_overlapping_turns_share_one_registration() -> None:
     owner = _discord_interface()[0]
 
     first = register_interface_tools(registry, "discord", owner)
-    assert registry.list_names() == ["discord_send_file"]
+    # Trigger-6 amendment: both Discord tools while registered.
+    assert set(registry.list_names()) == {"discord_send_file", "discord_send"}
+    assert len(registry.list_names()) == 2
 
     second = register_interface_tools(registry, "discord", owner)
-    assert registry.list_names() == ["discord_send_file"]
+    assert set(registry.list_names()) == {"discord_send_file", "discord_send"}
+    assert len(registry.list_names()) == 2
 
     unregister_interface_tools(first)
-    assert registry.list_names() == ["discord_send_file"]
+    # Overlapping turns keep EACH tool until its last turn ends.
+    assert set(registry.list_names()) == {"discord_send_file", "discord_send"}
+    assert len(registry.list_names()) == 2
 
     unregister_interface_tools(second)
     assert registry.list_names() == []
