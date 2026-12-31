@@ -25,8 +25,8 @@ class TerminalTool:
     aliases = ["bash"]
     description = (
         "Run a shell command and return its output (stdout and stderr). Use "
-        "it to get work going on this box: git, bd (beads), tests, scripts, "
-        "builds."
+        "it to build, fix, test, or inspect the workspace: git, bd (beads), "
+        "tests, scripts, builds."
     )
     input_schema = {
         "type": "object",

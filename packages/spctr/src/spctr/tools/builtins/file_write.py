@@ -19,8 +19,7 @@ class FileWriteTool:
     name = "file_write"
     description = (
         "Write a string to a file on disk, creating missing parent "
-        "directories. Use to create a new file or overwrite one with new "
-        "content."
+        "directories. Use to create or update files with new content."
     )
     input_schema = {
         "type": "object",

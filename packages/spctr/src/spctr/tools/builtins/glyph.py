@@ -40,10 +40,10 @@ class GlyphSearchTool:
 
     name = "glyph_search"
     description = (
-        "Search the Godot 4.7 engine reference: class reference (godot-api), "
-        "documentation and tutorials (godot-docs), or shader examples "
-        "(godot-shaders). Use it to check a real class, method, property or "
-        "signal before writing code that calls it."
+        "Search the Godot 4.7 engine reference when building or fixing Godot "
+        "code: class reference (godot-api), documentation and tutorials "
+        "(godot-docs), or shader examples (godot-shaders). Use it to check a "
+        "real class, method, property or signal before writing code that calls it."
     )
     input_schema = {
         "type": "object",

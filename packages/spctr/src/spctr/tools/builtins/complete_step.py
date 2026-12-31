@@ -72,9 +72,9 @@ class CompleteStepTool:
 
     name = "complete_step"
     description = (
-        "Complete a planning task: runs the task's verify command, flips "
-        "status pending→done on success, and externalizes findings. "
-        "Requires a findings argument (free text; 'none' is valid). "
+        "Complete a planning task when its work is finished: runs the task's "
+        "verify command, flips status pending→done on success, and externalizes "
+        "findings. Requires a findings argument (free text; 'none' is valid). "
         "Only use AFTER all work for the task is finished and verified."
     )
     input_schema = {

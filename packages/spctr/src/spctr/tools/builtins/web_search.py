@@ -10,7 +10,10 @@ class WebSearchTool:
     """Search the web via a SearXNG JSON API."""
 
     name = "web_search"
-    description = "Search the web using a SearXNG instance and return formatted results."
+    description = (
+        "Search the web using a SearXNG instance and return formatted results. "
+        "Use it to research facts or documentation when doing research work."
+    )
     input_schema = {
         "type": "object",
         "properties": {

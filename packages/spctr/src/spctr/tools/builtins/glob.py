@@ -37,8 +37,8 @@ class GlobTool:
     # all derive from it, so the model-facing cap prose and the runtime
     # cap cannot drift.
     _DESCRIPTION_TEMPLATE = (
-        "Find files matching a shell-style glob pattern. Returns paths "
-        "relative to the search directory, sorted ascending. Use '**' for "
+        "Find files matching a shell-style glob pattern to locate files. "
+        "Returns sorted paths relative to the search root. Use '**' for "
         "recursive matching across nested directories; '**' never follows "
         "symlinked directories. Results are capped at {max_results} "
         "matches, with a notice when the cap is reached. Unlike Python "

@@ -24,7 +24,8 @@ class EditTool:
     name = "edit"
     description = (
         "Change an existing file in place by replacing an exact substring "
-        "with new text. The match must be unique unless replace_all is set."
+        "with new text. The match must be unique unless replace_all is set. "
+        "Use to fix code or make targeted changes."
     )
     input_schema = {
         "type": "object",
