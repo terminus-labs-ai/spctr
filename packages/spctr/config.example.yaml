@@ -145,6 +145,15 @@ agent:
     #     config_error: "cannot load {path}: {error}"
     #     run_error: "{error}"
 
+  # External MCP servers, connected at startup. Restart required to change.
+  # mcp_servers:
+  #   - name: github
+  #     type: streamable-http
+  #     url: http://localhost:8080/mcp
+  #     include_tools: ["get_*", "search_*"]  # globs on the server's tool names; empty = all
+  #     exclude_tools: ["*_secret"]           # exclude wins over include
+  #     tool_prefix: github_                  # the model sees github_get_issue; empty = original name
+
 # REPL messages shown while a handoff frame is active.
 repl_handoff_start: "→ {agent} took over · {frame_id}"
 repl_handoff_end: "← {agent} · {status} · {duration}"
