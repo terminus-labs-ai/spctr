@@ -1,6 +1,7 @@
-"""Interface media tools — discord_send_file / zulip_upload_file (spctr-39).
+"""Interface media tools — discord_send_file / zulip_upload_file (spctr-39)
+and discord_send (spctr-68).
 
-Covers this bead's AC subset (spec agent-self-knowledge FR 6):
+Covers spctr-39's AC subset (spec agent-self-knowledge FR 6):
 
 - AC3 — a Discord turn advertises ``discord_send_file`` through the normal
   tool registry (a repl turn exposes no Discord tool), and the tool
@@ -10,37 +11,64 @@ Covers this bead's AC subset (spec agent-self-knowledge FR 6):
   through the real client's user-upload endpoint and returns the hosted
   URL; other interfaces expose no Zulip tool.
 
+Covers spctr-68's AC subset (the bead contract's own case table):
+
+- AC1 — ``discord_send`` advertises through the normal tool registry only
+  while a Discord turn runs, with the minimal 4-key schema, and appears in
+  no other interface's tool list.
+- AC2 — an explicit ``channel_id`` + ``content`` posts text via the
+  adapter's ``try_send_message`` and returns a success string containing
+  the message ID; a missing target, or both targets at once, is an error
+  string with no adapter call.
+- AC3 — a file send goes through the adapter's ``send_image`` with
+  ``content`` as the caption; a relative path or a missing file is
+  rejected before any send.
+- AC4 — ``thread_name`` resolves case-insensitively among the bot's
+  accessible threads and posts there; an unknown name (or a name that only
+  matches a non-thread text channel) is an error naming the requested
+  name, with no send anywhere.
+- AC5 — a send the adapter cannot complete (403 / unresolvable channel)
+  returns an error string naming the channel; no exception escapes.
+- AC6 — every successful send logs the audit line
+  ``discord_send: actor=%s target=%s`` at INFO (actor from the turn's run
+  context, ``unknown`` when unavailable) plus the message ID, and the
+  audit line never carries message text or file contents.
+
 External network I/O is mocked at the boundary: the Discord adapter is a
 double (it owns the real discord.py client), and Zulip's HTTP server is a
 real loopback aiohttp app — the only substituted seam on that side. The
-refcounted turn registration is exercised against a real ToolRegistry, and
-the tool callables run against the REAL owner interfaces.
+refcounted turn registration is exercised against a real ToolRegistry,
+and the tool callables run against the REAL owner interfaces.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import discord
 from aiohttp import web
 
+from spctr.core import RunContext, RunMode
+from spctr.interfaces.discord.adapter import DiscordBotAdapter
 from spctr.interfaces.discord.config import DiscordConfig
 from spctr.interfaces.discord.interface import (
-    DiscordInterface,
-    _turn_origin_channel,
+  DiscordInterface,
+  _turn_origin_channel,
 )
 from spctr.interfaces.interface_tools import (
-    get_guidance_section,
-    get_interface_tool,
-    register_interface_tools,
-    unregister_interface_tools,
+  get_guidance_section,
+  get_interface_tool,
+  register_interface_tools,
+  unregister_interface_tools,
 )
 from spctr.interfaces.zulip.client import (
-    ZulipClient,
-    ZulipCredentials,
-    ZulipConfig as ClientZulipConfig,
+  ZulipClient,
+  ZulipCredentials,
+  ZulipConfig as ClientZulipConfig,
 )
 from spctr.interfaces.zulip.interface import ZulipInterface
 from spctr.session_identity import current_interface
@@ -68,6 +96,10 @@ def _discord_interface() -> tuple[DiscordInterface, MagicMock]:
     adapter.send_message = AsyncMock(return_value=MagicMock(id=888))
     adapter.edit_message = AsyncMock()
     adapter.send_image = AsyncMock(return_value=MagicMock(id=999))
+    adapter.try_send_message = AsyncMock(
+        return_value=(MagicMock(id=777), None)
+    )
+    adapter.resolve_thread_by_name = AsyncMock(return_value=None)
     typing = MagicMock()
     typing.__aenter__ = AsyncMock()
     typing.__aexit__ = AsyncMock(return_value=None)
@@ -169,8 +201,37 @@ def _zulip_upload_interface(origin: str) -> ZulipInterface:
     return interface
 
 
+def _thread(name: str, thread_id: int) -> Any:
+    """A discord.py Thread double (spec'd mock — the resolver's isinstance
+    check against discord.Thread must pass for it)."""
+    thread = MagicMock(spec=discord.Thread)
+    thread.name = name
+    thread.id = thread_id
+    return thread
+
+
+def _text_channel(name: str, channel_id: int) -> Any:
+    """A discord.py TextChannel double — a non-thread channel sharing a
+    thread's name must never resolve as a thread target."""
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.name = name
+    channel.id = channel_id
+    return channel
+
+
+def _adapter_with_guilds(*channels: Any) -> DiscordBotAdapter:
+    """A REAL DiscordBotAdapter whose bot cache holds one guild whose
+    channel list is *channels* — the thread resolver runs against the real
+    adapter, not a stand-in shaped to the interface's expectations."""
+    adapter = DiscordBotAdapter(config=DiscordConfig())
+    guild = MagicMock()
+    guild.text_channels = list(channels)
+    adapter._bot = MagicMock(guilds=[guild])
+    return adapter
+
+
 # ---------------------------------------------------------------------------
-# AC3-r1 — a Discord turn advertises discord_send_file
+# spctr-39 — AC3-r1: a Discord turn advertises discord_send_file
 # ---------------------------------------------------------------------------
 
 
@@ -276,7 +337,7 @@ async def test_current_interface_tool_tracks_the_contextvar() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC3-r3 — discord_send_file delivers to the origin channel
+# spctr-39 — AC3-r3: discord_send_file delivers to the origin channel
 # ---------------------------------------------------------------------------
 
 
@@ -395,8 +456,8 @@ async def test_discord_send_file_failure_reports_error(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC4-r1 — a Zulip turn advertises zulip_upload_file; the call returns a
-# hosted URL through the REAL client and a loopback server
+# spctr-39 — AC4-r1: a Zulip turn advertises zulip_upload_file; the call
+# returns a hosted URL through the REAL client and a loopback server
 # ---------------------------------------------------------------------------
 
 
@@ -517,7 +578,7 @@ async def test_zulip_upload_file_malformed_uri_answer_is_an_error(
 
 
 # ---------------------------------------------------------------------------
-# Turn-scope registration mechanics — refcounted against a real registry
+# spctr-39 — turn-scope registration mechanics (refcounted, real registry)
 # ---------------------------------------------------------------------------
 
 
@@ -552,7 +613,7 @@ async def test_registration_after_turn_reuses_the_registry_cleanly() -> None:
     assert registry.list_names() == []
 
     token = register_interface_tools(registry, "discord", interface)
-    assert registry.list_names() == ["discord_send_file"]
+    assert "discord_send_file" in registry.list_names()
     unregister_interface_tools(token)
     assert registry.list_names() == []
 
@@ -570,3 +631,444 @@ async def test_overlapping_registration_never_blocks_the_loop() -> None:
 
     await asyncio.gather(_turn(), _turn(), _turn())
     assert registry.list_names() == []
+
+
+# ---------------------------------------------------------------------------
+# spctr-68 — AC1-r1/r2: discord_send turn-scoped advertisement
+# ---------------------------------------------------------------------------
+
+
+async def test_discord_turn_advertises_discord_send() -> None:
+    """AC1-r1: during a Discord turn ``discord_send`` is advertised through
+    the normal tool registry with the minimal schema {channel_id,
+    thread_name, content, file_path}; when the turn ends it is gone."""
+    interface, _adapter = _discord_interface()
+    agent = _registry_agent()
+    interface._agent = agent
+    registry = agent.registry
+    captured: dict[str, Any] = {}
+
+    async def _drive(*args: Any, **kwargs: Any) -> tuple[list[str], None]:
+        captured["names"] = registry.list_names()
+        captured["definitions"] = {
+            d.name: d.input_schema for d in registry.to_sr2_definitions()
+        }
+        return ["Hello!"], None
+
+    with patch.object(interface, "_drive_agent_stream", side_effect=_drive):
+        await interface._process_through_agent("hi", 12345, None)
+
+    assert "discord_send" in captured["names"]
+    schema = captured["definitions"]["discord_send"]
+    assert set(schema["properties"]) == {
+        "channel_id", "thread_name", "content", "file_path"
+    }
+    assert "discord_send" not in registry.list_names()
+
+
+def test_discord_send_is_not_advertised_on_other_interfaces() -> None:
+    """AC1-r2: a repl turn advertises no ``discord_send`` — the tool is
+    Discord-turn-scoped only. The Discord contract (once registered)
+    carries interface='discord', so registering tools for repl/tui/
+    single_shot adds nothing to the registry, even alongside a live
+    Discord registration."""
+    interface, _adapter = _discord_interface()
+    registry = ToolRegistry()
+
+    # A live Discord turn registration — the contract must exist for this
+    # to be meaningful (fails pre-implementation: no discord_send contract).
+    discord_token = register_interface_tools(registry, "discord", interface)
+    assert discord_token is not None
+    assert "discord_send" in registry.list_names()
+
+    # Registering for any other interface is a no-op — discord_send is not
+    # advertised there and the Discord registration is untouched.
+    for interface_name in ("repl", "tui", "single_shot", None):
+        token = register_interface_tools(registry, interface_name, object())
+        assert token is None
+        assert "discord_send" in registry.list_names()
+
+    unregister_interface_tools(discord_token)
+    assert registry.list_names() == []
+
+
+# ---------------------------------------------------------------------------
+# spctr-68 — AC2: text send to an explicit channel
+# ---------------------------------------------------------------------------
+
+
+async def test_discord_send_posts_text_to_explicit_channel() -> None:
+    """AC2-r1 / AC2-r4: channel_id=123, content='hi' → the adapter's
+    try_send_message(123, 'hi') posts the text and the success string
+    contains the sent message's ID."""
+    interface, adapter = _discord_interface()
+    adapter.try_send_message = AsyncMock(
+        return_value=(MagicMock(id=4242), None)
+    )
+
+    token = current_interface.set("discord")
+    try:
+        result = await interface.discord_send(channel_id=123, content="hi")
+    finally:
+        current_interface.reset(token)
+
+    adapter.try_send_message.assert_awaited_once_with(123, "hi")
+    adapter.send_image.assert_not_awaited()
+    assert "4242" in result
+
+
+async def test_discord_send_without_target_is_an_error() -> None:
+    """AC2-r2: neither channel_id nor thread_name → a clear error string,
+    no adapter call (no channel discovery — the target is explicit)."""
+    interface, adapter = _discord_interface()
+
+    token = current_interface.set("discord")
+    try:
+        result = await interface.discord_send(content="hi")
+    finally:
+        current_interface.reset(token)
+
+    assert result.startswith("Error:")
+    adapter.try_send_message.assert_not_awaited()
+    adapter.send_image.assert_not_awaited()
+    adapter.resolve_thread_by_name.assert_not_awaited()
+
+
+async def test_discord_send_with_both_targets_is_an_error() -> None:
+    """AC2-r3: both channel_id and thread_name → a clear error string
+    (mutually exclusive), no adapter call."""
+    interface, adapter = _discord_interface()
+
+    token = current_interface.set("discord")
+    try:
+        result = await interface.discord_send(
+            channel_id=123, thread_name="df-asset-1", content="hi"
+        )
+    finally:
+        current_interface.reset(token)
+
+    assert result.startswith("Error:")
+    adapter.try_send_message.assert_not_awaited()
+    adapter.send_image.assert_not_awaited()
+    adapter.resolve_thread_by_name.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# spctr-68 — AC3: file send to an explicit channel
+# ---------------------------------------------------------------------------
+
+
+async def test_discord_send_file_to_explicit_channel(tmp_path) -> None:
+    """AC3-r1: channel_id=123, file_path=/abs/a.png → the adapter's
+    send_image(123, path, '') posts the file with an empty caption."""
+    interface, adapter = _discord_interface()
+    adapter.send_image = AsyncMock(return_value=MagicMock(id=5150))
+    image = tmp_path / "a.png"
+    image.write_bytes(b"\x89PNG")
+
+    token = current_interface.set("discord")
+    try:
+        result = await interface.discord_send(
+            channel_id=123, file_path=str(image)
+        )
+    finally:
+        current_interface.reset(token)
+
+    adapter.send_image.assert_awaited_once_with(123, image, "")
+    adapter.try_send_message.assert_not_awaited()
+    assert "5150" in result
+
+
+async def test_discord_send_file_with_content_caption(tmp_path) -> None:
+    """AC3-r2: file_path + content='caption' → send_image(123, path,
+    'caption') — the content rides as the caption."""
+    interface, adapter = _discord_interface()
+    adapter.send_image = AsyncMock(return_value=MagicMock(id=5151))
+    image = tmp_path / "a.png"
+    image.write_bytes(b"\x89PNG")
+
+    token = current_interface.set("discord")
+    try:
+        result = await interface.discord_send(
+            channel_id=123, file_path=str(image), content="caption"
+        )
+    finally:
+        current_interface.reset(token)
+
+    adapter.send_image.assert_awaited_once_with(123, image, "caption")
+    assert "5151" in result
+
+
+async def test_discord_send_file_relative_path_rejected(tmp_path) -> None:
+    """AC3-r3: a relative file_path is rejected with a clear error naming
+    the absolute-path requirement, before any send."""
+    interface, adapter = _discord_interface()
+    (tmp_path / "a.png").write_bytes(b"\x89PNG")
+
+    token = current_interface.set("discord")
+    try:
+        result = await interface.discord_send(
+            channel_id=123, file_path="relative/a.png"
+        )
+    finally:
+        current_interface.reset(token)
+
+    assert result.startswith("Error:")
+    assert "absolute" in result.lower()
+    adapter.send_image.assert_not_awaited()
+    adapter.try_send_message.assert_not_awaited()
+
+
+async def test_discord_send_file_missing_file_rejected(tmp_path) -> None:
+    """AC3-r4: file_path=/no/such/file → an error naming the path, no
+    adapter call."""
+    interface, adapter = _discord_interface()
+    missing = tmp_path / "no" / "such" / "file.png"
+
+    token = current_interface.set("discord")
+    try:
+        result = await interface.discord_send(
+            channel_id=123, file_path=str(missing)
+        )
+    finally:
+        current_interface.reset(token)
+
+    assert result.startswith("Error:")
+    assert str(missing) in result
+    adapter.send_image.assert_not_awaited()
+    adapter.try_send_message.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# spctr-68 — AC4: thread_name resolution
+# ---------------------------------------------------------------------------
+
+
+async def test_discord_send_resolves_thread_by_name() -> None:
+    """AC4-r1: thread_name='df-asset-1' matching an accessible thread →
+    the resolved thread ID is the target and the success string contains
+    the message ID. The resolution runs through the REAL adapter helper
+    against a bot cache holding the thread (case-insensitive match)."""
+    interface, adapter = _discord_interface()
+    real = _adapter_with_guilds(_thread("DF-Asset-1", 606))
+    adapter.resolve_thread_by_name = real.resolve_thread_by_name
+    adapter.try_send_message = AsyncMock(
+        return_value=(MagicMock(id=6060), None)
+    )
+
+    token = current_interface.set("discord")
+    try:
+        result = await interface.discord_send(
+            thread_name="df-asset-1", content="preview"
+        )
+    finally:
+        current_interface.reset(token)
+
+    adapter.try_send_message.assert_awaited_once_with(606, "preview")
+    assert "6060" in result
+
+
+async def test_discord_send_unknown_thread_name_is_an_error() -> None:
+    """AC4-r2: thread_name='nope' with no match → a clear error naming
+    'nope', no send anywhere."""
+    interface, adapter = _discord_interface()
+    real = _adapter_with_guilds(_thread("df-asset-1", 606))
+    adapter.resolve_thread_by_name = real.resolve_thread_by_name
+
+    token = current_interface.set("discord")
+    try:
+        result = await interface.discord_send(
+            thread_name="nope", content="hi"
+        )
+    finally:
+        current_interface.reset(token)
+
+    assert result.startswith("Error:")
+    assert "nope" in result
+    adapter.try_send_message.assert_not_awaited()
+    adapter.send_image.assert_not_awaited()
+
+
+async def test_discord_send_thread_name_does_not_match_text_channel() -> None:
+    """AC4-r3: a name matching only a non-thread text channel does not
+    resolve — thread_name resolution matches threads only; the channel is
+    not a target of thread_name resolution."""
+    interface, adapter = _discord_interface()
+    real = _adapter_with_guilds(_text_channel("df-asset-1", 707))
+    adapter.resolve_thread_by_name = real.resolve_thread_by_name
+
+    token = current_interface.set("discord")
+    try:
+        result = await interface.discord_send(
+            thread_name="df-asset-1", content="hi"
+        )
+    finally:
+        current_interface.reset(token)
+
+    assert result.startswith("Error:")
+    assert "df-asset-1" in result
+    adapter.try_send_message.assert_not_awaited()
+    adapter.send_image.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# spctr-68 — AC5: adapter failure surfaces as an error string
+# ---------------------------------------------------------------------------
+
+
+async def test_discord_send_adapter_failure_names_the_channel() -> None:
+    """AC5-r1: the adapter returns a failure (403 / unresolvable channel)
+    for channel 999 → an error string naming channel 999; no exception
+    escapes the tool."""
+    interface, adapter = _discord_interface()
+    adapter.try_send_message = AsyncMock(
+        return_value=(None, PermissionError("403 Forbidden"))
+    )
+
+    token = current_interface.set("discord")
+    try:
+        result = await interface.discord_send(channel_id=999, content="hi")
+    finally:
+        current_interface.reset(token)
+
+    assert result.startswith("Error:")
+    assert "999" in result
+
+
+async def test_discord_send_file_adapter_failure_names_the_channel(
+    tmp_path,
+) -> None:
+    """AC5-r1 (file leg): send_image answering None (the adapter's failure
+    shape) → an error string naming the channel, no exception."""
+    interface, adapter = _discord_interface()
+    adapter.send_image = AsyncMock(return_value=None)
+    image = tmp_path / "a.png"
+    image.write_bytes(b"\x89PNG")
+
+    token = current_interface.set("discord")
+    try:
+        result = await interface.discord_send(
+            channel_id=999, file_path=str(image)
+        )
+    finally:
+        current_interface.reset(token)
+
+    assert result.startswith("Error:")
+    assert "999" in result
+
+
+# ---------------------------------------------------------------------------
+# spctr-68 — AC6: audit log on every successful send
+# ---------------------------------------------------------------------------
+
+
+async def test_discord_send_audit_log_names_actor_and_target(
+    tmp_path, caplog
+) -> None:
+    """AC6-r1: a successful send with run-context actor='brokkr' logs
+    'discord_send: actor=brokkr target=123' at INFO plus the message ID —
+    and the audit line never carries the message text or file contents."""
+    interface, adapter = _discord_interface()
+    adapter.try_send_message = AsyncMock(
+        return_value=(MagicMock(id=4243), None)
+    )
+    agent = _registry_agent()
+    agent.config = SimpleNamespace(agent=SimpleNamespace(name="brokkr"))
+    agent.run_context = RunContext(
+        interface="discord", mode=RunMode.INTERACTIVE, source="discord:123"
+    )
+    interface._agent = agent
+
+    with caplog.at_level(
+        logging.INFO, logger="spctr.interfaces.discord.interface"
+    ):
+        token = current_interface.set("discord")
+        try:
+            result = await interface.discord_send(channel_id=123, content="hi")
+        finally:
+            current_interface.reset(token)
+
+    assert "4243" in result
+    audit = [
+        r.getMessage() for r in caplog.records
+        if r.levelno == logging.INFO
+        and "discord_send: actor=" in r.getMessage()
+    ]
+    assert len(audit) == 1
+    line = audit[0]
+    assert "actor=brokkr" in line
+    assert "target=123" in line
+    assert "4243" in line
+    assert "hi" not in line
+
+
+async def test_discord_send_audit_log_actor_unknown(caplog) -> None:
+    """AC6-r2: a successful send with no actor available logs the audit
+    line with actor=unknown."""
+    interface, adapter = _discord_interface()
+    adapter.try_send_message = AsyncMock(
+        return_value=(MagicMock(id=4244), None)
+    )
+    interface._agent = None
+
+    with caplog.at_level(
+        logging.INFO, logger="spctr.interfaces.discord.interface"
+    ):
+        token = current_interface.set("discord")
+        try:
+            result = await interface.discord_send(channel_id=123, content="hi")
+        finally:
+            current_interface.reset(token)
+
+    assert "4244" in result
+    audit = [
+        r.getMessage() for r in caplog.records
+        if r.levelno == logging.INFO
+        and "discord_send: actor=" in r.getMessage()
+    ]
+    assert len(audit) == 1
+    assert "actor=unknown" in audit[0]
+    assert "target=123" in audit[0]
+
+
+async def test_discord_send_audit_log_file_send_never_carries_contents(
+    tmp_path, caplog
+) -> None:
+    """AC6 (file leg): a successful file send's audit line carries actor,
+    target and message ID — never the file path or its contents."""
+    interface, adapter = _discord_interface()
+    adapter.send_image = AsyncMock(return_value=MagicMock(id=5152))
+    agent = _registry_agent()
+    agent.config = SimpleNamespace(agent=SimpleNamespace(name="brokkr"))
+    agent.run_context = RunContext(
+        interface="discord", mode=RunMode.INTERACTIVE, source="discord:123"
+    )
+    interface._agent = agent
+    secret = tmp_path / "secret.png"
+    secret.write_bytes(b"\x89PNG-secret-contents")
+
+    with caplog.at_level(
+        logging.INFO, logger="spctr.interfaces.discord.interface"
+    ):
+        token = current_interface.set("discord")
+        try:
+            result = await interface.discord_send(
+                channel_id=123, file_path=str(secret), content="caption text"
+            )
+        finally:
+            current_interface.reset(token)
+
+    assert "5152" in result
+    audit = [
+        r.getMessage() for r in caplog.records
+        if r.levelno == logging.INFO
+        and "discord_send: actor=" in r.getMessage()
+    ]
+    assert len(audit) == 1
+    line = audit[0]
+    assert "actor=brokkr" in line
+    assert "target=123" in line
+    assert "5152" in line
+    assert str(secret) not in line
+    assert "secret-contents" not in line
+    assert "caption text" not in line
