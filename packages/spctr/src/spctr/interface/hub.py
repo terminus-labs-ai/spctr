@@ -37,7 +37,7 @@ from spctr.events import (
     AgentToolStart,
 )
 from spctr.interface.agent_adapter import TurnRunner
-from spctr.interface.markup import strip_companion_markup
+from spctr.interface.markup import StreamingMarkupStripper, strip_companion_markup
 
 logger = logging.getLogger("spctr.interface.hub")
 
@@ -71,25 +71,47 @@ class SessionHub:
 
     # -- subscribers -----------------------------------------------------
 
-    async def subscribe(self, session_key: str) -> AsyncIterator[dict[str, Any]]:
+    async def subscribe(
+        self,
+        session_key: str,
+        last_event_id: int | None = None,
+        *,
+        include_completed: bool = True,
+    ) -> AsyncIterator[dict[str, Any]]:
         """Yield this session's buffered events, then live events.
 
         The in-flight turn's buffer is replayed first, in per-session
         monotonically increasing ``seq`` order; live events follow.
+        ``last_event_id`` (the SSE Last-Event-ID of a reconnect) resumes at
+        the next seq: events the client already rendered are skipped, so a
+        reconnect yields no duplicates. The queue is registered before the
+        backlog is read so an event published during the replay is neither
+        lost nor delivered twice (its seq is past the backlog).
+
+        ``include_completed=False`` (the attach stream) replays only the
+        in-flight turn's buffer: completed turns come from the SR2 store's
+        history frame, not from the hub (spec NFR — the hub keeps only the
+        in-flight turn's buffer plus the seq counter).
         """
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-        backlog: list[dict[str, Any]] = []
         state = self._states.get(session_key)
         if state is not None:
             backlog = list(state.buffer)
-        else:
+        elif include_completed:
             backlog = list(self._last_buffer.get(session_key, []))
+        else:
+            backlog = []
         self._subscribers.setdefault(session_key, []).append(queue)
         try:
             for event in backlog:
+                if last_event_id is not None and event["seq"] <= last_event_id:
+                    continue
                 yield event
             while True:
-                yield await queue.get()
+                event = await queue.get()
+                if last_event_id is not None and event["seq"] <= last_event_id:
+                    continue
+                yield event
         finally:
             subscribers = self._subscribers.get(session_key)
             if subscribers is not None and queue in subscribers:
@@ -116,6 +138,21 @@ class SessionHub:
     def current_state(self, session_key: str) -> TurnState | None:
         """The current turn's state, if any (endpoint response seam)."""
         return self._states.get(session_key)
+
+    def buffered_seq_range(self, session_key: str) -> tuple[int, int] | None:
+        """(first, last) seq of the current replay buffer, or None if empty.
+
+        The attach stream uses this to decide whether a reconnect with a
+        Last-Event-ID older than the current turn needs the history frame
+        (AC2-r3): the client is missing the start of the turn.
+        """
+        state = self._states.get(session_key)
+        if state is not None and state.buffer:
+            return state.buffer[0]["seq"], state.buffer[-1]["seq"]
+        last = self._last_buffer.get(session_key)
+        if last:
+            return last[0]["seq"], last[-1]["seq"]
+        return None
 
     async def start_turn(
         self,
@@ -160,6 +197,11 @@ class SessionHub:
         """
         text_parts: list[str] = []
         all_parts: list[str] = []
+        # AC1-r2: the hub stream strips companion markup like the OpenAI
+        # chunk stream, even when a tag straddles delta boundaries. The
+        # stripper is per turn; anything still held is flushed before
+        # turn_end so no text is lost.
+        stripper = StreamingMarkupStripper()
         try:
             async with _aclosing(runner.stream_turn(session, user_text)) as events:
                 async for event in events:
@@ -170,14 +212,20 @@ class SessionHub:
                         # Mirror TurnResult: the last text run after any
                         # tool result is the turn's message.
                         text_parts.clear()
-                    mapped = _map_event(event)
+                    mapped = _map_event(event, stripper)
                     if mapped is not None:
                         self._publish(session_key, mapped)
+            tail = stripper.flush()
+            if tail:
+                self._publish(session_key, {"type": "text_delta", "text": tail})
             # The final text is the turn's message.
             state.final_text = "".join(text_parts) or "".join(all_parts)
         except asyncio.CancelledError:
             # Interrupt (or app shutdown): partial output already emitted
             # stays in the buffer; the turn still ends.
+            tail = stripper.flush()
+            if tail:
+                self._publish(session_key, {"type": "text_delta", "text": tail})
             state.final_text = "".join(text_parts) or "".join(all_parts)
             raise
         except Exception as exc:
@@ -211,17 +259,32 @@ class SessionHub:
         return True
 
 
-def _map_event(event: AgentEvent) -> dict[str, Any] | None:
-    """Map a runner AgentEvent onto a hub event (spec Interfaces)."""
+def _map_event(
+    event: AgentEvent, stripper: StreamingMarkupStripper | None = None
+) -> dict[str, Any] | None:
+    """Map a runner AgentEvent onto a hub event (spec Interfaces).
+
+    ``stripper`` (the per-turn streaming markup stripper) is applied to
+    text deltas so a tag straddling delta boundaries never escapes onto
+    the hub stream (AC1-r2).
+    """
     if isinstance(event, AgentTextDelta):
+        if stripper is not None:
+            return {"type": "text_delta", "text": stripper.feed(event.text)}
         return {"type": "text_delta", "text": strip_companion_markup(event.text)}
     if isinstance(event, AgentThinkingDelta):
         return {"type": "thinking", "text": event.text}
     if isinstance(event, AgentToolStart):
-        return {"type": "tool_start", "name": event.name}
+        return {
+            "type": "tool_start",
+            "tool_id": event.tool_id,
+            "name": event.name,
+            "input": event.input,
+        }
     if isinstance(event, AgentToolResult):
         return {
             "type": "tool_result",
+            "tool_id": event.tool_id,
             "name": event.name,
             "summary": event.content[:200],
             "is_error": event.is_error,
