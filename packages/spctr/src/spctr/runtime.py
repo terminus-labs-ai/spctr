@@ -602,6 +602,13 @@ class Runtime:
                 update={"agent": previous.agent.model_copy(update=agent_updates)}
             )
 
+        # Permissions first: a later step that raises must not leave open
+        # sessions running without a rule the operator just added.
+        if config.agent.permissions != previous.agent.permissions:
+            for session in list(self._sessions):
+                session.apply_config(config)
+            applied.append("agent.permissions")
+
         # Models and endpoints. The LiveLLM swap reaches sessions that are
         # already open, which is the whole point of the indirection.
         if self.llm.retarget(config.active_model_config):

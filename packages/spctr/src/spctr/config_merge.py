@@ -20,10 +20,37 @@ def merge_configs(parent: dict, child: dict) -> dict:
        position. Parent entries with no child match are kept. Child-only
        entries are appended after all parent entries in child declaration order.
     4. All other lists: child replaces entirely.
+    5. ``agent.permissions``: collected, never replaced, so a child can add
+       restrictions but not lift the parent's.
 
     Inputs are not mutated. Returns a new dict.
+
+    Raises:
+        ValueError: If a non-mapping ``agent`` would discard permissions.
     """
-    return _merge(copy.deepcopy(parent), copy.deepcopy(child))
+    parent, child = copy.deepcopy(parent), copy.deepcopy(child)
+    merged = _merge(parent, child)
+    inherited = _permission_policies(parent)
+    policies = inherited + [
+        policy for policy in _permission_policies(child) if policy not in inherited
+    ]
+    if policies:
+        if not isinstance(merged["agent"], dict):
+            raise ValueError(
+                "'agent' must be a mapping: "
+                f"{merged['agent']!r} would discard the inherited agent.permissions"
+            )
+        merged["agent"]["permissions"] = policies
+    return merged
+
+
+def _permission_policies(config: dict) -> list:
+    """Return ``agent.permissions`` as a list; validation rejects bad entries."""
+    agent = config.get("agent")
+    if not isinstance(agent, dict) or "permissions" not in agent:
+        return []
+    value = agent["permissions"]
+    return value if isinstance(value, list) else [value]
 
 
 def _merge(parent: Any, child: Any) -> Any:
