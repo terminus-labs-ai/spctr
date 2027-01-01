@@ -344,9 +344,47 @@ def test_progress_paths_compose_through_the_shared_renderer(rel: str):
 
 
 def test_no_paragraph_separator_literal_outside_config_defaults():
-    """AC4: the paragraph separator literal lives only in the config
-    models' default assignments — never in common.py or either interface
-    module."""
+    """AC4: ResponseParts and its interface construction sites take the
+    paragraph separator from config, never a hardcoded ``"\n\n"`` literal.
+
+    Other ``"\n\n"`` formatting literals elsewhere in these modules are
+    unrelated messages, not the tool-interruption separator.
+    """
+    source = (_INTERFACES_ROOT / "common.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    classes = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and node.name == "ResponseParts"
+    ]
+    assert len(classes) == 1, "common.py must define ResponseParts exactly once"
+    nodes = [("common.py::ResponseParts", classes[0])]
+
+    for rel in ("discord/interface.py", "zulip/interface.py"):
+        source = (_INTERFACES_ROOT / rel).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "ResponseParts"
+        ]
+        assert calls, f"{rel} never constructs ResponseParts"
+        nodes.extend((f"{rel}:{call.lineno}", call) for call in calls)
+
+    for label, node in nodes:
+        for constant in ast.walk(node):
+            if (
+                isinstance(constant, ast.Constant)
+                and isinstance(constant.value, str)
+                and constant.value == "\n\n"
+            ):
+                raise AssertionError(
+                    f"{label} still hardcodes the paragraph separator"
+                )
+
+
 def test_no_paragraph_separator_literal_in_stream_handlers():
     """AC4: no ``"\n\n"`` separator literal remains in the stream-handling
     methods of either interface. (Other ``"\n\n"`` uses there — the stop
