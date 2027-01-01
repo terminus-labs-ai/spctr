@@ -176,6 +176,13 @@ class ToolRegistry:
         else:
             return spec.fn(**arguments)
 
+    def names_for(self, name: str) -> set[str]:
+        """Every name the tool registered under ``name`` answers to."""
+        primary = self._aliases.get(name, name)
+        return {name, primary} | {
+            alias for alias, owner in self._aliases.items() if owner == primary
+        }
+
     def list_names(self) -> list[str]:
         return list(self._tools.keys())
 

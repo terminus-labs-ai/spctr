@@ -198,7 +198,7 @@ LLM, and the memory store. This split keeps interface-specific concerns
 lets long-running interfaces (tui, discord) apply live config reloads to
 that shared `Runtime` without needing interface-specific reload code.
 
-### `agent.tools` merges additively — no revocation
+### `agent.tools` merges additively — revoke with `agent.permissions`
 
 `src/spctr/config_merge.py` implements the named-list merge rule used
 throughout config merging (`_named_merge`, around lines 74-107): when a list
@@ -218,7 +218,17 @@ already granted — it can never revoke a tool that a broader, lower-priority
 parent config (e.g. `$SR2_HOME/config.yaml`, tier 1) already listed. Anyone
 relying on a narrower config to lock down or reduce an agent's tool
 permissions relative to a broader default needs to be aware that `agent.tools`
-cannot do this; the tool has to be removed at the tier that granted it.
+cannot do this; either remove the tool at the tier that granted it, or deny
+its calls with `agent.permissions`.
+
+`agent.permissions` merges the other way: `merge_configs` collects one policy
+per config file instead of replacing, and `permissions.denying_policy`
+requires a call to pass every one, so a child tier can only restrict further.
+`Session._run_tool` checks it before executing. The denied tool stays
+registered and offered to the model. It is a guard rail, not a sandbox: see
+`docs/CONFIG-REFERENCE.md` § `agent.permissions` for the paths it does not
+cover (schedule command payloads, `complete_step` verify, hooks, handoff
+targets).
 
 ## Conventions & Patterns
 
@@ -229,7 +239,7 @@ inbound message. Do not tell the operator to restart an agent for a config edit
 without checking whether the field is pinned.
 
 - **Hot** (applies to the next message): `models.default.*`, `pipeline.*`,
-  `agent.tools`, `agent.skills`, `agent.skills_dirs`,
+  `agent.tools`, `agent.permissions`, `agent.skills`, `agent.skills_dirs`,
   `agent.tool_result_max_bytes`, all `discord.*` except `token`.
 - **Pinned** (needs a process restart, warns once, keeps the startup value):
   `agent.name`, `agent.mcp_servers`, `memory_store_dsn`,

@@ -34,8 +34,8 @@ _TOOL_LOOP_ORDER = {
 }
 
 # Event names this resolver consumes. Anything else can ride in the same
-# pending batch (``Layer.check_budget`` queues ``token_threshold`` on every
-# pass over the threshold) and must not change how the batch is read.
+# pending batch (``Layer.check_budget`` queues ``token_threshold`` whenever the
+# content changes size over the threshold) and must not change how the batch is read.
 _HANDLED_EVENTS = frozenset({"user_input", "assistant_response", *_TOOL_LOOP_ORDER})
 
 

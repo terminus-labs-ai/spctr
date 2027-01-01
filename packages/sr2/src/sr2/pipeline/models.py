@@ -56,6 +56,9 @@ class TransformationResult:
   ``provenance`` declares per-item causal fields (reason, authority,
   lifecycle, and optionally real ``sources`` entry IDs) parallel to
   ``content`` for transformers that return raw content without entries.
+
+  ``skipped`` marks a firing that found nothing to do. The Layer does not
+  count it against the transformer's ``max_executions``.
   """
 
   transformer_name: str
@@ -67,6 +70,7 @@ class TransformationResult:
   tokens_saved: int = 0
   entries: list[Entry] = field(default_factory=list)
   provenance: list[dict] | None = None
+  skipped: bool = False
 
 
 # ---------------------------------------------------------------------------
