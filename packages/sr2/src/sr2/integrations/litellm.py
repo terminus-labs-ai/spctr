@@ -94,6 +94,33 @@ def _malformed_tool_use(
   )
 
 
+def _first_token_count(*values: object) -> int:
+  """First positive integer among *values*, else 0."""
+  return next((v for v in values if isinstance(v, int) and v > 0), 0)
+
+
+def _token_usage(usage: Any) -> TokenUsage:
+  """Map a litellm usage object to TokenUsage, for complete() and stream().
+
+  LiteLLM reports cache counts as top-level Anthropic fields, in
+  prompt_tokens_details (OpenAI), or mirrored in both, so one source is picked
+  per count and they are never summed. prompt_tokens already includes them.
+  """
+  details = getattr(usage, "prompt_tokens_details", None)
+  return TokenUsage(
+    input_tokens=usage.prompt_tokens,
+    output_tokens=usage.completion_tokens,
+    cache_creation_input_tokens=_first_token_count(
+      getattr(usage, "cache_creation_input_tokens", None),
+      getattr(details, "cache_write_tokens", None),
+    ),
+    cache_read_input_tokens=_first_token_count(
+      getattr(usage, "cache_read_input_tokens", None),
+      getattr(details, "cached_tokens", None),
+    ),
+  )
+
+
 class LiteLLMCallable:
   def __init__(self, model: str, base_url: str | None = None,
                context_limit: int | None = None,
@@ -343,10 +370,7 @@ class LiteLLMCallable:
       id=resp.id,
       content=content,
       stop_reason=stop_reason,
-      usage=TokenUsage(
-        input_tokens=resp.usage.prompt_tokens,
-        output_tokens=resp.usage.completion_tokens,
-      ),
+      usage=_token_usage(resp.usage),
       served_model=served_model,
     )
 
@@ -402,13 +426,7 @@ class LiteLLMCallable:
 
       # Usage
       if getattr(chunk, "usage", None) is not None:
-        yield StreamEvent(
-          type="usage",
-          usage=TokenUsage(
-            input_tokens=chunk.usage.prompt_tokens,
-            output_tokens=chunk.usage.completion_tokens,
-          ),
-        )
+        yield StreamEvent(type="usage", usage=_token_usage(chunk.usage))
 
     # obsidian-1fmv: finish_reason "length" with pending tool calls means the
     # model was cut off — a truncation, not an invalid-arguments case.

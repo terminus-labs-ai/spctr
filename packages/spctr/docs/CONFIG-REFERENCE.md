@@ -188,6 +188,93 @@ Built-in tools to register. Each entry:
 | `repl_queue_help` | `list queued messages (typed while a turn is active)` | No template values. Description shown after `/queue` in `/help`. |
 | `repl_queue_clear_help` | `discard all queued messages` | No template values. Description shown after `/queue clear` in `/help`. |
 
+### `agent.permissions` (PermissionPolicy)
+
+Allow/deny rules checked before every tool call, for every registered tool:
+built-in, MCP, and those spctr adds itself (`load_skill`, `complete_step`,
+`schedule`, interface file tools). Without this block every call runs.
+
+```yaml
+agent:
+  permissions:
+    default: deny
+    allow:
+      - tool: file_read
+      - tool: terminal
+        args: {command: "git status*"}
+    deny:
+      - tool: "*"
+        args: {command: "*rm *"}
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `default` | `allow` or `deny` | `allow` | What happens to a call no rule matches |
+| `deny` | list of rules | `[]` | Refuse a matching call. Always wins over `allow` |
+| `allow` | list of rules | `[]` | Exceptions to `default: deny`. An error with `default: allow`, where they would restrict nothing |
+| `shell_args` | list[str] | `[command]` | Argument names holding shell commands; see below |
+| `denied_message` | str | see `config.example.yaml` | Tool result the model gets for a denied call; `{tool}` is the called name |
+
+A rule has `tool`, a glob over the tool name, and optionally `args`, a mapping
+of argument name to glob. All listed arguments must match; unlisted ones are
+not checked. Globs are case-sensitive and cover the whole value: `*`, `?` and
+`[...]` are special, and `*` also matches `/` and line breaks. Numbers and
+booleans are compared as JSON (`"true"`). In a list or mapping, one matching
+item is enough to deny; every item must match to allow.
+
+**Aliases.** A rule on `terminal` also covers `bash`, and the reverse. A
+separately configured `bash` tool is a different tool and needs its own rule.
+
+**Compound commands.** For arguments in `shell_args`, an `allow` glob does not
+match a command containing `;`, `&`, `|`, `<`, `>`, a line break, a backtick or
+`$(`, even inside quotes: `git status*` does not allow `git status; rm x`. To
+allow one such command, write it verbatim; to allow all, omit `args`. A `deny`
+glob is compared with the whole command and with each part between those
+separators, so `rm *` also denies `git status; rm x`.
+
+**Several config files.** Each file's block is a separate policy and a call has
+to pass all of them. A more specific config (a higher tier, or the file that
+declares `extends:`) can therefore restrict further, but cannot remove a deny,
+turn `default: deny` back into `allow`, or add exceptions to it. Add those
+exceptions in the file that sets `default: deny`. `spctr config show` prints
+the collected policies as a list.
+
+**Denied calls** do not run. The model receives `denied_message` as a tool
+result with `is_error`, and the session log records it in `tool.complete`.
+Denied tools are still offered to the model.
+
+**Errors.** Unknown keys, keys left without a value and wrong types fail
+validation: startup stops, and a live reload keeps the rules in force. A
+misspelled `permissions` key itself is ignored, like any unknown `agent` key,
+and an argument name the tool does not have never matches. Test your rules.
+
+#### What permissions do not cover
+
+This is a guard rail, not a sandbox. Rules compare text; they do not
+understand what a command does. `/bin/rm`, `sudo rm`, `sh -c "rm x"`, or a
+script the agent just wrote all avoid a `rm *` deny, and `git *` allows options
+and aliases that run other programs. Prefer `default: deny` with narrow
+exceptions, and use OS-level isolation where a call must be impossible. An
+agent that can write its own config files can also change its rules.
+
+These do not go through the check:
+
+- `command` payloads of [schedules](#schedules-agentschedules) when they fire.
+  Creating one is a `schedule` tool call with a `command` argument, so
+  `tool: "*"` rules cover it and `tool: terminal` rules do not. Existing
+  schedule files are not checked.
+- `agent` payloads of schedules run in a new process, under the permissions of
+  the target agent's own config.
+- The `verify` command of a plan task, run by `complete_step`. Only the
+  `complete_step` call itself is checked.
+- [Hooks](#hooks), MCP server processes, chat slash commands, and what pipeline
+  resolvers read (skills, memory, plan and Markdown files).
+
+**Handoff.** The caller's rules apply to the `handoff` call (for example
+`args: {agent: "reviewer"}`) and not to what the target does. The target loads
+its own config with `SR2_HOME` set to `agents_root`, so it can hold permissions
+the caller lacks. Deny `handoff`, or set permissions in the target's config.
+
 ### `agent.mcp_servers` (list[McpServerConfig])
 
 External MCP (Model Context Protocol) servers to connect at startup. Tools from these servers are registered alongside built-in tools.
@@ -207,6 +294,9 @@ External MCP (Model Context Protocol) servers to connect at startup. Tools from 
       type: stdio
       command: ["beads-mcp"]
       args: ["serve"]
+      tool_prefix: beads_
+      include_tools: ["list", "show", "create*"]
+      exclude_tools: ["*_batch"]
 ```
 
 - **`name`** (str, required): Display name for this server.
@@ -215,6 +305,13 @@ External MCP (Model Context Protocol) servers to connect at startup. Tools from 
 - **`args`** (list[str], optional): Additional arguments for the command.
 - **`env`** (dict[str, str], optional): Environment variables for the subprocess.
 - **`url`** (str, required for http): Server URL.
+- **`include_tools`** (list[str], default: `[]`): Offer only the tools whose name matches one of these globs. Empty offers every tool. A pattern that matches no tool on the server logs a warning at startup.
+- **`exclude_tools`** (list[str], default: `[]`): Drop the tools whose name matches one of these globs. Exclude wins over include.
+- **`tool_prefix`** (str, default: `""`): Text prepended to each tool name the model sees, with no separator added. The server is still called with the original name. Use only characters your model provider accepts in tool names.
+
+Both filters are case-sensitive and match the server's original tool names, never the prefixed ones.
+
+When an MCP tool's final name is already registered, by a built-in tool or by an earlier server, the MCP tool replaces it and a warning is logged. Set `tool_prefix` to keep both.
 
 ### `agent.skills` (list[SkillConfig])
 
@@ -573,6 +670,8 @@ spctr merges up to five configuration tiers. Later tiers override earlier ones:
 | 3 | `<cwd>/.spctr.yaml` | Project overrides |
 | 4 | Positional file (`spctr my-config.yaml`, or `--agent <name>` → `$SR2_HOME/agents/<name>.yaml`) | Active run config |
 | 5 | `$SR2_HOME/agents/<name>.local.yaml` | Host-local overrides for one agent |
+
+`agent.permissions` is the exception: the blocks of all tiers apply together, so a later tier can only add restrictions. See [`agent.permissions`](#agentpermissions-permissionpolicy).
 
 Missing tier files are silently skipped. The positional file (tier 4) must exist.
 
@@ -1248,6 +1347,7 @@ not just the agent file.
 | `models.default.stream_retries`, `models.default.stream_retry_backoff_seconds` | New retry settings apply to the next streamed call |
 | `pipeline.*` | Each conversation rebuilds its SR2 on its next turn |
 | `agent.tools` | Tools added, removed, or reconfigured |
+| `agent.permissions` | New rules for every open session. A reply in progress uses them from its next tool call |
 | `agent.skills`, `agent.skills_dirs` | Skill registry rebuilt. Also rebuilt when the skill *files* inside `agent.skills_dirs` change on disk — adding, editing, or removing a skill needs no config edit at all; it is picked up on the next message (spc-110). |
 | `agent.tool_result_max_bytes` | New truncation limit |
 | `agent.tool_limit_notice` | New notice text when the tool loop reaches its iteration limit |
