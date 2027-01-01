@@ -5,6 +5,12 @@ spctr agent turn (tool use included); the response body carries the agent's
 final message in OpenAI response shape. Companion markup is stripped before
 the response leaves (dec-1378); the ``X-Session-Id`` header selects the
 conversation (FR-2); auth is a static bearer token (dec-1374).
+
+Turns run under the per-session :class:`SessionHub` (spctr-192): the turn is
+a hub-owned task, so a requester disconnect never cancels it (FR-4), every
+subscriber of the session sees the turn's events (FR-1/FR-3), a second send
+to a session with a turn in flight gets a 409 (FR-6), and
+``POST /v1/sessions/{key}/interrupt`` is the only server-side cancel (FR-5).
 """
 from __future__ import annotations
 
@@ -13,15 +19,14 @@ import json
 import logging
 import time
 import uuid
-from contextlib import aclosing
 from typing import Any
 
 from aiohttp import web
 
-from spctr.events import AgentTextDelta
 from spctr.interface.agent_adapter import TurnRunner
 from spctr.interface.auth import is_authorized
 from spctr.interface.config import ServeConfig
+from spctr.interface.hub import SessionHub
 from spctr.interface.markup import StreamingMarkupStripper, extract_companion_markup
 from spctr.interface.sessions import SessionFactory, SessionMap
 
@@ -45,6 +50,7 @@ _SESSION_HEADER = "X-Session-Id"
 _CONFIG_KEY: web.AppKey[ServeConfig] = web.AppKey("config", ServeConfig)
 _SESSIONS_KEY: web.AppKey[SessionMap] = web.AppKey("sessions", SessionMap)
 _RUNNER_KEY: web.AppKey[TurnRunner] = web.AppKey("runner", TurnRunner)
+_HUB_KEY: web.AppKey[SessionHub] = web.AppKey("hub", SessionHub)
 
 
 def create_app(
@@ -64,7 +70,9 @@ def create_app(
     app[_CONFIG_KEY] = config
     app[_SESSIONS_KEY] = SessionMap(session_factory)
     app[_RUNNER_KEY] = runner
+    app[_HUB_KEY] = SessionHub()
     app.router.add_post("/v1/chat/completions", handle_chat_completions)
+    app.router.add_post("/v1/sessions/{key}/interrupt", handle_interrupt)
     return app
 
 
@@ -122,28 +130,37 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
     model = body.get("model") or config.model_name
     sessions: SessionMap = request.app[_SESSIONS_KEY]
     runner: TurnRunner = request.app[_RUNNER_KEY]
+    hub: SessionHub = request.app[_HUB_KEY]
+
+    # FR-6 single-flight: a second send to this session is rejected; the
+    # running turn and its subscribers are untouched. The guard is per
+    # session key and clears with the turn.
+    if hub.in_flight(session_key):
+        return web.json_response(
+            _error_body(
+                f"{config.turn_in_flight_error} (session: {session_key})",
+                _ERROR_REQUEST,
+            ),
+            status=409,
+        )
+
+    session = sessions.get_or_create(frame_id)
     if body.get("stream"):
         return await _streamed_completion(
-            request,
-            config,
-            runner,
-            sessions.get_or_create(frame_id),
-            user_text,
-            model,
+            request, config, hub, session_key, session, runner, user_text, model
         )
-    try:
-        final_text = await runner.run_turn(
-            sessions.get_or_create(frame_id), user_text
-        )
-    except Exception:
+
+    # The turn runs under the hub; the response waits on its completion.
+    state = await hub.start_turn(session_key, session, runner, user_text)
+    await state.done
+    if state.error is not None:
         # No exception detail leaves the server: the response carries only
         # the configured message; the traceback goes to the server log.
-        logger.exception("agent turn failed for session %r", session_key)
         return web.json_response(
             _error_body(config.turn_error, _ERROR_SERVER), status=500
         )
 
-    clean_text, tags = extract_companion_markup(final_text)
+    clean_text, tags = extract_companion_markup(state.final_text)
     return web.json_response(
         {
             "id": f"chatcmpl-{uuid.uuid4().hex}",
@@ -164,6 +181,27 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
     )
 
 
+async def handle_interrupt(request: web.Request) -> web.Response:
+    """FR-5: cancel the in-flight turn of one session, from any client."""
+    config: ServeConfig = request.app[_CONFIG_KEY]
+    if not is_authorized(config, request.headers):
+        return web.json_response(
+            _error_body(config.unauthorized_error, _ERROR_AUTH),
+            status=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    session_key = request.match_info["key"]
+    hub: SessionHub = request.app[_HUB_KEY]
+    interrupted = await hub.interrupt(session_key)
+    if not interrupted:
+        return web.json_response(
+            _error_body(config.no_turn_in_flight_error, _ERROR_REQUEST),
+            status=409,
+        )
+    logger.info("interrupt requested for session %r", session_key)
+    return web.json_response({"interrupted": True})
+
+
 def _sse(payload: dict[str, Any]) -> bytes:
     """One SSE data frame."""
     return f"data: {json.dumps(payload)}\n\n".encode()
@@ -172,8 +210,10 @@ def _sse(payload: dict[str, Any]) -> bytes:
 async def _streamed_completion(
     request: web.Request,
     config: ServeConfig,
-    runner: TurnRunner,
+    hub: SessionHub,
+    session_key: str,
     session: Any,
+    runner: TurnRunner,
     user_text: str,
     model: str,
 ) -> web.StreamResponse:
@@ -183,9 +223,8 @@ async def _streamed_completion(
     and terminates with ``data: [DONE]``. Companion markup is stripped on
     the way out, even when a tag straddles delta boundaries.
 
-    A client disconnect cancels this handler task (the serve runner sets
-    ``handler_cancellation``), which closes the turn generator inside the
-    ``aclosing`` block: the run is cancelled server-side, not orphaned.
+    The turn itself is a hub-owned task (FR-4): a client disconnect can
+    close this response writer without cancelling the run server-side.
     """
     response = web.StreamResponse(status=200)
     response.content_type = _CONTENT_TYPE_SSE
@@ -207,36 +246,48 @@ async def _streamed_completion(
             }
         )
 
+    # Subscribe to the hub before starting the turn so no event is missed.
+    # The 409 guard guarantees the session was idle, so the replay buffer
+    # is empty and the subscription yields only this turn's live events.
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    hub._subscribers.setdefault(session_key, []).append(queue)  # noqa: SLF001
+    state = await hub.start_turn(session_key, session, runner, user_text)
+
     try:
         # OpenAI shape: the first chunk names the role.
         await response.write(_chunk({"role": _ROLE_ASSISTANT, "content": ""}))
-        async with aclosing(runner.stream_turn(session, user_text)) as events:
-            async for event in events:
-                if isinstance(event, AgentTextDelta):
-                    text = stripper.feed(event.text)
-                    if text:
-                        await response.write(_chunk({"content": text}))
+        while True:
+            event = await queue.get()
+            etype = event.get("type")
+            if etype == "text_delta":
+                text = stripper.feed(event.get("text", ""))
+                if text:
+                    await response.write(_chunk({"content": text}))
+            elif etype == "turn_end":
+                break
+            elif etype == "error":
+                await response.write(
+                    _sse(
+                        {
+                            "error": {
+                                "message": config.turn_error,
+                                "type": _ERROR_SERVER,
+                            }
+                        }
+                    )
+                )
         tail = stripper.flush()
         if tail:
             await response.write(_chunk({"content": tail}))
         await response.write(_chunk({}, _FINISH_STOP))
         await response.write(_SSE_DONE)
         await response.write_eof()
-    except asyncio.CancelledError:
-        # Client disconnect: nothing is written back; the aclosing block
-        # has closed the turn generator, cancelling the run server-side.
-        raise
-    except ConnectionError:
-        # The peer went away mid-stream and a write failed — nothing to
-        # send; the turn generator is closed as above.
-        logger.info("client disconnected mid-stream")
-    except Exception:
-        # No exception detail leaves the server: the stream carries only
-        # the configured message; the traceback goes to the server log.
-        logger.exception("agent turn failed during streaming")
-        await response.write(
-            _sse({"error": {"message": config.turn_error, "type": _ERROR_SERVER}})
-        )
-        await response.write(_SSE_DONE)
-        await response.write_eof()
+    except (asyncio.CancelledError, ConnectionError):
+        # Client disconnect: the response writer stops, but the hub-owned
+        # turn keeps running server-side (FR-4).
+        logger.info("client disconnected mid-stream; turn continues")
+    finally:
+        subscribers = hub._subscribers.get(session_key)  # noqa: SLF001
+        if subscribers is not None and queue in subscribers:
+            subscribers.remove(queue)
     return response
