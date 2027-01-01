@@ -35,6 +35,10 @@ class TerminalTool:
                 "type": "string",
                 "description": "The shell command to execute.",
             },
+            "timeout": {
+                "type": "number",
+                "description": "Optional per-call execution time limit in seconds.",
+            },
         },
         "required": ["command"],
     }
@@ -57,7 +61,10 @@ class TerminalTool:
         else:
             self.workspace_root = None
 
-    async def __call__(self, command: str) -> str:
+    async def __call__(
+        self, command: str, timeout: float | None = None
+    ) -> str:
+        effective_timeout = self.timeout if timeout is None else timeout
         kwargs: dict = {}
         if self.workspace_root is not None:
             kwargs["cwd"] = self.workspace_root
@@ -103,7 +110,7 @@ class TerminalTool:
             _pump(proc.stderr, stderr_buf),
         )
         try:
-            await asyncio.wait_for(pumps, timeout=self.timeout)
+            await asyncio.wait_for(pumps, timeout=effective_timeout)
             await proc.wait()
         except asyncio.CancelledError:
             # A cancel from outside (dispatch turn timeout, REPL Ctrl-C)
@@ -134,7 +141,7 @@ class TerminalTool:
                 stdout_buf.decode(errors="replace")
                 + stderr_buf.decode(errors="replace")
             )
-            msg = f"Command timed out after {self.timeout}s: {command}"
+            msg = f"Command timed out after {effective_timeout}s: {command}"
             if partial:
                 msg += f"\n\nPartial output before timeout:\n{partial}"
             raise TimeoutError(msg)
