@@ -73,6 +73,7 @@ def create_app(
     app[_HUB_KEY] = SessionHub()
     app.router.add_post("/v1/chat/completions", handle_chat_completions)
     app.router.add_post("/v1/sessions/{key}/interrupt", handle_interrupt)
+    app.router.add_get("/v1/sessions/{key}/stream", handle_attach_stream)
     return app
 
 
@@ -290,4 +291,91 @@ async def _streamed_completion(
         subscribers = hub._subscribers.get(session_key)  # noqa: SLF001
         if subscribers is not None and queue in subscribers:
             subscribers.remove(queue)
+    return response
+
+
+def _parse_last_event_id(value: str | None) -> int | None:
+    """The SSE ``Last-Event-ID`` header as an int seq, or None.
+
+    A missing or unparseable header means a fresh attach (replay from the
+    start); it never blocks the stream.
+    """
+    if value is None:
+        return None
+    try:
+        return int(value.strip())
+    except ValueError:
+        return None
+
+
+def _sse_frame(event: dict[str, Any]) -> bytes:
+    """One attach-stream SSE frame: ``id: <seq>`` plus the JSON data."""
+    return (
+        f"id: {event['seq']}\n"
+        f"data: {json.dumps(event)}\n\n"
+    ).encode()
+
+
+async def handle_attach_stream(request: web.Request) -> web.StreamResponse:
+    """FR-2: the attach stream — replay, then live, per-session seq order.
+
+    ``GET /v1/sessions/{key}/stream`` (SSE, bearer auth). The first frame
+    is a ``history`` event carrying the session's prior turns as
+    ``{role, text}`` pairs from the SR2 store (sent once at attach, and
+    omitted on a resume). The in-flight turn's buffered events follow,
+    then live events, all in per-session monotonic ``seq`` order. Each
+    frame carries ``id: <seq>`` and ``data: {\"seq\": N, \"type\": T, ...}``.
+    ``Last-Event-ID`` resumes at the next seq with no duplicates.
+    """
+    config: ServeConfig = request.app[_CONFIG_KEY]
+    if not is_authorized(config, request.headers):
+        return web.json_response(
+            _error_body(config.unauthorized_error, _ERROR_AUTH),
+            status=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    session_key = request.match_info["key"]
+    hub: SessionHub = request.app[_HUB_KEY]
+    sessions: SessionMap = request.app[_SESSIONS_KEY]
+    last_event_id = _parse_last_event_id(request.headers.get("Last-Event-ID"))
+
+    # History read through the session map (SR2 owns the conversation;
+    # spctr keeps no own record — dec-1395). A fresh attach (no
+    # Last-Event-ID) always gets the history frame. A resume gets it only
+    # when the Last-Event-ID is older than the current turn's buffer —
+    # the client is missing the turn's start and needs the prior turns
+    # for context (AC2-r3). Otherwise the resume is purely seq-based.
+    frame_id = f"{config.frame_prefix}-{session_key}"
+    send_history = last_event_id is None
+    if last_event_id is not None:
+        seq_range = hub.buffered_seq_range(session_key)
+        if seq_range is not None and last_event_id < seq_range[0]:
+            send_history = True
+    history = sessions.history(frame_id) if send_history else []
+
+    response = web.StreamResponse(status=200)
+    response.content_type = _CONTENT_TYPE_SSE
+    response.headers["Cache-Control"] = "no-cache"
+    await response.prepare(request)
+
+    try:
+        # History frame: a synthetic attach marker (seq 0), sent only when
+        # the client has no resumable position. It carries the prior turns
+        # from the SR2 store; it does not consume a hub seq.
+        if history:
+            await response.write(
+                _sse_frame({"seq": 0, "type": "history", "messages": history})
+            )
+        # Subscribe with include_completed=False: completed turns are in
+        # the history frame, the hub replays only the in-flight buffer.
+        subscription = hub.subscribe(
+            session_key,
+            last_event_id=last_event_id,
+            include_completed=False,
+        )
+        async for event in subscription:
+            await response.write(_sse_frame(event))
+    except (asyncio.CancelledError, ConnectionError):
+        # Client disconnect: the hub-owned turn keeps running (FR-4).
+        logger.info("attach stream client disconnected for session %r", session_key)
     return response
