@@ -76,13 +76,18 @@ class HubSession:
 
 
 class ExplodingSession:
-    def __init__(self) -> None:
+    def __init__(self, failures: int = 1) -> None:
         self.calls = 0
+        self.failures = failures
 
     async def stream_message(self, text: str, images: list[Any] | None = None):
         self.calls += 1
-        yield AgentTextDelta(text="before failure")
-        raise RuntimeError(_FAILURE_MARKER)
+        if self.calls <= self.failures:
+            yield AgentTextDelta(text="before failure")
+            raise RuntimeError(_FAILURE_MARKER)
+        # A later send succeeds: the agent recovered and produced final text.
+        yield AgentTextDelta(text="recovered reply")
+        yield AgentDone(tool_calls_executed=0)
 
 
 class SyncSession:
@@ -213,12 +218,15 @@ async def test_failed_turn_after_disconnect_has_no_orphan_and_next_send_works(
         assert _FAILURE_MARKER not in str(replay)
         assert _FAILURE_MARKER in caplog.text
 
-        # The exploding fake fails every turn, but the guard has cleared and
-        # the next request reaches the runner rather than returning a 409.
+        # The first turn failed server-side, but the next send now SUCCEEDS:
+        # the guard cleared and the runner produced a final answer (AC3-r3).
         followup = await client.post(
             _CHAT_URL, json=_body("again"), headers=_AUTH
         )
-        assert followup.status == 500
+        assert followup.status == 200
+        assert (await followup.json())["choices"][0]["message"]["content"] == (
+            "recovered reply"
+        )
         assert session.calls == 2
         assert _FAILURE_MARKER not in await followup.text()
 
@@ -336,6 +344,40 @@ async def test_interrupt_racing_completion_never_reports_both_outcomes():
                 assert ends[0]["status"] == "interrupted"
             else:
                 assert ends[0]["status"] == "completed"
+
+
+async def test_interrupt_immediately_after_start_turn_still_publishes_turn_end():
+    """AC4 pre-start window: interrupt before _run_turn's first step.
+
+    ``start_turn`` creates the task but does not yield to the loop, so an
+    immediate ``interrupt`` cancels it before its coroutine ever enters.
+    A subscriber must still receive exactly one terminal turn_end.
+    """
+    session = HubSession()
+    session.release.clear()
+    hub = SessionHub()
+    runner = RuntimeTurnRunner()
+    events_task = asyncio.create_task(_events(hub, "direct"))
+    await hub.start_turn("direct", session, runner, "hello")
+    # No await between start and interrupt: the pre-start cancellation window.
+    assert await hub.interrupt("direct") is True
+    assert not hub.in_flight("direct")
+    events = await asyncio.wait_for(events_task, timeout=2)
+    ends = [event for event in events if event["type"] == "turn_end"]
+    assert len(ends) == 1
+    assert ends[0]["status"] == "interrupted"
+    assert [event["type"] for event in events] == [
+        "user_message",
+        "turn_start",
+        "turn_end",
+    ]
+    # The next send succeeds after the pre-start interrupt.
+    session.release.set()
+    await hub.start_turn("direct", session, runner, "next")
+    events = await asyncio.wait_for(_events(hub, "direct"), timeout=2)
+    assert events[-1]["type"] == "turn_end"
+    assert events[-1]["status"] == "completed"
+    await hub.aclose()
 
 
 # ---------------------------------------------------------------------------

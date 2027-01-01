@@ -33,6 +33,11 @@ class _SessionState:
     task: asyncio.Task[None] | None = None
     seq: int = 0
     interrupt_requested: bool = False
+    turn_end_published: bool = False
+    text_parts: list[str] = field(default_factory=list)
+    all_parts: list[str] = field(default_factory=list)
+    final_text: str = ""
+    status: str = "completed"
 
 
 class SessionHub:
@@ -94,10 +99,21 @@ class SessionHub:
             raise TurnBusyError(session_key)
         state.buffer = []
         state.interrupt_requested = False
+        state.turn_end_published = False
+        state.text_parts = []
+        state.all_parts = []
+        state.final_text = ""
+        state.status = "completed"
         self._publish(state, session_key, {"type": "user_message", "text": user_text})
         self._publish(state, session_key, {"type": "turn_start"})
         state.task = asyncio.create_task(
             self._run_turn(state, session_key, session, runner, user_text)
+        )
+        # A done callback runs even when the task was cancelled before its
+        # first step, so the terminal turn_end is always published exactly
+        # once and subscribers are always woken (AC4-r1/r3/r4).
+        state.task.add_done_callback(
+            lambda task: self._publish_turn_end(state, session_key, task)
         )
 
     def _publish(
@@ -109,6 +125,38 @@ class SessionHub:
         for queue in tuple(state.subscribers):
             queue.put_nowait(envelope)
 
+    def _publish_turn_end(
+        self, state: _SessionState, session_key: str, task: asyncio.Task[None]
+    ) -> None:
+        """Publish exactly one terminal turn_end, even for pre-start cancellation.
+
+        Runs as the task's done callback.  If the task was cancelled before
+        ``_run_turn`` ever executed, its finally block never ran, so the
+        terminal publication must live here; the flag suppresses duplicates
+        when the coroutine did publish one itself.
+        """
+        if state.turn_end_published:
+            # Retrieve the exception so it is never left un-retrieved.
+            if task.done() and not task.cancelled():
+                task.exception()
+            return
+        state.turn_end_published = True
+        if task.cancelled():
+            state.status = "interrupted"
+        elif task.done() and task.exception() is not None:
+            state.status = "error"
+        final_text = state.final_text or "".join(state.text_parts) or "".join(
+            state.all_parts
+        )
+        self._publish(
+            state, session_key,
+            {
+                "type": "turn_end",
+                "text": final_text,
+                "status": state.status,
+            },
+        )
+
     async def _run_turn(
         self,
         state: _SessionState,
@@ -117,16 +165,13 @@ class SessionHub:
         runner: TurnRunner,
         user_text: str,
     ) -> None:
-        text_parts: list[str] = []
-        all_parts: list[str] = []
-        status = "completed"
         try:
             stream = runner.stream_turn(session, user_text)
             try:
                 async for event in stream:
                     if isinstance(event, AgentTextDelta):
-                        text_parts.append(event.text)
-                        all_parts.append(event.text)
+                        state.text_parts.append(event.text)
+                        state.all_parts.append(event.text)
                         self._publish(
                             state, session_key,
                             {"type": "text_delta", "text": event.text},
@@ -145,7 +190,7 @@ class SessionHub:
                             },
                         )
                     elif isinstance(event, AgentToolResult):
-                        text_parts.clear()
+                        state.text_parts.clear()
                         self._publish(
                             state, session_key,
                             {
@@ -166,19 +211,16 @@ class SessionHub:
                 if close is not None:
                     await close()
         except asyncio.CancelledError:
-            status = "interrupted"
+            state.status = "interrupted"
             logger.info("agent turn interrupted for session %r", session_key)
+            raise
         except Exception:
             # Only the configured endpoint error may reach a client.  The
             # traceback stays in this server-side log.
             logger.exception("agent turn failed for session %r", session_key)
-            status = "error"
-        finally:
-            final_text = "".join(text_parts) or "".join(all_parts)
-            self._publish(
-                state, session_key,
-                {"type": "turn_end", "text": final_text, "status": status},
-            )
+            state.status = "error"
+        state.final_text = "".join(state.text_parts) or "".join(state.all_parts)
+        self._publish_turn_end(state, session_key, asyncio.current_task())
 
     async def interrupt(self, session_key: str) -> bool:
         """Cancel one in-flight turn; concurrent callers get exactly one True."""
