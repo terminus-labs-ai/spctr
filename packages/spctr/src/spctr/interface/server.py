@@ -19,6 +19,7 @@ import json
 import logging
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 from aiohttp import web
@@ -31,6 +32,11 @@ from spctr.interface.markup import StreamingMarkupStripper, extract_companion_ma
 from spctr.interface.sessions import SessionFactory, SessionMap
 
 logger = logging.getLogger("spctr.interface.server")
+
+# FR-7: the phone PWA is a static, installable app served by spctr itself.
+# The shell is unauthenticated (the token never appears in a URL; the shell
+# is useless without it) and every asset resolves under /app/.
+_STATIC_DIR = Path(__file__).with_name("static")
 
 # OpenAI chat-completions protocol vocabulary — response shape, not prose.
 _OBJECT_CHAT_COMPLETIONS = "chat.completions"
@@ -74,7 +80,16 @@ def create_app(
     app.router.add_post("/v1/chat/completions", handle_chat_completions)
     app.router.add_post("/v1/sessions/{key}/interrupt", handle_interrupt)
     app.router.add_get("/v1/sessions/{key}/stream", handle_attach_stream)
+    # FR-7: unauthenticated static shell at /app/ (the directory URL
+    # serves index.html; unknown asset paths fall through to a 404).
+    app.router.add_get("/app/", handle_static_index)
+    app.router.add_static("/app/", _STATIC_DIR)
     return app
+
+
+async def handle_static_index(request: web.Request) -> web.FileResponse:
+    """FR-7: the PWA shell, served unauthenticated at /app/."""
+    return web.FileResponse(_STATIC_DIR / "index.html")
 
 
 def _error_body(message: str, error_type: str) -> dict[str, Any]:

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1c1c1e">
+  <title>spctr remote</title>
+  <link rel="manifest" href="/app/manifest.webmanifest">
+  <link rel="stylesheet" href="/app/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1>spctr remote</h1>
+    <span id="connection" class="status">offline</span>
+  </header>
+
+  <section id="settings" class="settings" hidden>
+    <h2>Connection settings</h2>
+    <label for="token">API token</label>
+    <input id="token" type="password" autocomplete="off" placeholder="Bearer token">
+    <label for="session-key">Session key</label>
+    <input id="session-key" type="text" autocomplete="off" placeholder="default">
+    <button id="save-settings" type="button">Save &amp; connect</button>
+    <p id="settings-error" class="error" hidden></p>
+  </section>
+
+  <main>
+    <section id="stream-view" class="stream" aria-live="polite"></section>
+  </main>
+
+  <footer class="composer">
+    <button id="interrupt" type="button" class="interrupt" disabled>Stop</button>
+    <form id="chat-form">
+      <input id="chat-input" type="text" placeholder="Message" autocomplete="off">
+      <button id="send" type="submit">Send</button>
+    </form>
+  </footer>
+
+  <script src="/app/app.js" defer></script>
+</body>
+</html>

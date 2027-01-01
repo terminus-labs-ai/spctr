@@ -1,0 +1,11 @@
+{
+  "name": "spctr remote",
+  "short_name": "spctr",
+  "description": "Watch and steer a spctr session from your phone.",
+  "start_url": "/app/",
+  "scope": "/app/",
+  "display": "standalone",
+  "background_color": "#1c1c1e",
+  "theme_color": "#1c1c1e",
+  "icons": []
+}
