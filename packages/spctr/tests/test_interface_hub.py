@@ -483,6 +483,38 @@ async def test_hub_start_turn_rejects_busy_and_supports_direct_subscribers():
         await hub.aclose()
 
 
+async def test_reentrant_next_send_on_turn_end_keeps_replacement_final_text():
+    """A done callback from the old turn cannot terminate its replacement."""
+    session = SyncSession()
+    hub = SessionHub()
+    runner = RuntimeTurnRunner()
+    first_events: list[dict[str, Any]] = []
+
+    async def reentrant_subscriber() -> None:
+        async for event in hub.subscribe("direct"):
+            first_events.append(event)
+            if event["type"] == "turn_end":
+                await hub.start_turn("direct", session, runner, "next")
+                return
+
+    subscriber = asyncio.create_task(reentrant_subscriber())
+    await asyncio.sleep(0)  # Register before the first turn starts.
+    await hub.start_turn("direct", session, runner, "first")
+    await asyncio.wait_for(subscriber, timeout=2)
+
+    replay = await asyncio.wait_for(_events(hub, "direct"), timeout=2)
+    assert [event["type"] for event in replay] == [
+        "user_message",
+        "turn_start",
+        "text_delta",
+        "turn_end",
+    ]
+    assert replay[-1]["text"] == "reply to next"
+    assert len([event for event in replay if event["type"] == "turn_end"]) == 1
+    assert first_events[-1]["text"] == "reply to first"
+    await hub.aclose()
+
+
 async def test_sync_only_runner_seam_still_produces_final_text():
     session = SyncSession()
     async with TestClient(TestServer(_app(session))) as client:
