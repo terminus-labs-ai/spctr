@@ -13,6 +13,7 @@ import sys
 import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from fnmatch import fnmatchcase
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -23,10 +24,11 @@ if TYPE_CHECKING:
 
 from sr2.memory import InMemoryMemoryStore, PostgresMemoryStore
 from sr2.pipeline.token_counting import CharacterTokenCounter
-from spctr.config import SpctrConfig
+from spctr.config import McpServerConfig, SpctrConfig
 from spctr.hooks import run_hooks
 from spctr.live_llm import LiveLLM
 from spctr.mcp.client import MCPClient, MCPConnectionError
+from spctr.mcp.tool_bridge import MCPToolBridge
 from spctr.path_resolution import ConfigPathError
 from spctr.run_log import SessionLogManager
 from spctr.session import Session
@@ -154,6 +156,8 @@ class Runtime:
         self._seed_skills_fs_signature(config)
 
         # MCP clients — one per mcp_servers entry; connected lazily via initialize()
+        # Parallel to _mcp_clients: filters and prefix are per server.
+        self._mcp_server_configs = list(config.agent.mcp_servers)
         self._mcp_clients: list[MCPClient] = []
         for mcp_cfg in config.agent.mcp_servers:
             if mcp_cfg.type == "stdio":
@@ -1063,18 +1067,50 @@ class Runtime:
                 self._provenance_store_path,
             )
 
-        for client in self._mcp_clients:
+        for client, mcp_cfg in zip(self._mcp_clients, self._mcp_server_configs):
             try:
                 bridges = await client.connect()
-                for bridge in bridges:
-                    self.registry.register(
-                        name=bridge.name,
-                        description=bridge.description,
-                        input_schema=bridge.input_schema,
-                        fn=bridge,
-                    )
+                self._register_mcp_tools(mcp_cfg, bridges)
             except MCPConnectionError as exc:
                 logger.warning("MCP server failed to connect: %s", exc)
+
+    def _register_mcp_tools(
+        self, mcp_cfg: McpServerConfig, bridges: list[MCPToolBridge]
+    ) -> None:
+        """Register one server's tools, applying its filters and prefix.
+
+        The bridge keeps the original name, so calls reach the server
+        unprefixed. A tool whose offered name is taken replaces the earlier one.
+        """
+        for pattern in mcp_cfg.include_tools:
+            if not any(fnmatchcase(bridge.name, pattern) for bridge in bridges):
+                logger.warning(
+                    "MCP server '%s': include_tools pattern '%s' matches no tool",
+                    mcp_cfg.name,
+                    pattern,
+                )
+
+        for bridge in bridges:
+            if mcp_cfg.include_tools and not any(
+                fnmatchcase(bridge.name, p) for p in mcp_cfg.include_tools
+            ):
+                continue
+            if any(fnmatchcase(bridge.name, p) for p in mcp_cfg.exclude_tools):
+                continue
+            name = mcp_cfg.tool_prefix + bridge.name
+            if name in self.registry:
+                logger.warning(
+                    "MCP server '%s': tool '%s' replaces a tool already "
+                    "registered under that name",
+                    mcp_cfg.name,
+                    name,
+                )
+            self.registry.register(
+                name=name,
+                description=bridge.description,
+                input_schema=bridge.input_schema,
+                fn=bridge,
+            )
 
     def new_session(
         self,

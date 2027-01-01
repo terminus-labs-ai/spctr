@@ -111,6 +111,13 @@ class McpServerConfig(BaseModel):
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
     url: str = ""
+    # Case-sensitive globs matched against the server's own tool names.
+    # An empty include list offers every tool; exclude wins over include.
+    include_tools: list[str] = Field(default_factory=list)
+    exclude_tools: list[str] = Field(default_factory=list)
+    # Prepended to the name the model sees; the server is still called with
+    # the original name.
+    tool_prefix: str = ""
 
 
 class SkillConfig(BaseModel):

@@ -207,6 +207,9 @@ External MCP (Model Context Protocol) servers to connect at startup. Tools from 
       type: stdio
       command: ["beads-mcp"]
       args: ["serve"]
+      tool_prefix: beads_
+      include_tools: ["list", "show", "create*"]
+      exclude_tools: ["*_batch"]
 ```
 
 - **`name`** (str, required): Display name for this server.
@@ -215,6 +218,13 @@ External MCP (Model Context Protocol) servers to connect at startup. Tools from 
 - **`args`** (list[str], optional): Additional arguments for the command.
 - **`env`** (dict[str, str], optional): Environment variables for the subprocess.
 - **`url`** (str, required for http): Server URL.
+- **`include_tools`** (list[str], default: `[]`): Offer only the tools whose name matches one of these globs. Empty offers every tool. A pattern that matches no tool on the server logs a warning at startup.
+- **`exclude_tools`** (list[str], default: `[]`): Drop the tools whose name matches one of these globs. Exclude wins over include.
+- **`tool_prefix`** (str, default: `""`): Text prepended to each tool name the model sees, with no separator added. The server is still called with the original name. Use only characters your model provider accepts in tool names.
+
+Both filters are case-sensitive and match the server's original tool names, never the prefixed ones.
+
+When an MCP tool's final name is already registered, by a built-in tool or by an earlier server, the MCP tool replaces it and a warning is logged. Set `tool_prefix` to keep both.
 
 ### `agent.skills` (list[SkillConfig])
 
