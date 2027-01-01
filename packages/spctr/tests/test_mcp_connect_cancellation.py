@@ -457,3 +457,67 @@ async def test_runtime_initialize_escapes_unexpected_cancellation() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         await runtime.initialize()
+
+
+# ---------------------------------------------------------------------------
+# spc-5 salvage — a generic Exception mid-connect closes half-open contexts
+# ---------------------------------------------------------------------------
+
+
+async def test_connect_generic_exception_closes_half_open_contexts() -> None:
+    """A generic Exception (the httpx.ReadError boot-race shape) raised after
+    the transport was entered must close the entered contexts before raising
+    MCPConnectionError — the same cleanup the spurious-cancellation path
+    does — so neither a retry loop nor the tolerate-and-warn path strands
+    them (spc-5)."""
+    transport_ctx = _RecordingCtx(value=_read_write_get_session_id())
+    session_ctx = _RecordingCtx(enter_exc=RuntimeError("boom"))
+
+    p_transport, p_session = _patch_boundaries(transport_ctx, session_ctx)
+    with p_transport, p_session:
+        client = _make_client()
+        with pytest.raises(MCPConnectionError):
+            await client.connect()
+
+    assert transport_ctx.entered == 1
+    assert transport_ctx.exited == 1, (
+        "the transport entered before the failure must be exited; "
+        "half-open transports strand threads"
+    )
+
+
+async def test_connect_never_exits_a_context_that_never_entered() -> None:
+    """If the transport __aenter__ itself fails, the client must not track it:
+    close() would otherwise __aexit__ a context whose __aenter__ never ran
+    (spc-5). Hence the ctx attributes are assigned only after a successful
+    enter."""
+    transport_ctx = _RecordingCtx(enter_exc=OSError("connection refused"))
+    session_ctx = _RecordingCtx(value=_make_mock_session())
+
+    p_transport, p_session = _patch_boundaries(transport_ctx, session_ctx)
+    with p_transport, p_session:
+        client = _make_client()
+        with pytest.raises(MCPConnectionError):
+            await client.connect()
+
+    assert transport_ctx.exited == 0
+    assert session_ctx.exited == 0
+
+
+async def test_failed_connect_close_errors_do_not_mask_the_cause() -> None:
+    """Teardown blowing up during a failed connect must not replace the
+    MCPConnectionError (or its cause) — the operator sees the connect error,
+    the teardown noise is demoted to a debug log (spc-5)."""
+    transport_ctx = _RecordingCtx(
+        value=_read_write_get_session_id(), exit_exc=RuntimeError("teardown boom")
+    )
+    session_ctx = _RecordingCtx(enter_exc=RuntimeError("boom"))
+
+    p_transport, p_session = _patch_boundaries(transport_ctx, session_ctx)
+    with p_transport, p_session:
+        client = _make_client()
+        with pytest.raises(MCPConnectionError) as excinfo:
+            await client.connect()
+
+    assert not isinstance(excinfo.value.__cause__, type(None))
+    assert "boom" in str(excinfo.value.__cause__)
