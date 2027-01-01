@@ -1669,3 +1669,106 @@ class TestOnFailureKey:
         text = (tmp_path / "schedules" / "keep.md").read_text(encoding="utf-8")
         assert "on_failure: silent" in text
         assert store.get("keep").on_failure == "silent"
+
+
+# ---------------------------------------------------------------------------
+# spc-1205 (AC39a/AC39b): claim() due-ness guard with an explicit `now`.
+# A row whose next_run_at is strictly after `now` is not claimable: the
+# call returns False and writes nothing, so an advanced schedule is never
+# pinned at the claim sentinel.  With no `now` (AC39c) the due-ness check
+# is skipped and existing caller behavior is preserved (regression-pinned
+# by TestIdValidation.test_fr43_traversal_id_is_a_miss_in_all_five_methods).
+# ---------------------------------------------------------------------------
+
+from spctr.schedules import store as schedules_store
+
+
+class TestClaimDueNessGuard:
+    """AC39a/AC39b rows: claim(id, now=NOW) refuses future, sentinel-held
+    and paused rows, and claims a due row exactly once."""
+
+    def test_future_row_is_not_claimable_and_file_is_untouched(self, tmp_path):
+        """AC1-r1 (AC39a): next_run_at = NOW + 1h, claim(id, now=NOW).
+
+        Returns False, the file bytes are unchanged (next_run_at still
+        NOW+1h) and no claim sentinel is written over the future time.
+        """
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        sid = store.create(_make_schedule(next_run_at=NOW + timedelta(hours=1)))
+        path = tmp_path / "schedules" / f"{sid}.md"
+        before = path.read_bytes()
+
+        assert store.claim(sid, now=NOW) is False
+        assert path.read_bytes() == before
+
+        fresh = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        row = fresh.get(sid)
+        assert row is not None
+        assert row.next_run_at == NOW + timedelta(hours=1)
+        assert row.next_run_at != datetime.fromisoformat(schedules_store.CLAIM_SENTINEL)
+
+    def test_due_row_claims_once_and_holds_the_sentinel(self, tmp_path):
+        """AC1-r2 (AC39b): next_run_at = NOW - 1s, claim(id, now=NOW).
+
+        Returns True and flips next_run_at to CLAIM_SENTINEL under the
+        lock; a second claim with the same now sees the sentinel and
+        returns False.
+        """
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        sid = store.create(_make_schedule(next_run_at=NOW - timedelta(seconds=1)))
+
+        assert store.claim(sid, now=NOW) is True
+        fresh = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        assert fresh.get(sid).next_run_at == datetime.fromisoformat(
+            schedules_store.CLAIM_SENTINEL
+        )
+        assert store.claim(sid, now=NOW) is False
+
+    def test_sentinel_held_row_stays_unclaimable_with_now(self, tmp_path):
+        """AC1-r4 (AC39a/FR41): a row already at CLAIM_SENTINEL.
+
+        claim(id, now=NOW) returns False under the new signature; the
+        existing sentinel guard still holds and the file is untouched.
+        """
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        _write_schedule_file(
+            tmp_path / "schedules", "held.md",
+            USER_BASE + f"next_run_at: '{schedules_store.CLAIM_SENTINEL}'\n",
+            "notes",
+        )
+        path = tmp_path / "schedules" / "held.md"
+        before = path.read_bytes()
+        assert store.get("held").status == "active"
+
+        assert store.claim("held", now=NOW) is False
+        assert path.read_bytes() == before
+        fresh = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        assert fresh.get("held").next_run_at == datetime.fromisoformat(
+            schedules_store.CLAIM_SENTINEL
+        )
+
+    def test_paused_row_is_not_claimable_and_file_is_untouched(self, tmp_path):
+        """AC1-r5 (AC39a/FR40/FR44): a valid enabled: false file.
+
+        It parses as status="paused"; claim(id, now=NOW) returns False
+        (the status guard, checked before due-ness) and the file bytes
+        are unchanged.
+        """
+        store = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        _write_schedule_file(
+            tmp_path / "schedules", "parked.md",
+            USER_BASE
+            + "enabled: false\n"
+            + f"next_run_at: '{(NOW - timedelta(seconds=1)).isoformat()}'\n",
+            "notes",
+        )
+        path = tmp_path / "schedules" / "parked.md"
+        before = path.read_bytes()
+        assert store.get("parked").status == "paused"
+
+        assert store.claim("parked", now=NOW) is False
+        assert path.read_bytes() == before
+        fresh = ScheduleStore(tmp_path / "schedules", agent="miranda")
+        row = fresh.get("parked")
+        assert row.status == "paused"
+        assert row.next_run_at == NOW - timedelta(seconds=1)
