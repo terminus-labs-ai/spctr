@@ -238,7 +238,9 @@ class ScheduleEngine:
             if sched.on_miss == "skip":
                 await self._skip_missed(sched, now)
                 continue
-            if not await self._schedule_store.claim_async(sched.id, self._platform):
+            if not await self._schedule_store.claim_async(
+                sched.id, self._platform, now=now
+            ):
                 continue
             try:
                 await self._execute(sched, now)
@@ -398,7 +400,9 @@ class ScheduleEngine:
         now = self._now()
         due = await self._scan(now)
         for sched in due:
-            if not await self._schedule_store.claim_async(sched.id, self._platform):
+            if not await self._schedule_store.claim_async(
+                sched.id, self._platform, now=now
+            ):
                 continue
             try:
                 await self._execute(sched, now)
