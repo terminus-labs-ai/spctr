@@ -82,6 +82,24 @@ agent:
   #     cancelled_schedule_error: "Error: schedule {id} is cancelled"
   #     engine_unavailable_error: "Error: schedule engine not available"
 
+  # Allow/deny rules checked before every tool call. Without this block every
+  # call runs. Rules from all config tiers and extends: parents apply
+  # together, so a more specific config can only restrict further. A guard
+  # rail, not a sandbox: see docs/CONFIG-REFERENCE.md § agent.permissions.
+  # permissions:
+  #   default: deny               # calls no rule matches: allow (default) | deny
+  #   allow:                      # exceptions to default: deny
+  #     - tool: file_read         # glob over the tool name
+  #     - tool: terminal          # also covers its alias, bash
+  #       args:                   # optional; every listed argument must match
+  #         command: "git status*"   # does not allow "git status; rm x"
+  #   deny:                       # always wins over allow
+  #     - tool: "*"
+  #       args:
+  #         command: "*rm *"
+  #   shell_args: [command]       # arguments checked as shell commands
+  #   denied_message: "Permission denied: this agent's permission rules blocked the {tool} call, so it did not run. Do not retry it unchanged."
+
   # Built-in tools to register. Each tool is a Python class loaded by class_path.
   # Remove tools you don't want, or add custom ones.
   tools:
@@ -145,11 +163,24 @@ agent:
     #     config_error: "cannot load {path}: {error}"
     #     run_error: "{error}"
 
+  # External MCP servers, connected at startup. Restart required to change.
+  # mcp_servers:
+  #   - name: github
+  #     type: streamable-http
+  #     url: http://localhost:8080/mcp
+  #     include_tools: ["get_*", "search_*"]  # globs on the server's tool names; empty = all
+  #     exclude_tools: ["*_secret"]           # exclude wins over include
+  #     tool_prefix: github_                  # the model sees github_get_issue; empty = original name
+
 # REPL messages shown while a handoff frame is active.
 repl_handoff_start: "→ {agent} took over · {frame_id}"
 repl_handoff_end: "← {agent} · {status} · {duration}"
 repl_handoff_stop: "⏹ Stopping {agent}…"
 repl_handoff_indicator: "{agent} running · {frame_id} · {elapsed}"
+
+# REPL line shown from message submission until the agent's first output.
+# {time} is machine-local HH:MM; {elapsed} is whole seconds since the turn began.
+repl_waiting_indicator: "sent {time} · {agent} is working… {elapsed}"
 
 # REPL message queue (spctr-28): capture follow-ups typed while a turn is
 # active, run them FIFO after the active turn.

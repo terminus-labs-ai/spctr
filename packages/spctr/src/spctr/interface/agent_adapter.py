@@ -40,7 +40,22 @@ class RuntimeTurnRunner:
         # Delegated directly (no wrapper generator) so a cancelled handler
         # task delivers GeneratorExit straight into the session's stream
         # generator, whose own cleanup cancels the in-flight turn.
-        return session.stream_message(user_text)
+        stream = getattr(session, "stream_message", None)
+        if stream is not None:
+            return stream(user_text)
+        # Sessions that only expose the sync seam (handle_user_message)
+        # are adapted: the final text becomes a single text delta.
+        return self._sync_fallback(session, user_text)
+
+    async def _sync_fallback(
+        self, session: Any, user_text: str
+    ) -> AsyncIterator[AgentEvent]:
+        from spctr.events import AgentDone, AgentTextDelta
+
+        result = await session.handle_user_message(user_text)
+        if result.text:
+            yield AgentTextDelta(text=result.text)
+        yield AgentDone(tool_calls_executed=result.tool_calls_executed)
 
 
 class RuntimeSessionFactory:

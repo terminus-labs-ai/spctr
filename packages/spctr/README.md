@@ -6,7 +6,7 @@ A full agent runtime powered by [SR2](https://github.com/terminus-labs-ai/sr2) �
 
 - **Streaming TUI** — responses stream token by token, tool calls are visible as they execute
 - **Built-in tools** — `terminal`, `file_read`, `file_write`, `web_search` (SearXNG)
-- **Interface system** — `single_shot` for scripting, `tui` for interactive use; Discord coming soon
+- **Interface system** — `repl` (default) for interactive sessions, `single_shot` for scripting, `tui` for full-screen use, `discord` for a persistent bot
 - **SR2 pipeline** — layered context compilation with token budgets, memory, and degradation
 
 ## Install

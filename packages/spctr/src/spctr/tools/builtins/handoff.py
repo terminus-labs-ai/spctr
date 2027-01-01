@@ -48,8 +48,8 @@ class HandoffTool:
         default_timeout: int = 5400,
         description: str = (
             "Hand the session to another agent in a fresh frame and return "
-            "its envelope when the frame ends. Use to delegate a task to a "
-            "named agent."
+            "its envelope when the frame ends. Use to delegate a work task "
+            "to a named agent."
         ),
         agent_description: str = "Agent config name under <agents_root>/agents/",
         prompt_description: str = "Instructions for the target agent.",
@@ -127,10 +127,15 @@ class HandoffTool:
         target_path = agents_dir / f"{agent}.yaml"
         try:
             config_path = resolve_agent_config_path(agent, agents_dir=agents_dir)
+            env = {
+                key: value
+                for key, value in os.environ.items()
+                if key != "SR2_ACTIVE_MODEL_FILE"
+            }
             config = resolve_config(
                 config_path,
                 cwd=Path.cwd(),
-                env={**os.environ, "SR2_HOME": str(self.agents_root)},
+                env={**env, "SR2_HOME": str(self.agents_root)},
             )
             target = Agent(config=config, session_id=frame_id)
         except Exception as exc:

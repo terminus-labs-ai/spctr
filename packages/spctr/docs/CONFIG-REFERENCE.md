@@ -165,6 +165,12 @@ Built-in tools to register. Each entry:
 | `repl_handoff_stop` | `⏹ Stopping {agent}…` | `{agent}` |
 | `repl_handoff_indicator` | `{agent} running · {frame_id} · {elapsed}` | `{agent}`, `{frame_id}`, `{elapsed}` as minutes and seconds since the handoff started. Shown persistently in the streaming frame while the handoff runs; cleared when the frame returns |
 
+#### REPL waiting message indicator
+
+| Field | Default | Template values |
+|---|---|---|
+| `repl_waiting_indicator` | `sent {time} · {agent} is working… {elapsed}` | `{time}` as machine-local `HH:MM` when the turn started; `{agent}` display name; `{elapsed}` as whole seconds since the turn started. Shown as one transient line in the REPL live area from submission until the agent's first output, then erased without entering scrollback. |
+
 #### REPL message queue
 
 | Field | Default | Template values |
@@ -181,6 +187,93 @@ Built-in tools to register. Each entry:
 | `repl_queue_disabled` | `Queue is disabled (repl_queue_enabled: false).` | No template values. Printed by `/queue` when the queue is switched off. |
 | `repl_queue_help` | `list queued messages (typed while a turn is active)` | No template values. Description shown after `/queue` in `/help`. |
 | `repl_queue_clear_help` | `discard all queued messages` | No template values. Description shown after `/queue clear` in `/help`. |
+
+### `agent.permissions` (PermissionPolicy)
+
+Allow/deny rules checked before every tool call, for every registered tool:
+built-in, MCP, and those spctr adds itself (`load_skill`, `complete_step`,
+`schedule`, interface file tools). Without this block every call runs.
+
+```yaml
+agent:
+  permissions:
+    default: deny
+    allow:
+      - tool: file_read
+      - tool: terminal
+        args: {command: "git status*"}
+    deny:
+      - tool: "*"
+        args: {command: "*rm *"}
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `default` | `allow` or `deny` | `allow` | What happens to a call no rule matches |
+| `deny` | list of rules | `[]` | Refuse a matching call. Always wins over `allow` |
+| `allow` | list of rules | `[]` | Exceptions to `default: deny`. An error with `default: allow`, where they would restrict nothing |
+| `shell_args` | list[str] | `[command]` | Argument names holding shell commands; see below |
+| `denied_message` | str | see `config.example.yaml` | Tool result the model gets for a denied call; `{tool}` is the called name |
+
+A rule has `tool`, a glob over the tool name, and optionally `args`, a mapping
+of argument name to glob. All listed arguments must match; unlisted ones are
+not checked. Globs are case-sensitive and cover the whole value: `*`, `?` and
+`[...]` are special, and `*` also matches `/` and line breaks. Numbers and
+booleans are compared as JSON (`"true"`). In a list or mapping, one matching
+item is enough to deny; every item must match to allow.
+
+**Aliases.** A rule on `terminal` also covers `bash`, and the reverse. A
+separately configured `bash` tool is a different tool and needs its own rule.
+
+**Compound commands.** For arguments in `shell_args`, an `allow` glob does not
+match a command containing `;`, `&`, `|`, `<`, `>`, a line break, a backtick or
+`$(`, even inside quotes: `git status*` does not allow `git status; rm x`. To
+allow one such command, write it verbatim; to allow all, omit `args`. A `deny`
+glob is compared with the whole command and with each part between those
+separators, so `rm *` also denies `git status; rm x`.
+
+**Several config files.** Each file's block is a separate policy and a call has
+to pass all of them. A more specific config (a higher tier, or the file that
+declares `extends:`) can therefore restrict further, but cannot remove a deny,
+turn `default: deny` back into `allow`, or add exceptions to it. Add those
+exceptions in the file that sets `default: deny`. `spctr config show` prints
+the collected policies as a list.
+
+**Denied calls** do not run. The model receives `denied_message` as a tool
+result with `is_error`, and the session log records it in `tool.complete`.
+Denied tools are still offered to the model.
+
+**Errors.** Unknown keys, keys left without a value and wrong types fail
+validation: startup stops, and a live reload keeps the rules in force. A
+misspelled `permissions` key itself is ignored, like any unknown `agent` key,
+and an argument name the tool does not have never matches. Test your rules.
+
+#### What permissions do not cover
+
+This is a guard rail, not a sandbox. Rules compare text; they do not
+understand what a command does. `/bin/rm`, `sudo rm`, `sh -c "rm x"`, or a
+script the agent just wrote all avoid a `rm *` deny, and `git *` allows options
+and aliases that run other programs. Prefer `default: deny` with narrow
+exceptions, and use OS-level isolation where a call must be impossible. An
+agent that can write its own config files can also change its rules.
+
+These do not go through the check:
+
+- `command` payloads of [schedules](#schedules-agentschedules) when they fire.
+  Creating one is a `schedule` tool call with a `command` argument, so
+  `tool: "*"` rules cover it and `tool: terminal` rules do not. Existing
+  schedule files are not checked.
+- `agent` payloads of schedules run in a new process, under the permissions of
+  the target agent's own config.
+- The `verify` command of a plan task, run by `complete_step`. Only the
+  `complete_step` call itself is checked.
+- [Hooks](#hooks), MCP server processes, chat slash commands, and what pipeline
+  resolvers read (skills, memory, plan and Markdown files).
+
+**Handoff.** The caller's rules apply to the `handoff` call (for example
+`args: {agent: "reviewer"}`) and not to what the target does. The target loads
+its own config with `SR2_HOME` set to `agents_root`, so it can hold permissions
+the caller lacks. Deny `handoff`, or set permissions in the target's config.
 
 ### `agent.mcp_servers` (list[McpServerConfig])
 
@@ -201,6 +294,9 @@ External MCP (Model Context Protocol) servers to connect at startup. Tools from 
       type: stdio
       command: ["beads-mcp"]
       args: ["serve"]
+      tool_prefix: beads_
+      include_tools: ["list", "show", "create*"]
+      exclude_tools: ["*_batch"]
 ```
 
 - **`name`** (str, required): Display name for this server.
@@ -209,6 +305,13 @@ External MCP (Model Context Protocol) servers to connect at startup. Tools from 
 - **`args`** (list[str], optional): Additional arguments for the command.
 - **`env`** (dict[str, str], optional): Environment variables for the subprocess.
 - **`url`** (str, required for http): Server URL.
+- **`include_tools`** (list[str], default: `[]`): Offer only the tools whose name matches one of these globs. Empty offers every tool. A pattern that matches no tool on the server logs a warning at startup.
+- **`exclude_tools`** (list[str], default: `[]`): Drop the tools whose name matches one of these globs. Exclude wins over include.
+- **`tool_prefix`** (str, default: `""`): Text prepended to each tool name the model sees, with no separator added. The server is still called with the original name. Use only characters your model provider accepts in tool names.
+
+Both filters are case-sensitive and match the server's original tool names, never the prefixed ones.
+
+When an MCP tool's final name is already registered, by a built-in tool or by an earlier server, the MCP tool replaces it and a warning is logged. Set `tool_prefix` to keep both.
 
 ### `agent.skills` (list[SkillConfig])
 
@@ -392,7 +495,7 @@ Ordered list of context compilation layers. Each layer:
 
 Off by default. To keep a long tool loop under the model's context limit, give the layer holding the `session` resolver a token budget, a threshold and a `summarize` transformer subscribed to `token_threshold`. Session content grows with every tool iteration; once it passes the threshold, the transformer replaces everything between the first user prompt and the kept window with one user message (`summary_header`, then the summary text), and the loop's next request is compiled from the shortened content.
 
-A summariser subscribed to `token_threshold` or `overflow` compacts on every crossing: `max_executions` defaults to 1, which would stop the transformer after its first pass and leave the layer to grow back into the provider's limit, so an unset `max_executions` is treated as unbounded for those subscriptions (a WARNING names it at startup). Set `max_executions` explicitly to pin a cap. Compaction is not the layer's only relief: over `token_budget` the layer force-truncates, and a messages-target layer drops whole tool pairs and never the run's prompt — a request whose prompt was truncated away carries no user-role message at all (tool results travel as `role="tool"`) and the provider rejects it with `400 'No user query found in messages'`.
+A summariser subscribed to `token_threshold` or `overflow` compacts on every crossing: `max_executions` defaults to 1, which would stop the transformer after its first pass and leave the layer to grow back into the provider's limit, so an unset `max_executions` is treated as unbounded for those subscriptions (a WARNING names it at startup). Set `max_executions` explicitly to pin a cap; it counts summary calls in a turn, failed ones included, and not firings that had nothing to summarise or were waiting out `retry_growth_tokens`. Compaction is not the layer's only relief: over `token_budget` the layer force-truncates, and a messages-target layer drops whole tool pairs and never the run's prompt — a request whose prompt was truncated away carries no user-role message at all (tool results travel as `role="tool"`) and the provider rejects it with `400 'No user query found in messages'`.
 
 ```yaml
     - name: conversation
@@ -419,7 +522,8 @@ A summariser subscribed to `token_threshold` or `overflow` compacts on every cro
 | `keep_strategy` | `keep_last_n` | Use `keep_within_tokens` for session messages |
 | `keep_tokens` | `0` | Newest messages kept verbatim, extended back so a tool call is never split from its results |
 | `retry_growth_tokens` | `10000` | After a failed summary (call raised, empty text, or not smaller than the span) content is left unchanged, a WARNING is logged, and no new summary call is made until content grows by this many tokens |
-| `summarization_prompt` | `"Summarize the following conversation turns concisely."` | System prompt of the summary call |
+| `summarization_prompt` | `"Summarize the following conversation turns concisely."` | System prompt of the summary call, repeated after the transcript through `request_template` |
+| `request_template` | transcript in `<transcript>` tags, then "do not continue it", then the prompt | User message of the summary call; `{transcript}` and `{prompt}` are filled in. Keep the instruction after the transcript: a request that ends with the raw transcript makes the model write the conversation's next message instead of a summary |
 | `summary_header` | `"[Summary of {count} earlier messages]"` | First line of the summary message; `{count}` is the number of messages replaced |
 | `model` | `default` | Key under `models` for the summary call; it goes through that model's context guard |
 
@@ -566,6 +670,8 @@ spctr merges up to five configuration tiers. Later tiers override earlier ones:
 | 3 | `<cwd>/.spctr.yaml` | Project overrides |
 | 4 | Positional file (`spctr my-config.yaml`, or `--agent <name>` → `$SR2_HOME/agents/<name>.yaml`) | Active run config |
 | 5 | `$SR2_HOME/agents/<name>.local.yaml` | Host-local overrides for one agent |
+
+`agent.permissions` is the exception: the blocks of all tiers apply together, so a later tier can only add restrictions. See [`agent.permissions`](#agentpermissions-permissionpolicy).
 
 Missing tier files are silently skipped. The positional file (tier 4) must exist.
 
@@ -1241,6 +1347,7 @@ not just the agent file.
 | `models.default.stream_retries`, `models.default.stream_retry_backoff_seconds` | New retry settings apply to the next streamed call |
 | `pipeline.*` | Each conversation rebuilds its SR2 on its next turn |
 | `agent.tools` | Tools added, removed, or reconfigured |
+| `agent.permissions` | New rules for every open session. A reply in progress uses them from its next tool call |
 | `agent.skills`, `agent.skills_dirs` | Skill registry rebuilt. Also rebuilt when the skill *files* inside `agent.skills_dirs` change on disk — adding, editing, or removing a skill needs no config edit at all; it is picked up on the next message (spc-110). |
 | `agent.tool_result_max_bytes` | New truncation limit |
 | `agent.tool_limit_notice` | New notice text when the tool loop reaches its iteration limit |

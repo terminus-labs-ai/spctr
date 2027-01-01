@@ -26,7 +26,7 @@ from textual.app import App, ComposeResult
 from textual.widgets import Footer, Header, Input, RichLog, Static
 
 from spctr.core import RunContext, RunMode
-from spctr.interfaces.repl import _import_session
+from spctr.interfaces.repl import _fresh_session_key, _import_session, _needs_repl_key
 from spctr.events import (
     AgentDone,
     AgentEvent,
@@ -424,7 +424,14 @@ class SpctrTUI(App):
         self.exit()
 
     async def _cmd_reset(self, _arg: str | None, log: RichLog) -> None:
-        self.agent.new_session()
+        # The TUI starts on <name>-default, so /new resets that key in place.
+        # Any other key moves to a fresh one, never onto the shared default
+        # (FR 15).
+        name = self.agent.config.agent.name
+        if _needs_repl_key(self.agent.session_id, name):
+            self.agent.new_session()
+        else:
+            self.agent.new_session(_fresh_session_key(name))
         log.write("[green]New session started[/green]")
 
     async def _cmd_help(self, _arg: str | None, log: RichLog) -> None:

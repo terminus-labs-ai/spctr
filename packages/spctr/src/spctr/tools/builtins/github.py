@@ -162,7 +162,10 @@ class GitHubReadFileTool(_RepoTool):
     """Read one file from the pinned repository."""
 
     name = "github_read_file"
-    description = "Read the contents of a file from the studio's GitHub repository."
+    description = (
+        "Read the contents of a file from the studio's GitHub repository to "
+        "inspect code or docs when building or fixing work."
+    )
     input_schema = {
         "type": "object",
         "properties": {
@@ -191,7 +194,10 @@ class GitHubListFilesTool(_RepoTool):
     """List a directory in the pinned repository."""
 
     name = "github_list_files"
-    description = "List files and directories at a path in the studio's GitHub repository."
+    description = (
+        "List files and directories at a path in the studio's GitHub repository "
+        "to explore the codebase when building or fixing work."
+    )
     input_schema = {
         "type": "object",
         "properties": {
@@ -219,7 +225,10 @@ class GitHubSearchCodeTool(_RepoTool):
     """Search code within the pinned repository."""
 
     name = "github_search_code"
-    description = "Search for code in the studio's GitHub repository."
+    description = (
+        "Search for code in the studio's GitHub repository to locate code when "
+        "building or fixing work."
+    )
     input_schema = {
         "type": "object",
         "properties": {
@@ -244,7 +253,10 @@ class GitHubListIssuesTool(_RepoTool):
     """List issues, excluding pull requests."""
 
     name = "github_list_issues"
-    description = "List issues in the studio's GitHub repository."
+    description = (
+        "List issues in the studio's GitHub repository to find or assess work "
+        "to claim, build, or report."
+    )
     input_schema = {
         "type": "object",
         "properties": {
@@ -279,7 +291,10 @@ class GitHubReadIssueTool(_RepoTool):
     """Read one issue and its comments."""
 
     name = "github_read_issue"
-    description = "Read an issue from the studio's GitHub repository, including its comments."
+    description = (
+        "Read an issue from the studio's GitHub repository, including its "
+        "comments, to understand work to claim, build, or report."
+    )
     input_schema = {
         "type": "object",
         "properties": {
@@ -311,7 +326,7 @@ class GitHubWriteIssueTool(_RepoTool):
     name = "github_write_issue"
     description = (
         "Create an issue in the studio's GitHub repository, or update an "
-        "existing one by passing its number."
+        "existing one by passing its number, to track or report on work."
     )
     input_schema = {
         "type": "object",
@@ -363,7 +378,8 @@ class GitHubCommentTool(_RepoTool):
 
     name = "github_comment"
     description = (
-        "Post a comment on an issue or pull request in the studio's GitHub repository."
+        "Post a comment on an issue or pull request in the studio's GitHub "
+        "repository to record progress, findings, or a report on the work."
     )
     input_schema = {
         "type": "object",
@@ -386,7 +402,10 @@ class GitHubListPullRequestsTool(_RepoTool):
     """List pull requests."""
 
     name = "github_list_pull_requests"
-    description = "List pull requests in the studio's GitHub repository."
+    description = (
+        "List pull requests in the studio's GitHub repository to find or review "
+        "work in progress."
+    )
     input_schema = {
         "type": "object",
         "properties": {
@@ -419,7 +438,7 @@ class GitHubReadPullRequestTool(_RepoTool):
     name = "github_read_pull_request"
     description = (
         "Read a pull request from the studio's GitHub repository, with the list "
-        "of files it changes."
+        "of files it changes, to review or assess work in progress."
     )
     input_schema = {
         "type": "object",
@@ -454,7 +473,8 @@ class GitHubWriteFileTool(_RepoTool):
     name = "github_write_file"
     description = (
         "Create or replace a file in the studio's GitHub repository, committing "
-        "the change. Provide the file's FULL new contents, not a patch or diff."
+        "the change when building or fixing work. Provide the file's FULL new "
+        "contents, not a patch or diff."
     )
     input_schema = {
         "type": "object",
@@ -515,7 +535,10 @@ class GitHubCreateBranchTool(_RepoTool):
     """Create a branch in the pinned repository."""
 
     name = "github_create_branch"
-    description = "Create a new branch in the studio's GitHub repository."
+    description = (
+        "Create a new branch in the studio's GitHub repository to start work "
+        "on a fix, feature, or other change."
+    )
     input_schema = {
         "type": "object",
         "properties": {
@@ -549,7 +572,10 @@ class GitHubCreatePullRequestTool(_RepoTool):
     """Open a pull request in the pinned repository."""
 
     name = "github_create_pull_request"
-    description = "Open a pull request in the studio's GitHub repository."
+    description = (
+        "Open a pull request in the studio's GitHub repository to propose or "
+        "report completed work for review."
+    )
     input_schema = {
         "type": "object",
         "properties": {

@@ -265,7 +265,9 @@ class _ScheduleStore:
     async def recover_claimed_async(self, now: Any, platform: Any = None) -> list:
         return []
 
-    async def claim_async(self, schedule_id: str, platform: Any = None) -> bool:
+    async def claim_async(
+        self, schedule_id: str, platform: Any = None, now: Any = None
+    ) -> bool:
         return True
 
     async def advance_after_run_async(

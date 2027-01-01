@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, PropertyMock
 
 import pytest
+from sr2.pipeline.provenance import TURN_ARCHIVE_LAYER, InMemoryProvenanceStore
 
 from spctr.core import RunContext, RunMode
 from spctr.events import AgentDone, AgentEvent, AgentTextDelta
@@ -19,6 +20,7 @@ from tests.conftest import (
     get_log_lines,
     submit_input,
 )
+from tests.test_repl_resume import FRESH_KEY_RE, _live_agent
 
 
 # ---------------------------------------------------------------------------
@@ -85,6 +87,34 @@ async def test_reset_command_starts_new_session(tui_app: SpctrTUI) -> None:
         await pilot.pause()
         tui_app.agent.new_session.assert_called_once()
         assert_log_contains(tui_app, "New session started")
+
+
+async def test_ac19_c1_new_on_explicit_key_moves_to_a_fresh_key() -> None:
+    """AC19-c1: /new on an explicit key never lands on the shared
+    <name>-default (spc-1236, FR 15)."""
+    store = InMemoryProvenanceStore()
+    agent, _llm = _live_agent("pinned-a", store)
+
+    await SpctrTUI(agent)._handle_command("/new", None, MagicMock())
+    await agent.handle_user_message("next")
+
+    assert await store.get_session("miranda-default") == []
+    assert FRESH_KEY_RE.match(agent.session_id)
+    assert len(await store.get_session(agent.session_id, TURN_ARCHIVE_LAYER)) == 2
+
+
+async def test_ac19_c2_new_on_default_key_resets_it_in_place() -> None:
+    """AC19-c2: a TUI on <name>-default keeps that key across /new, and the
+    next turn sends the model nothing from before it."""
+    agent, llm = _live_agent("miranda-default", InMemoryProvenanceStore())
+    await agent.handle_user_message("old topic")
+
+    await SpctrTUI(agent)._handle_command("/new", None, MagicMock())
+    await agent.handle_user_message("new topic")
+
+    assert agent.session_id == "miranda-default"
+    assert "new topic" in llm.sent[-1]
+    assert "old topic" not in llm.sent[-1]
 
 
 @pytest.mark.asyncio

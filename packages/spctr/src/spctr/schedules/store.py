@@ -782,12 +782,19 @@ class ScheduleStore:
         ]
         return sorted(rows, key=lambda r: (r.next_run_at, r.id))
 
-    def claim(self, schedule_id: str, platform: str | None = None) -> bool:
+    def claim(
+        self,
+        schedule_id: str,
+        platform: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
         """Atomically mark one file as running (platform-scoped).
 
         Returns True only if this call won the claim.  The claim flips
         ``next_run_at`` to the sentinel atomically under the lock; a
-        second call sees the sentinel and returns False.
+        second call sees the sentinel and returns False.  When ``now`` is
+        given, a row whose ``next_run_at`` is strictly in the future is
+        not claimable; without ``now``, no due-ness check is performed.
         """
         p = self._stem_path(schedule_id)  # FR43: the seam is the only guard
         if p is None:
@@ -805,6 +812,8 @@ class ScheduleStore:
             ):
                 return False
             if platform is not None and row.platform != platform:
+                return False
+            if now is not None and row.next_run_at > now:
                 return False
             new_row = replace(row, next_run_at=datetime.fromisoformat(CLAIM_SENTINEL))
             self._rewrite(filename, new_row, extra)
@@ -986,8 +995,13 @@ class ScheduleStore:
     async def due_async(self, now: datetime, platform: str | None = None) -> list[Schedule]:
         return await asyncio.to_thread(self.due, now, platform)
 
-    async def claim_async(self, schedule_id: str, platform: str | None = None) -> bool:
-        return await asyncio.to_thread(self.claim, schedule_id, platform)
+    async def claim_async(
+        self,
+        schedule_id: str,
+        platform: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        return await asyncio.to_thread(self.claim, schedule_id, platform, now)
 
     async def advance_after_run_async(
         self,

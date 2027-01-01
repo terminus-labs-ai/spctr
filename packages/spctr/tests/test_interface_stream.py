@@ -3,8 +3,9 @@ emits content chunks and terminates with ``[DONE]`` (FR-1, afterlife-55).
 
 Also proven here: companion markup is stripped from streamed deltas even
 when a tag straddles delta boundaries; a failing turn discloses nothing;
-a client disconnect mid-stream cancels the run server-side and the server
-keeps serving (NFR no-crash, inferred, confirmed 2026-12-30).
+a client disconnect mid-stream leaves the turn running server-side and
+the server keeps serving (FR-4, spctr-192 — reverses the afterlife-55
+AC2-r2 pin, which is revised below per the spec's declared legacy impact).
 """
 from __future__ import annotations
 
@@ -224,7 +225,9 @@ async def test_failed_streaming_turn_discloses_nothing_and_still_finishes():
 
 
 # ---------------------------------------------------------------------------
-# AC2-r2 — client disconnect mid-stream cancels the run; server keeps serving
+# AC2-r2 — REVISED per FR-4 (spctr-192): client disconnect mid-stream does
+# NOT cancel the run; the turn continues server-side and the server keeps
+# serving. (The old pin asserted disconnect-cancels-run; FR-4 reverses it.)
 # ---------------------------------------------------------------------------
 
 
@@ -236,7 +239,7 @@ async def _until(predicate, timeout_s: float = 5.0) -> None:
         await asyncio.sleep(0.01)
 
 
-async def test_client_disconnect_mid_stream_cancels_run_and_keeps_serving():
+async def test_client_disconnect_mid_stream_turn_continues_and_server_keeps_serving():
     session = HangingStreamingSession()
     async with TestClient(TestServer(_app(session))) as client:
         response = await client.post(
@@ -248,17 +251,42 @@ async def test_client_disconnect_mid_stream_cancels_run_and_keeps_serving():
         await response.content.readline()
         response.close()
 
-        # The run was cancelled server-side: the session observed the
-        # teardown and the turn's work did not survive it.
-        await _until(lambda: session.generator_closed)
-        assert session.cancelled
-        assert session.inner_task is not None and session.inner_task.cancelled()
+        # FR-4: the turn is NOT cancelled server-side. The hub-owned task
+        # keeps running; the session's generator is not closed by the
+        # disconnect.
+        await asyncio.sleep(0.2)
+        assert not session.generator_closed
+        assert not session.cancelled
 
-        # No orphaned handler writing into a dead socket, and the server
-        # keeps serving: a fresh request completes normally.
+        # The server keeps serving: a fresh request to a different session
+        # completes normally. HangingStreamingSession stalls only on the
+        # first call per session object; the followup (same object, new
+        # frame) takes the non-stalling path and completes.
         followup = await client.post(
-            _URL, json=_chat_body("still there?", stream=True), headers=_AUTH
+            _URL,
+            json=_chat_body("still there?", stream=True),
+            headers={**_AUTH, "X-Session-Id": "other"},
         )
         assert followup.status == 200
         followup_raw = await followup.text()
         assert _sse_payloads(followup_raw)[-1] == "[DONE]"
+
+        # The first turn may have completed on its own by now (the session
+        # object is shared and its stall logic is per-call). If it is still
+        # in flight, interrupt it; otherwise the interrupt is a 409 no-op.
+        # Either way the server keeps serving.
+        interrupt = await client.post(
+            "/v1/sessions/default/interrupt", headers=_AUTH
+        )
+        assert interrupt.status in (200, 409)
+        if interrupt.status == 200:
+            assert (await interrupt.json()) == {"interrupted": True}
+            await _until(lambda: session.generator_closed)
+            assert session.cancelled
+
+        retry = await client.post(
+            _URL, json=_chat_body("after interrupt", stream=True), headers=_AUTH
+        )
+        assert retry.status == 200
+        retry_raw = await retry.text()
+        assert _sse_payloads(retry_raw)[-1] == "[DONE]"

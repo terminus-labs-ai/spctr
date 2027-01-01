@@ -11,12 +11,11 @@ Get spctr running in 5 minutes with a local LLM.
 ## Step 1: Clone
 
 ```bash
-git clone https://github.com/terminus-labs-ai/sr2
 git clone https://github.com/terminus-labs-ai/spctr
 cd spctr
 ```
 
-spctr depends on the SR2 engine. Clone both repos as sibling directories — `uv` resolves the path dependency automatically.
+spctr and the SR2 engine ship in the same repository (a uv workspace) — one clone gets both, and `uv sync` resolves the path dependency automatically.
 
 ## Step 2: Install
 
@@ -87,7 +86,7 @@ cat README.md | uv run spctr my-config.yaml "Summarize this"
 
 | Symptom | Fix |
 |---------|-----|
-| `ModuleNotFoundError: No module named 'sr2'` | Clone the `sr2` repo as a sibling directory (`../sr2`) |
+| `ModuleNotFoundError: No module named 'sr2'` | Run `uv sync` from the repository root, not from `packages/spctr` |
 | LLM returns empty responses | Check `model` name matches what your server exposes; verify `base_url` is correct |
 | Tool calls timeout | Increase `agent.tools[].config.timeout` (default: 30s) |
-| `uv sync` fails | Ensure `../sr2` exists and has a `pyproject.toml` |
+| `uv sync` fails | Ensure Python 3.12+ and [uv](https://github.com/astral-sh/uv) are installed |

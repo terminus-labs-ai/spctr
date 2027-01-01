@@ -18,6 +18,8 @@ AC16/AC17 (spc-1034, FR 14) — pagination: the listing is a window over one
 200-row snapshot (``1–15 of 23`` header, ``200+`` at the cap), ``/resume
 more``/``back`` page the cached snapshot with global indices and no re-fetch,
 and ``/resume <idx>`` resolves against the whole snapshot.
+AC18 (spc-1236, FR 15) — ``/new`` isolation: whatever key a session runs on,
+``/new`` moves it to a key no other session can hold.
 """
 
 from __future__ import annotations
@@ -61,6 +63,8 @@ from spctr.interfaces.repl import (
 from spctr.runtime import Runtime
 
 KEY_RE = re.compile(r"^miranda-repl-\d{8}-\d{6}$")
+# The key /new and /load move to: unique even within one clock second.
+FRESH_KEY_RE = re.compile(r"^miranda-repl-\d{8}-\d{6}-[0-9a-f]{32}$")
 
 BASE = datetime(2026, 10, 30, 12, 0, 0)
 MARKER = "[This turn was interrupted by a restart before it finished.]"
@@ -71,11 +75,11 @@ MARKER = "[This turn was interrupted by a restart before it finished.]"
 # ---------------------------------------------------------------------------
 
 
-def _config() -> SpctrConfig:
+def _config(*layers: dict) -> SpctrConfig:
     return SpctrConfig(
         agent={"name": "miranda"},
         models={"default": {"model": "m", "base_url": "http://x/v1"}},
-        pipeline={"layers": []},
+        pipeline={"layers": list(layers)},
     )
 
 
@@ -181,11 +185,14 @@ class ScriptedLLM:
 
     def __init__(self, *rounds) -> None:
         self._rounds: list = list(rounds)
+        # The whole request of each model call as text, frozen at call time.
+        self.sent: list[str] = []
 
     async def complete(self, request) -> Any:
         raise NotImplementedError
 
     async def stream(self, request):
+        self.sent.append(repr(request))
         round_ = (
             self._rounds.pop(0)
             if self._rounds
@@ -198,7 +205,13 @@ class ScriptedLLM:
         yield StreamEvent(type="end")
 
 
-def _takeover_agent(session_id: str, store, *llm_rounds) -> Agent:
+def _takeover_agent(
+    session_id: str,
+    store,
+    *llm_rounds,
+    llm: ScriptedLLM | None = None,
+    config: SpctrConfig | None = None,
+) -> Agent:
     """A real Agent on ``session_id`` over ``store`` (spctr-47).
 
     The old ``_TakeoverAgent`` double pinned the removed seams (writable
@@ -210,11 +223,28 @@ def _takeover_agent(session_id: str, store, *llm_rounds) -> Agent:
 
     with patch(
         "spctr.live_llm.LiteLLMCallable",
-        return_value=ScriptedLLM(*llm_rounds),
+        return_value=llm or ScriptedLLM(*llm_rounds),
     ):
-        agent = Agent(config=_config(), session_id=session_id)
+        agent = Agent(config=config or _config(), session_id=session_id)
     agent._runtime._provenance_store = store
     return agent
+
+
+def _live_agent(session_id: str, store) -> tuple[Agent, ScriptedLLM]:
+    """A real Agent archiving into ``store``, plus the model double whose
+    ``sent`` shows what each of its turns gave the model."""
+    llm = ScriptedLLM()
+    # Without a conversation layer the model is sent no messages at all.
+    conversation = {
+        "name": "conversation",
+        "target": "messages",
+        "resolvers": [{"type": "session"}, {"type": "input"}],
+    }
+    agent = _takeover_agent(session_id, store, llm=llm, config=_config(conversation))
+    # The Agent's first session predates the injected store; re-seating the
+    # same key builds one that archives into it.
+    agent.session_id = session_id
+    return agent, llm
 
 
 async def _fake_turn(agent, store) -> None:
@@ -457,7 +487,7 @@ def test_ac10_c3_reset_mints_new_key_and_freezes_old_archive(tmp_path, monkeypat
 
     minted, after_reset = asyncio.run(scenario())
     assert KEY_RE.match(minted)
-    assert KEY_RE.match(after_reset)
+    assert FRESH_KEY_RE.match(after_reset)
     assert after_reset != minted
     assert "New session started" in _plain(lines)
 
@@ -471,19 +501,89 @@ def test_ac10_c3_reset_mints_new_key_and_freezes_old_archive(tmp_path, monkeypat
     assert iface._listing == []  # the stale listing is dropped on reset
 
 
-def test_ac10_c3_reset_on_non_default_key_falls_back_to_default(tmp_path, monkeypatch):
-    """Outside AC10-c3's scope: a run on an explicit --session-id keeps the
-    shipped /new semantics (back to <name>-default), which the REPL only
-    overrides for keys it minted itself."""
-    agent = Agent(_config(), session_id="explicit-choice")
+# ---------------------------------------------------------------------------
+# AC18 — /new isolation (spc-1236, FR 15)
+# ---------------------------------------------------------------------------
+
+
+async def test_ac18_c1_new_on_explicit_keys_keeps_sessions_apart(tmp_path, monkeypatch):
+    """AC18-c1: two sessions launched on their own keys stay apart after both
+    run /new — different keys, no shared text, no writes to the old keys."""
+    store = InMemoryProvenanceStore()
+    a, a_llm = _live_agent("pinned-a", store)
+    b, b_llm = _live_agent("pinned-b", store)
+    await a.handle_user_message("alpha launch")
+    await b.handle_user_message("beta launch")
+    old_keys = ("pinned-a", "pinned-b", "miranda-default")
+    before = [await store.get_session(key) for key in old_keys]
+    assert [len(entries) for entries in before] == [2, 2, 0]
+
+    for agent in (a, b):
+        iface, _ = _capturing_iface(tmp_path, monkeypatch)
+        await iface._handle_command(agent, "/new", None)
+    await a.handle_user_message("alpha fresh")
+    await b.handle_user_message("beta fresh")
+    # A session reloads its key when another writer moved it, so a shared key
+    # hands this turn the other session's conversation.
+    await a.handle_user_message("alpha again")
+
+    assert not any("beta" in request for request in a_llm.sent)
+    assert not any("alpha" in request for request in b_llm.sent)
+    assert "alpha fresh" in a_llm.sent[-1]  # history does reach the model
+    assert "beta fresh" in b_llm.sent[-1]
+    assert FRESH_KEY_RE.match(a.session_id)
+    assert FRESH_KEY_RE.match(b.session_id)
+    assert a.session_id != b.session_id
+    assert [await store.get_session(key) for key in old_keys] == before
+
+
+@pytest.mark.parametrize(
+    "launch_keys",
+    [
+        ("pinned-a", "pinned-b"),
+        ("miranda-repl-20261030-110000", "miranda-repl-20261030-110001"),
+    ],
+    ids=["explicit", "repl-minted"],
+)
+async def test_ac18_c2_new_in_one_clock_second_gives_different_keys(
+    tmp_path, monkeypatch, launch_keys
+):
+    """AC18-c2: with the clock frozen and no turn archived in between, every
+    /new still gets its own key — across sessions and within one."""
+    store = InMemoryProvenanceStore()
+    a, b = (_live_agent(key, store)[0] for key in launch_keys)
+    clock = MagicMock()
+    clock.now.return_value = BASE
+    monkeypatch.setattr(repl_mod, "datetime", clock)
     iface, _ = _capturing_iface(tmp_path, monkeypatch)
 
-    async def scenario():
-        await iface.start(agent)
-        await iface._cmd_reset(agent)
-        assert agent.session_id == "miranda-default"
+    keys = []
+    for agent in (a, b, a):
+        await iface._handle_command(agent, "/new", None)
+        keys.append(agent.session_id)
 
-    asyncio.run(scenario())
+    assert len(set(keys)) == 3
+    assert all(FRESH_KEY_RE.match(key) for key in keys)
+
+
+async def test_ac18_c3_new_after_takeover_leaves_the_adopted_archive(
+    tmp_path, monkeypatch
+):
+    """AC18-c3: /new after /resume took over a key moves off that key; its
+    archive gains neither the next turn nor a rewind."""
+    store = await _seeded_store([("miranda-default", 1, BASE)])
+    archived = await store.get_session("miranda-default")
+    agent, _llm = _live_agent("miranda-repl-20261030-110000", store)
+    iface, _ = _capturing_iface(tmp_path, monkeypatch)
+
+    await iface._handle_command(agent, "/resume", "miranda-default")
+    assert agent.session_id == "miranda-default"
+    await iface._handle_command(agent, "/new", None)
+    await agent.handle_user_message("next")
+
+    assert await store.get_session("miranda-default") == archived
+    assert FRESH_KEY_RE.match(agent.session_id)
+    assert len(await store.get_session(agent.session_id, TURN_ARCHIVE_LAYER)) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1574,7 +1674,6 @@ async def test_load_same_second_keeps_archives_and_failed_import_keeps_session(
     agent.set_run_context(context)
     await agent.restore_history()
     original = await store.get_session("explicit")
-    assert not repl_mod._is_repl_minted_key("explicit", "miranda")
     clock = MagicMock()
     clock.now.return_value = BASE
     monkeypatch.setattr(repl_mod, "datetime", clock)
@@ -1590,14 +1689,14 @@ async def test_load_same_second_keeps_archives_and_failed_import_keeps_session(
 
     await load("first")
     first = agent.session_id
-    assert repl_mod._is_repl_minted_key(first, "miranda")
+    assert FRESH_KEY_RE.match(first)
     assert _roles_texts(agent.history) == [("user", "first"), ("assistant", "answer")]
     first_entries = await store.get_session(first)
     assert len(first_entries) == 2
     await load("second")
     second = agent.session_id
     assert len({"explicit", first, second}) == 3
-    assert repl_mod._is_repl_minted_key(second, "miranda")
+    assert FRESH_KEY_RE.match(second)
     assert _roles_texts(agent.history) == [("user", "second"), ("assistant", "answer")]
     assert await store.get_session("explicit") == original
     assert await store.get_session(first) == first_entries

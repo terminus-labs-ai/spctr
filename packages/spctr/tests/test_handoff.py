@@ -537,3 +537,48 @@ async def test_cancel_handle_keeps_partial_text_and_caller_turn_continues(tmp_pa
                for event in events)
     assert isinstance(events[-1], AgentDone)
     assert session.active_handoff is None
+
+
+async def test_handoff_env_scrubs_active_model_pointer(tmp_path, monkeypatch):
+    roles = tmp_path / "roles"
+    _write_roles(roles)
+    monkeypatch.setenv("SR2_ACTIVE_MODEL_FILE", str(tmp_path / "active-model"))
+    monkeypatch.setenv("SR2_HOME", str(tmp_path / "process-home"))
+    FakeTarget.events = [AgentDone()]
+    FakeTarget.error = None
+
+    with patch(
+        "spctr.tools.builtins.handoff.resolve_config",
+        return_value=_model_config("role-b"),
+    ) as resolve, patch("spctr.tools.builtins.handoff.Agent", FakeTarget):
+        envelope = await _call(
+            HandoffTool(str(roles)), Caller(), agent="role-b", prompt="smoke"
+        )
+
+    assert envelope["status"] == "done"
+    env = resolve.call_args.kwargs["env"]
+    assert "SR2_ACTIVE_MODEL_FILE" not in env
+    assert env["SR2_HOME"] == str(roles)
+
+
+async def test_handoff_env_without_active_model_pointer_keeps_home(
+    tmp_path, monkeypatch
+):
+    roles = tmp_path / "roles"
+    _write_roles(roles)
+    monkeypatch.delenv("SR2_ACTIVE_MODEL_FILE", raising=False)
+    FakeTarget.events = [AgentDone()]
+    FakeTarget.error = None
+
+    with patch(
+        "spctr.tools.builtins.handoff.resolve_config",
+        return_value=_model_config("role-b"),
+    ) as resolve, patch("spctr.tools.builtins.handoff.Agent", FakeTarget):
+        envelope = await _call(
+            HandoffTool(str(roles)), Caller(), agent="role-b", prompt="smoke"
+        )
+
+    assert envelope["status"] == "done"
+    env = resolve.call_args.kwargs["env"]
+    assert "SR2_ACTIVE_MODEL_FILE" not in env
+    assert env["SR2_HOME"] == str(roles)

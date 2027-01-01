@@ -1301,3 +1301,55 @@ class TestAC7LedgerSurvivesSuccess:
         notices = _failure_notices(h)
         assert len(notices) == 2
         assert "brandnew" in notices[1]
+
+
+# ---------------------------------------------------------------------------
+# spc-1205 (AC2-r1 / AC39a): the engine forwards the poll's `now` into
+# claim_async so the store's due-ness guard is live on the engine path.
+# ---------------------------------------------------------------------------
+
+class TestClaimNowForwarding:
+    async def test_poll_passes_its_now_to_claim_async(self, tmp_path):
+        """AC2-r1: _poll_once drives claim_async with the poll clock's now.
+
+        One due row (past next_run_at, first seen) and one future row
+        (next_run_at after the poll clock).  The wrapped claim_async
+        records the `now` keyword it receives: the due row must be
+        claimed and executed with now == the poll clock's value, and the
+        future row must never be claimed, its next_run_at untouched.
+        Red on base: base claim_async takes no `now` parameter and the
+        engine forwards none.
+        """
+        h = Harness(tmp_path)
+        h.command_file("due", PAST, cron="* * * * *")
+        future_at = datetime(2026, 10, 20, 13, 0, 0, tzinfo=UTC)
+        h.command_file(
+            "future", f'next_run_at: "{future_at.isoformat()}"', cron="* * * * *"
+        )
+        future_path = h.dir / "future.md"
+        future_before = future_path.read_bytes()
+
+        recorded: list[tuple[str, object]] = []
+        original_claim_async = h.store.claim_async
+
+        async def recording_claim_async(schedule_id, platform=None, **kwargs):
+            recorded.append((schedule_id, kwargs.get("now")))
+            return await original_claim_async(schedule_id, platform, **kwargs)
+
+        h.store.claim_async = recording_claim_async
+
+        await h.poll_at(NOW)
+
+        # The poll's now reached claim_async for the due row.
+        assert ("due", NOW) in recorded
+        assert all(now == NOW for _sid, now in recorded)
+        assert h.fired("due") == 1
+        row = h.store.get("due")
+        assert row.last_run_at == NOW and row.last_status == "ok"
+
+        # The future row was never claimed: no claim attempt, no marker,
+        # and its file (next_run_at still in the future) is untouched.
+        assert [sid for sid, _now in recorded if sid == "future"] == []
+        assert h.fired("future") == 0
+        assert future_path.read_bytes() == future_before
+        assert h.store.get("future").next_run_at == future_at

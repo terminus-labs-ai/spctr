@@ -31,8 +31,15 @@ def test_terminal_input_schema_requires_command() -> None:
     from spctr.tools.builtins.terminal import TerminalTool
 
     schema = TerminalTool.input_schema
-    assert "command" in schema.get("properties", {})
-    assert "command" in schema.get("required", [])
+    assert schema["properties"]["command"] == {
+        "type": "string",
+        "description": "The shell command to execute.",
+    }
+    assert schema["properties"]["timeout"] == {
+        "type": "number",
+        "description": "Optional per-call execution time limit in seconds.",
+    }
+    assert schema["required"] == ["command"]
 
 
 # ---------------------------------------------------------------------------
@@ -97,6 +104,73 @@ async def test_bash_alias_not_offered_without_terminal() -> None:
     reg.register_from_class_path("spctr.tools.builtins.file_read.FileReadTool")
     assert "bash" not in reg
     assert "terminal" not in reg
+
+
+# ---------------------------------------------------------------------------
+# Per-call timeout (spctr-174)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["terminal", "bash"])
+async def test_registry_accepts_per_call_timeout(name: str) -> None:
+    """AC1-r1/r2: a model-supplied timeout no longer kills dispatch."""
+    reg = ToolRegistry()
+    reg.register_from_class_path(
+        "spctr.tools.builtins.terminal.TerminalTool",
+        {"timeout": 0.1},
+    )
+
+    result = await reg.execute(name, {"command": "echo ok", "timeout": 5})
+
+    assert result == "ok\n"
+
+
+@pytest.mark.asyncio
+async def test_per_call_timeout_preserves_partial_output_and_kills_children() -> None:
+    """AC1-r3: the per-call budget uses the existing timeout cleanup path."""
+    reg = ToolRegistry()
+    reg.register_from_class_path(
+        "spctr.tools.builtins.terminal.TerminalTool",
+        {"timeout": 60},
+    )
+    token = _new_cleanup_token()
+
+    with pytest.raises(TimeoutError) as exc_info:
+        await reg.execute(
+            "terminal",
+            {
+                "command": f"echo $((21+21)); sh -c 'sleep {token}'",
+                "timeout": 0.2,
+            },
+        )
+
+    message = str(exc_info.value)
+    assert "timed out after 0.2s" in message
+    assert "42" in message
+    assert await _wait_no_pids(token) == []
+
+
+@pytest.mark.asyncio
+async def test_omitted_per_call_timeout_uses_constructor_budget() -> None:
+    """A direct call without timeout retains the constructor's time limit."""
+    from spctr.tools.builtins.terminal import TerminalTool
+
+    tool = TerminalTool(timeout=0.2)
+
+    with pytest.raises(TimeoutError, match="timed out after 0.2s"):
+        await tool(command="echo $((21+21)); sleep 10")
+
+
+@pytest.mark.asyncio
+async def test_longer_per_call_timeout_returns_full_output() -> None:
+    """A longer budget lets a command that outlives the default finish."""
+    from spctr.tools.builtins.terminal import TerminalTool
+
+    result = await TerminalTool(timeout=0.1)(
+        command="sleep 0.3; echo $((21+21))", timeout=2
+    )
+
+    assert result == "42\n"
 
 
 # ---------------------------------------------------------------------------

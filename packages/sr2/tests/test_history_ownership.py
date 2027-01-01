@@ -1016,7 +1016,9 @@ class _RecordingSummaryLLM(_SummaryLLM):
     async def complete(self, request):
         from conftest import make_completion_response
 
-        self.summary_inputs.append(request.messages[0].content[0].text)
+        text = request.messages[0].content[0].text
+        transcript = text.split("<transcript>\n", 1)[1].rsplit("\n</transcript>", 1)[0]
+        self.summary_inputs.append(transcript)
         return make_completion_response(self.summary)
 
 
