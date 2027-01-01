@@ -48,6 +48,11 @@ class ServeConfig(BaseModel):
         unauthorized_error: 401 message for a wrong or absent bearer token.
         turn_error: 500 message when the agent turn fails; the response
                never carries exception detail.
+        turn_in_flight_error: 409 message when a second send targets a
+               session with a turn in flight. ``{session}`` is replaced
+               with the endpoint session key.
+        no_turn_error: 409 message when interrupt is requested with no
+               turn in flight. ``{session}`` is replaced with the key.
     """
 
     token: str = ""
@@ -61,6 +66,10 @@ class ServeConfig(BaseModel):
     no_user_message_error: str = "Request must include a non-empty user message."
     unauthorized_error: str = "Invalid or missing API key."
     turn_error: str = "The agent failed to complete this turn."
+    turn_in_flight_error: str = (
+        "A turn is already in flight for session {session}."
+    )
+    no_turn_error: str = "No turn is in flight for session {session}."
 
     @field_validator("token", mode="before")
     @classmethod

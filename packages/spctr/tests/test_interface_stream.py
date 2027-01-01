@@ -3,8 +3,8 @@ emits content chunks and terminates with ``[DONE]`` (FR-1, afterlife-55).
 
 Also proven here: companion markup is stripped from streamed deltas even
 when a tag straddles delta boundaries; a failing turn discloses nothing;
-a client disconnect mid-stream cancels the run server-side and the server
-keeps serving (NFR no-crash, inferred, confirmed 2026-12-30).
+and a client disconnect mid-stream leaves the hub-owned run running
+(spctr-179, FR-4).
 """
 from __future__ import annotations
 
@@ -82,7 +82,7 @@ class HangingStreamingSession:
             if len(self.received) > 1:
                 yield AgentTextDelta(text="all good")
                 return
-            self.inner_task = asyncio.create_task(asyncio.sleep(60))
+            self.inner_task = asyncio.create_task(asyncio.sleep(0.05))
             try:
                 await self.inner_task
             except asyncio.CancelledError:
@@ -224,7 +224,7 @@ async def test_failed_streaming_turn_discloses_nothing_and_still_finishes():
 
 
 # ---------------------------------------------------------------------------
-# AC2-r2 — client disconnect mid-stream cancels the run; server keeps serving
+# AC3 — client disconnect does not cancel the hub-owned run (FR-4)
 # ---------------------------------------------------------------------------
 
 
@@ -236,7 +236,7 @@ async def _until(predicate, timeout_s: float = 5.0) -> None:
         await asyncio.sleep(0.01)
 
 
-async def test_client_disconnect_mid_stream_cancels_run_and_keeps_serving():
+async def test_client_disconnect_mid_stream_leaves_run_and_keeps_serving():
     session = HangingStreamingSession()
     async with TestClient(TestServer(_app(session))) as client:
         response = await client.post(
@@ -248,14 +248,14 @@ async def test_client_disconnect_mid_stream_cancels_run_and_keeps_serving():
         await response.content.readline()
         response.close()
 
-        # The run was cancelled server-side: the session observed the
-        # teardown and the turn's work did not survive it.
+        # The requester is gone, but the hub-owned turn continues: the inner
+        # sleep finishes naturally and the final delta is still produced.
         await _until(lambda: session.generator_closed)
-        assert session.cancelled
-        assert session.inner_task is not None and session.inner_task.cancelled()
+        assert not session.cancelled
+        assert not session.inner_task.cancelled()
+        assert session.received == ["hi"]
 
-        # No orphaned handler writing into a dead socket, and the server
-        # keeps serving: a fresh request completes normally.
+        # The server keeps serving: a fresh request completes normally.
         followup = await client.post(
             _URL, json=_chat_body("still there?", stream=True), headers=_AUTH
         )

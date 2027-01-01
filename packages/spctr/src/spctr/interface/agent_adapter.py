@@ -37,10 +37,26 @@ class RuntimeTurnRunner:
     def stream_turn(
         self, session: Any, user_text: str
     ) -> AsyncIterator[AgentEvent]:
-        # Delegated directly (no wrapper generator) so a cancelled handler
-        # task delivers GeneratorExit straight into the session's stream
-        # generator, whose own cleanup cancels the in-flight turn.
-        return session.stream_message(user_text)
+        # Delegated directly (no wrapper generator) so cancellation of the
+        # hub-owned turn reaches the session's stream generator and its
+        # cleanup cancels the in-flight work.
+        if hasattr(session, "stream_message"):
+            return session.stream_message(user_text)
+        # Small endpoint fakes and embedders may implement only the
+        # run_turn seam.  Preserve that seam by adapting its result into
+        # the event stream the hub consumes.
+        return self._run_turn_events(session, user_text)
+
+    async def _run_turn_events(
+        self, session: Any, user_text: str
+    ) -> AsyncIterator[AgentEvent]:
+        """Adapt a non-streaming session's final result to agent events."""
+        from spctr.events import AgentDone, AgentTextDelta
+
+        result = await self.run_turn(session, user_text)
+        if result:
+            yield AgentTextDelta(text=result)
+        yield AgentDone(tool_calls_executed=0)
 
 
 class RuntimeSessionFactory:
