@@ -280,7 +280,7 @@ class GenerateImageTool:
         return {
             "1": {
                 "class_type": "UNETLoader",
-                "inputs": {"unet_name": models["unet"]},
+                "inputs": {"unet_name": models["unet"], "weight_dtype": "default"},
             },
             "2": {
                 "class_type": "CLIPLoader",
