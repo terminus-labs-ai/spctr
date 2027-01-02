@@ -55,7 +55,7 @@ def full_object_info() -> dict:
             "input": {"required": {"unet_name": [["qwen_image_2.1_int8_convrot.safetensors"], {}]}}
         },
         "CLIPLoader": {
-            "input": {"required": {"clip_name": [["qwen3vl_8b"], {}]}}
+            "input": {"required": {"clip_name": [["qwen3vl_8b_int8_convrot.safetensors"], {}]}}
         },
         "VAELoader": {
             "input": {"required": {"vae_name": [["qwen_image_2.1_vae_bf16"], {}]}}
@@ -108,7 +108,7 @@ async def test_successful_render_appends_one_line_with_all_fields(tmp_path):
     assert line["rewriter"] == "none"
     assert line["model_files"] == {
         "unet": "qwen_image_2.1_int8_convrot.safetensors",
-        "text_encoder": "qwen3vl_8b",
+        "text_encoder": "qwen3vl_8b_int8_convrot.safetensors",
         "vae": "qwen_image_2.1_vae_bf16",
     }
     assert line["comfyui_url"] == "http://192.168.50.233:8188"

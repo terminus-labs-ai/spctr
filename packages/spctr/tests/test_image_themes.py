@@ -27,7 +27,7 @@ def test_packaged_catalog_is_valid() -> None:
     assert general.kind == "qwen_image"
     assert general.models == {
         "unet": "qwen_image_2.1_int8_convrot.safetensors",
-        "text_encoder": "qwen3vl_8b",
+        "text_encoder": "qwen3vl_8b_int8_convrot.safetensors",
         "vae": "qwen_image_2.1_vae_bf16",
     }
     assert general.frames["portrait"].size == (832, 1216)

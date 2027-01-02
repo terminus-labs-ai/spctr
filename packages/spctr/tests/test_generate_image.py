@@ -63,7 +63,7 @@ def full_object_info() -> dict:
             "input": {"required": {"unet_name": [["qwen_image_2.1_int8_convrot.safetensors"], {}]}}
         },
         "CLIPLoader": {
-            "input": {"required": {"clip_name": [["qwen3vl_8b"], {}]}}
+            "input": {"required": {"clip_name": [["qwen3vl_8b_int8_convrot.safetensors"], {}]}}
         },
         "VAELoader": {
             "input": {"required": {"vae_name": [["qwen_image_2.1_vae_bf16"], {}]}}
@@ -306,7 +306,7 @@ async def test_render_returns_image_path_with_delivery_suffix(tool):
     assert loaders["UNETLoader"]["unet_name"] == (
         "qwen_image_2.1_int8_convrot.safetensors"
     )
-    assert loaders["CLIPLoader"]["clip_name"] == "qwen3vl_8b"
+    assert loaders["CLIPLoader"]["clip_name"] == "qwen3vl_8b_int8_convrot.safetensors"
     assert loaders["CLIPLoader"]["type"] == "qwen_image"
     assert loaders["VAELoader"]["vae_name"] == "qwen_image_2.1_vae_bf16"
 
