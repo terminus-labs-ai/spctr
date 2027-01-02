@@ -5,8 +5,8 @@ The tool contract (theme-catalog era):
 - Themes resolve from the packaged catalog; unknown or non-allowed themes
   are refused before any ComfyUI contact.
 - The live ComfyUI is validated via /object_info before any render.
-- This slice has no render path: a fully validated qwen_image theme
-  returns the no-render-path error (slice 2, spctr-201, lands it).
+- A validated qwen_image theme renders through the qwen_image workflow
+  builder; other kinds keep the no-render-path error.
 
 ComfyUIClient is mocked at the method boundary (is_available, object_info,
 generate) — all tests are offline.
@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
-from spctr.tools.builtins.comfyui_client import ComfyUIClient
+from spctr.tools.builtins.comfyui_client import ComfyUIError, ComfyUIClient
 from spctr.tools.builtins.generate_image import GenerateImageTool
 
 GENERAL = "general"
@@ -201,8 +201,8 @@ async def test_missing_theme_and_no_default_refusal():
 async def test_default_theme_used_when_call_omits_theme(tool):
     mock_client(tool)
     result = await tool(intent="a cat")
-    assert "no render path" in result  # resolution passed; render path is slice 2
-    tool.client.object_info.assert_awaited_once()
+    assert str(Path("/tmp/test_images/result.png")) in result  # render path ran
+    tool.client.generate.assert_awaited_once()
 
 
 # -- Live validation refusals (AC2) --
@@ -261,16 +261,142 @@ async def test_missing_model_file_beats_render(tool):
     tool.client.generate.assert_not_called()
 
 
-# -- No render path (slice 2 lands it) --
+# -- Render path (AC3, slice 2) --
+
+def _submitted_workflow(tool: GenerateImageTool) -> dict:
+    """The workflow dict the tool submitted to client.generate."""
+    return tool.client.generate.await_args.args[0]
+
 
 @pytest.mark.asyncio
-async def test_validated_theme_returns_no_render_path(tool):
-    """A fully validated qwen_image theme answers the no-render-path error."""
+async def test_render_returns_image_path_with_delivery_suffix(tool):
+    """AC3-r1: mocked-healthy render returns the image path + delivery
+    instruction; the submitted workflow carries the theme's declared model
+    files as separate loader nodes."""
     mock_client(tool)
-    result = await tool(intent="a cat")
+    result = await tool(intent="Miranda on a rainy rooftop", theme=GENERAL)
+
+    image_path = Path("/tmp/test_images/result.png")
+    assert result == f"{image_path}\n{tool._delivery_suffix()}"
+    tool.client.generate.assert_awaited_once()
+
+    workflow = _submitted_workflow(tool)
+    loaders = {
+        node["class_type"]: node["inputs"] for node in workflow.values()
+    }
+    assert loaders["UNETLoader"]["unet_name"] == (
+        "qwen_image_2.1_int8_convrot.safetensors"
+    )
+    assert loaders["CLIPLoader"]["clip_name"] == "qwen3vl_8b"
+    assert loaders["CLIPLoader"]["type"] == "qwen_image"
+    assert loaders["VAELoader"]["vae_name"] == "qwen_image_2.1_vae_bf16"
+
+
+@pytest.mark.asyncio
+async def test_render_scenario_frame_sets_latent_size(tool):
+    """AC3-r2: scenario='portrait' sizes the latent node from the theme frame."""
+    mock_client(tool)
+    await tool(intent="Miranda on a rainy rooftop", theme=GENERAL, scenario="portrait")
+
+    latent = next(
+        node["inputs"]
+        for node in _submitted_workflow(tool).values()
+        if node["class_type"] == "EmptySD3LatentImage"
+    )
+    assert (latent["width"], latent["height"]) == (832, 1216)
+    assert latent["batch_size"] == 1
+
+
+@pytest.mark.asyncio
+async def test_render_sampler_settings_come_from_theme(tool):
+    """Sampler node values come from theme.sampler; denoise is 1.0."""
+    mock_client(tool)
+    await tool(intent="a cat", theme=GENERAL)
+
+    ksampler = next(
+        node["inputs"]
+        for node in _submitted_workflow(tool).values()
+        if node["class_type"] == "KSampler"
+    )
+    assert ksampler["steps"] == 20
+    assert ksampler["cfg"] == 2.5
+    assert ksampler["sampler_name"] == "euler"
+    assert ksampler["scheduler"] == "normal"
+    assert ksampler["denoise"] == 1.0
+    assert 1 <= ksampler["seed"] <= 2**32 - 1
+
+
+@pytest.mark.asyncio
+async def test_render_unknown_scenario_refuses_with_available_frames(tool):
+    """Unknown scenario names it and lists the theme's frames; no render."""
+    mock_client(tool)
+    result = await tool(intent="a cat", theme=GENERAL, scenario="banner")
     assert result == (
-        f"Error: theme '{GENERAL}' has no render path implemented yet "
-        "(kind 'qwen_image')."
+        f"Error: theme '{GENERAL}' has no frame 'banner'. "
+        "Available frames: landscape, portrait, square."
+    )
+    tool.client.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_render_default_scenario_is_square(tool):
+    """Omitted scenario resolves to the theme's 'square' frame."""
+    mock_client(tool)
+    await tool(intent="a cat", theme=GENERAL)
+
+    latent = next(
+        node["inputs"]
+        for node in _submitted_workflow(tool).values()
+        if node["class_type"] == "EmptySD3LatentImage"
+    )
+    assert (latent["width"], latent["height"]) == (1024, 1024)
+
+
+@pytest.mark.asyncio
+async def test_comfyui_rejection_returns_failure_message(tool):
+    """AC3-r3: ComfyUI rejecting the workflow surfaces its message verbatim."""
+    mock_client(tool)
+    tool.client.generate = AsyncMock(
+        side_effect=ComfyUIError("ComfyUI execution failed: invalid node")
+    )
+    result = await tool(intent="a cat", theme=GENERAL)
+    assert result == "Image generation failed: ComfyUI execution failed: invalid node"
+
+
+@pytest.mark.asyncio
+async def test_poll_timeout_returns_existing_message(tool):
+    """AC3-r4: exceeding max_poll_time keeps the existing timeout message."""
+    mock_client(tool)
+    tool.client.generate = AsyncMock(side_effect=TimeoutError("too slow"))
+    result = await tool(intent="a cat", theme=GENERAL)
+    assert result == "Image generation timed out. Try again with a simpler intent."
+
+
+@pytest.mark.asyncio
+async def test_non_qwen_kind_still_has_no_render_path(tmp_path):
+    """Dispatch on theme.kind: only qwen_image renders; other kinds keep the
+    no-render-path error."""
+    catalog = tmp_path / "themes.yaml"
+    catalog.write_text(
+        "themes:\n"
+        "  legacy:\n"
+        "    name: legacy\n"
+        "    description: some other kind\n"
+        "    kind: sdxl\n"
+        "    models: {}\n"
+        "    prompt_recipe: n/a\n"
+        "    sampler: {}\n"
+        "    frames: {}\n"
+    )
+    tool = make_tool(
+        catalog_path=catalog,
+        themes=["legacy"],
+        default_theme="legacy",
+    )
+    mock_client(tool, object_info={})
+    result = await tool(intent="a cat", theme="legacy")
+    assert result == (
+        "Error: theme 'legacy' has no render path implemented yet (kind 'sdxl')."
     )
     tool.client.generate.assert_not_called()
 

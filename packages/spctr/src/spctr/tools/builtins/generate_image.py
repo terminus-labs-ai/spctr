@@ -21,6 +21,7 @@ choice.
 from __future__ import annotations
 
 import logging
+import random
 from pathlib import Path
 
 from spctr.interfaces.interface_tools import current_interface_tool
@@ -48,6 +49,16 @@ def _content_level_rank(level: str) -> int:
     """
     return _CONTENT_LEVELS.get(level.lower(), 0)
 
+
+# ---------------------------------------------------------------------------
+# Prompt constants — until slice 3 routes them through the theme recipe
+# ---------------------------------------------------------------------------
+
+DEFAULT_NEGATIVE = (
+    "low quality, blurry, ugly, deformed, bad anatomy, disfigured, "
+    "bad proportions, extra limbs, poorly drawn face, poorly drawn hands, "
+    "watermark, text, signature, jpeg artifacts"
+)
 
 # ---------------------------------------------------------------------------
 # Per-kind handler tables — the only theme knowledge the tool keeps in code
@@ -214,75 +225,68 @@ class GenerateImageTool:
 
     # -- workflow builders --
 
-    def _build_text2img_workflow(
+    def _build_qwen_image_workflow(
         self,
+        theme: ThemeFragment,
         positive_prompt: str,
         negative_prompt: str,
         seed: int,
+        width: int,
+        height: int,
     ) -> dict:
-        """Build a basic SDXL text-to-image workflow.
-
-        Dead since the theme-catalog rework (the schema no longer carries the
-        checkpoint-era config this reads); kept in place until slice 2
-        replaces it with the per-kind builders.
-        """
+        """Loader nodes from theme.models; sampler nodes from theme.sampler."""
+        models = theme.models
+        sampler = theme.sampler
         return {
+            "1": {
+                "class_type": "UNETLoader",
+                "inputs": {"unet_name": models["unet"]},
+            },
+            "2": {
+                "class_type": "CLIPLoader",
+                "inputs": {
+                    "clip_name": models["text_encoder"],
+                    "type": "qwen_image",
+                },
+            },
             "3": {
+                "class_type": "VAELoader",
+                "inputs": {"vae_name": models["vae"]},
+            },
+            "4": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"text": positive_prompt, "clip": ["2", 0]},
+            },
+            "5": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"text": negative_prompt, "clip": ["2", 0]},
+            },
+            "6": {
+                "class_type": "EmptySD3LatentImage",
+                "inputs": {"width": width, "height": height, "batch_size": 1},
+            },
+            "7": {
                 "class_type": "KSampler",
                 "inputs": {
                     "seed": seed,
-                    "steps": self.steps,
-                    "cfg": self.cfg,
-                    "sampler_name": "euler",
-                    "scheduler": "normal",
+                    "steps": sampler["steps"],
+                    "cfg": sampler["cfg"],
+                    "sampler_name": sampler["sampler_name"],
+                    "scheduler": sampler["scheduler"],
                     "denoise": 1.0,
-                    "model": ["4", 0],
-                    "positive": ["6", 0],
-                    "negative": ["7", 0],
-                    "latent_image": ["5", 0],
-                },
-            },
-            "4": {
-                "class_type": "CheckpointLoaderSimple",
-                "inputs": {
-                    "ckpt_name": self.checkpoint,
-                },
-            },
-            "5": {
-                "class_type": "EmptyLatentImage",
-                "inputs": {
-                    "width": self.width,
-                    "height": self.height,
-                    "batch_size": 1,
-                },
-            },
-            "6": {
-                "class_type": "CLIPTextEncode",
-                "inputs": {
-                    "text": positive_prompt,
-                    "clip": ["4", 1],
-                },
-            },
-            "7": {
-                "class_type": "CLIPTextEncode",
-                "inputs": {
-                    "text": negative_prompt,
-                    "clip": ["4", 1],
+                    "model": ["1", 0],
+                    "positive": ["4", 0],
+                    "negative": ["5", 0],
+                    "latent_image": ["6", 0],
                 },
             },
             "8": {
                 "class_type": "VAEDecode",
-                "inputs": {
-                    "samples": ["3", 0],
-                    "vae": ["4", 2],
-                },
+                "inputs": {"samples": ["7", 0], "vae": ["3", 0]},
             },
             "9": {
                 "class_type": "SaveImage",
-                "inputs": {
-                    "filename_prefix": "spctr",
-                    "images": ["8", 0],
-                },
+                "inputs": {"filename_prefix": "spctr", "images": ["8", 0]},
             },
         }
 
@@ -375,14 +379,39 @@ class GenerateImageTool:
 
             # -- render --
 
+            if frag.kind != "qwen_image":
+                return (
+                    f"Error: theme '{frag.name}' has no render path implemented "
+                    f"yet (kind '{frag.kind}')."
+                )
+
+            # Frame resolution through the theme's frames (default square).
+            scenario_name = scenario if scenario is not None else "square"
+            if scenario_name not in frag.frames:
+                available = ", ".join(sorted(frag.frames))
+                return (
+                    f"Error: theme '{frag.name}' has no frame "
+                    f"'{scenario_name}'. Available frames: {available}."
+                )
+            width, height = frag.frames[scenario_name].size
+
+            # Seed is per-call random; the fixed-seed config is gone with the
+            # checkpoint era. Slice 3 routes the prompts through the recipe —
+            # the raw intent and DEFAULT_NEGATIVE stand in until then.
+            seed = random.randint(1, 2**32 - 1)
+
+            workflow = self._build_qwen_image_workflow(
+                frag, intent, DEFAULT_NEGATIVE, seed, width, height,
+            )
             logger.info(
                 "Submitting image generation: intent=%s, theme=%s, kind=%s",
                 intent[:80], frag.name, frag.kind,
             )
-            return (
-                f"Error: theme '{frag.name}' has no render path implemented "
-                f"yet (kind '{frag.kind}')."
+
+            image_path = await self.client.generate(
+                workflow, self.output_dir, prefix="spctr"
             )
+            return f"{image_path}\n{self._delivery_suffix()}"
 
         except ComfyUIError as exc:
             logger.error("ComfyUI error during image generation: %s", exc)
