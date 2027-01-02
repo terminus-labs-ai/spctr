@@ -74,10 +74,21 @@ spctr my-config.yaml --trace "list files in /tmp"
 
 | Command | Action |
 |---------|--------|
+| `/quit` | Exit |
+| `/exit` | Exit |
+| `/new` | Start a new session |
 | `/help` | Show available commands |
 | `/tools` | List registered tools |
-| `/new` | Start a new session |
-| `/quit` | Exit |
+| `/history` | Show conversation history |
+| `/context` | Show session id, message count and estimated context tokens |
+| `/save [path]` | Save session to JSON (default: `~/.spctr/session.json`) |
+| `/load <path>` | Load session from JSON |
+| `/resume` | List archived sessions, or take one over |
+| `/resume more` | Page forward through the last `/resume` listing |
+| `/resume back` | Page back through the last `/resume` listing |
+| `/model [name]` | List models, or switch the active one |
+| `/queue` | List queued messages (typed while a turn is active) |
+| `/queue clear` | Discard all queued messages |
 
 Ctrl+C during a response interrupts the current stream and re-prompts.
 
