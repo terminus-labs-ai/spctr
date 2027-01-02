@@ -2,19 +2,13 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import Any
-
 import pytest
-
 from spctr.tools.builtins.workflow_loader import (
     PatchMap,
     apply_patches,
     build_workflow,
     load_template,
 )
-
 
 # -- load_template --
 
@@ -133,96 +127,3 @@ def test_build_workflow_unknown_modality():
         build_workflow("img2img")
 
 
-# -- Round-trip equivalence with _build_text2img_workflow --
-
-def test_template_matches_built_workflow():
-    """The seeded template + patches should match _build_text2img_workflow output."""
-    from spctr.tools.builtins.generate_image import GenerateImageTool
-
-    tool = GenerateImageTool(
-        checkpoint="SDXL\\dreamshaperXL_alpha2Xl10.safetensors",
-        width=1024,
-        height=1024,
-        steps=28,
-        cfg=7.0,
-    )
-
-    positive = "a test prompt"
-    negative = "blurry, ugly"
-    seed = 42
-
-    # Build via the old method
-    built = tool._build_text2img_workflow(positive, negative, seed)
-
-    # Build via template + patches
-    patches: PatchMap = {
-        ("3", "seed"): seed,
-        ("6", "text"): positive,
-        ("7", "text"): negative,
-    }
-    patched = build_workflow("txt2img", patches)
-
-    assert patched == built, (
-        "Template+patches output differs from _build_text2img_workflow. "
-        "Diff:\n" + _diff_dicts(patched, built)
-    )
-
-
-def test_template_matches_custom_checkpoint():
-    """Template with checkpoint patch matches built workflow with custom checkpoint."""
-    from spctr.tools.builtins.generate_image import GenerateImageTool
-
-    tool = GenerateImageTool(
-        checkpoint="custom_model.safetensors",
-        width=768,
-        height=768,
-        steps=20,
-        cfg=5.0,
-    )
-
-    built = tool._build_text2img_workflow("prompt", "neg", 99)
-
-    patches: PatchMap = {
-        ("3", "seed"): 99,
-        ("3", "steps"): 20,
-        ("3", "cfg"): 5.0,
-        ("4", "ckpt_name"): "custom_model.safetensors",
-        ("5", "width"): 768,
-        ("5", "height"): 768,
-        ("6", "text"): "prompt",
-        ("7", "text"): "neg",
-    }
-    patched = build_workflow("txt2img", patches)
-
-    assert patched == built
-
-
-def _diff_dicts(a: Any, b: Any, path: str = "") -> str:
-    """Minimal diff helper for debug output."""
-    if a == b:
-        return ""
-    if type(a) != type(b):
-        return f"Type mismatch at {path or 'root'}: {type(a)} vs {type(b)}"
-    if isinstance(a, dict):
-        all_keys = sorted(set(list(a.keys()) + list(b.keys())))
-        diffs = []
-        for k in all_keys:
-            if k not in b:
-                diffs.append(f"  {path}.{k}: present in A, missing in B")
-            elif k not in a:
-                diffs.append(f"  {path}.{k}: missing in A, present in B")
-            else:
-                sub = _diff_dicts(a[k], b[k], f"{path}.{k}")
-                if sub:
-                    diffs.append(sub)
-        return "\n".join(diffs)
-    if isinstance(a, list):
-        if len(a) != len(b):
-            return f"List length mismatch at {path}: {len(a)} vs {len(b)}"
-        diffs = []
-        for i, (ai, bi) in enumerate(zip(a, b)):
-            sub = _diff_dicts(ai, bi, f"{path}[{i}]")
-            if sub:
-                diffs.append(sub)
-        return "\n".join(diffs)
-    return f"Value mismatch at {path or 'root'}: {a!r} vs {b!r}"

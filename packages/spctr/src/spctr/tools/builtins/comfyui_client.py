@@ -181,6 +181,10 @@ class ComfyUIClient:
 
     # -- convenience: full generate cycle --
 
+    async def object_info(self) -> dict:
+        """Return the full /object_info node catalogue. Raises ComfyUIError on failure."""
+        return await self._get("/object_info")
+
     async def generate(
         self, workflow: dict, output_dir: Path, prefix: str = "img"
     ) -> Path:

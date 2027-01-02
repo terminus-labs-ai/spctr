@@ -1,37 +1,67 @@
-"""Tests for the GenerateImageTool — contract flip (intent + tool-owned negative).
+"""Tests for the GenerateImageTool — theme catalog, resolution and refusals.
 
-The tool contract:
-- Agent sends `intent` (natural-language description), not a literal SDXL prompt.
-- `negative_prompt` is tool-owned per checkpoint — not in the input schema.
-- `scenario` replaces the legacy free-text `style` param.
+The tool contract (theme-catalog era):
+- Agent sends `intent` plus optional `theme`/`scenario` — never model names.
+- Themes resolve from the packaged catalog; unknown or non-allowed themes
+  are refused before any ComfyUI contact.
+- The live ComfyUI is validated via /object_info before any render.
+- This slice has no render path: a fully validated qwen_image theme
+  returns the no-render-path error (slice 2, spctr-201, lands it).
+
+ComfyUIClient is mocked at the method boundary (is_available, object_info,
+generate) — all tests are offline.
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
-
+from spctr.tools.builtins.comfyui_client import ComfyUIClient
 from spctr.tools.builtins.generate_image import GenerateImageTool
-from spctr.tools.builtins.comfyui_client import ComfyUIClient, ImageRef
+
+GENERAL = "general"
+
+
+def make_tool(**overrides) -> GenerateImageTool:
+    params: dict = {
+        "comfyui_url": "http://192.168.50.233:8188",
+        "output_dir": "/tmp/test_images",
+    }
+    params.update(overrides)
+    return GenerateImageTool(**params)
 
 
 @pytest.fixture
 def tool() -> GenerateImageTool:
-    return GenerateImageTool(
-        comfyui_url="http://192.168.50.233:8188",
-        checkpoint="test.safetensors",
-        style_prompt="anime style, detailed",
-        width=1024,
-        height=1024,
-        steps=28,
-        cfg=7.0,
-        output_dir="/tmp/test_images",
-    )
+    return make_tool(themes=[GENERAL], default_theme=GENERAL)
 
 
-# -- Class attributes --
+def full_object_info() -> dict:
+    """A /object_info catalogue containing everything the general theme needs."""
+    return {
+        "UNETLoader": {
+            "input": {"required": {"unet_name": [["qwen_image_2.1_int8_convrot.safetensors"], {}]}}
+        },
+        "CLIPLoader": {
+            "input": {"required": {"clip_name": [["qwen3vl_8b"], {}]}}
+        },
+        "VAELoader": {
+            "input": {"required": {"vae_name": [["qwen_image_2.1_vae_bf16"], {}]}}
+        },
+        "CLIPTextEncode": {"input": {"required": {"text": ["STRING", {"forceInput": True}]}}},
+        "KSampler": {"input": {"required": {"seed": ["INT", {}]}}},
+        "EmptySD3LatentImage": {"input": {"required": {"width": ["INT", {}]}}},
+    }
+
+
+def mock_client(tool: GenerateImageTool, *, available: bool = True, object_info: dict | None = None) -> None:
+    tool.client.is_available = AsyncMock(return_value=available)
+    tool.client.object_info = AsyncMock(return_value=object_info if object_info is not None else full_object_info())
+    tool.client.generate = AsyncMock(return_value=Path("/tmp/test_images/result.png"))
+
+
+# -- Class attributes / schema --
 
 def test_tool_class_attributes():
     assert GenerateImageTool.name == "generate_image"
@@ -43,279 +73,236 @@ def test_tool_input_schema():
     schema = GenerateImageTool.input_schema
     assert schema["type"] == "object"
     assert "intent" in schema["properties"]
+    assert "theme" in schema["properties"]
     assert "scenario" in schema["properties"]
-    # negative_prompt is tool-owned — NOT in the input schema
-    assert "negative_prompt" not in schema["properties"]
-    # Legacy 'style' param replaced by 'scenario'
-    assert "style" not in schema["properties"]
+    # Legacy checkpoint-era params are gone from the agent-facing schema
+    for legacy in ("checkpoint", "reference_image", "prompt", "style", "width", "height"):
+        assert legacy not in schema["properties"]
 
 
 def test_tool_description_mentions_intent():
-    """Tool description states intent is not a literal SDXL prompt."""
     desc = GenerateImageTool.description.lower()
     assert "intent" in desc
     assert "not" in desc and "literal" in desc
 
 
-def test_tool_description_mentions_negative_owned():
-    """Tool description states negative prompt is tool-owned."""
+def test_tool_description_mentions_theme():
     desc = GenerateImageTool.description.lower()
-    assert "negative" in desc
-    assert "tool" in desc and ("owned" in desc or "managed" in desc)
+    assert "theme" in desc
 
 
-# -- Prompt assembly --
-
-def test_assemble_prompt_basic(tool):
-    result = tool._assemble_prompt("a cat", None)
-    assert "a cat" in result
-    assert "anime style, detailed" in result  # style_prompt always added
-
-
-def test_assemble_prompt_with_scenario(tool):
-    result = tool._assemble_prompt("a cat", "selfie")
-    assert "a cat" in result
-    assert "selfie style" in result
-    assert "anime style, detailed" in result
-
-
-def test_assemble_prompt_unknown_scenario(tool):
-    """Unknown scenario is silently ignored (only adds intent + style_prompt)."""
-    result = tool._assemble_prompt("a cat", "unknown")
-    assert "a cat" in result
-    assert "anime style, detailed" in result
-
-
-def test_assemble_prompt_no_style_prompt():
-    """When no style_prompt is set, only intent appears."""
-    tool = GenerateImageTool(style_prompt="")
-    result = tool._assemble_prompt("a cat", None)
-    assert result == "a cat"
-
-
-# -- Workflow builder --
-
-def test_build_text2img_workflow(tool):
-    workflow = tool._build_text2img_workflow("positive", "negative", 42)
-
-    # Check all expected nodes exist
-    assert "3" in workflow  # KSampler
-    assert "4" in workflow  # CheckpointLoaderSimple
-    assert "5" in workflow  # EmptyLatentImage
-    assert "6" in workflow  # CLIPTextEncode (positive)
-    assert "7" in workflow  # CLIPTextEncode (negative)
-    assert "8" in workflow  # VAEDecode
-    assert "9" in workflow  # SaveImage
-
-    # Verify class types
-    assert workflow["3"]["class_type"] == "KSampler"
-    assert workflow["4"]["class_type"] == "CheckpointLoaderSimple"
-    assert workflow["5"]["class_type"] == "EmptyLatentImage"
-    assert workflow["6"]["class_type"] == "CLIPTextEncode"
-    assert workflow["8"]["class_type"] == "VAEDecode"
-    assert workflow["9"]["class_type"] == "SaveImage"
-
-    # Verify inputs are wired correctly
-    sampler = workflow["3"]["inputs"]
-    assert sampler["seed"] == 42
-    assert sampler["steps"] == 28
-    assert sampler["cfg"] == 7.0
-    assert sampler["model"] == ["4", 0]
-    assert sampler["positive"] == ["6", 0]
-    assert sampler["negative"] == ["7", 0]
-
-    # Verify checkpoint name
-    assert workflow["4"]["inputs"]["ckpt_name"] == "test.safetensors"
-
-    # Verify resolution
-    assert workflow["5"]["inputs"]["width"] == 1024
-    assert workflow["5"]["inputs"]["height"] == 1024
-
-    # Verify prompt text
-    assert "positive" in workflow["6"]["inputs"]["text"]
-    assert "negative" in workflow["7"]["inputs"]["text"]
-
-
-# -- Call (success) --
-
-@pytest.mark.asyncio
-async def test_call_success(tool, tmp_path):
-    # Change output dir for test
-    tool.output_dir = tmp_path
-
-    # Mock client methods
-    tool.client.is_available = AsyncMock(return_value=True)
-    tool.client.generate = AsyncMock(return_value=Path("/tmp/test_images/result.png"))
-
-    result = await tool(intent="a cat sitting on a wall")
-    assert "/tmp/test_images/result.png" in result
-
-
-@pytest.mark.asyncio
-async def test_call_comfyui_unavailable(tool):
-    tool.client.is_available = AsyncMock(return_value=False)
-
-    result = await tool(intent="test")
-    assert "offline" in result.lower() or "not reachable" in result.lower()
-
-
-@pytest.mark.asyncio
-async def test_call_with_scenario(tool, tmp_path):
-    tool.output_dir = tmp_path
-    tool.client.is_available = AsyncMock(return_value=True)
-    tool.client.generate = AsyncMock(return_value=Path("/tmp/img.png"))
-
-    result = await tool(
-        intent="a cat",
-        scenario="portrait",
-    )
-    assert "/tmp/img.png" in result
-
-
-# -- Tool-owned negative prompt --
-
-def test_default_negative_used_when_none_configured(tool):
-    """When no negative_prompt is configured, DEFAULT_NEGATIVE is used."""
-    assert tool.negative_prompt is None
-    assert tool.DEFAULT_NEGATIVE is not None
-    assert "low quality" in tool.DEFAULT_NEGATIVE
-
-
-def test_custom_negative_prompt_configured():
-    """A checkpoint-specific negative can be set via constructor."""
-    tool = GenerateImageTool(
-        negative_prompt="custom bad things, ugly, deformed"
-    )
-    assert tool.negative_prompt == "custom bad things, ugly, deformed"
-
-
-@pytest.mark.asyncio
-async def test_call_uses_tool_owned_negative(tool, tmp_path):
-    """The tool uses its own negative_prompt, not one from the agent."""
-    tool.output_dir = tmp_path
-    tool.client.is_available = AsyncMock(return_value=True)
-
-    # Capture the workflow that gets submitted
-    submitted_workflow = None
-
-    async def capture_generate(workflow, output_dir, prefix="img"):
-        nonlocal submitted_workflow
-        submitted_workflow = workflow
-        return Path("/tmp/img.png")
-
-    tool.client.generate = AsyncMock(side_effect=capture_generate)
-
-    await tool(intent="a cat")
-
-    # Verify the negative prompt node uses DEFAULT_NEGATIVE
-    assert submitted_workflow is not None
-    neg_text = submitted_workflow["7"]["inputs"]["text"]
-    assert "low quality" in neg_text
-
-
-@pytest.mark.asyncio
-async def test_call_uses_custom_negative_when_configured(tmp_path):
-    """When a custom negative_prompt is set, it overrides DEFAULT_NEGATIVE."""
-    custom_neg = "custom bad things, ugly, deformed"
-    tool = GenerateImageTool(
-        negative_prompt=custom_neg,
-        output_dir=str(tmp_path),
-    )
-    tool.client.is_available = AsyncMock(return_value=True)
-
-    submitted_workflow = None
-
-    async def capture_generate(workflow, output_dir, prefix="img"):
-        nonlocal submitted_workflow
-        submitted_workflow = workflow
-        return Path("/tmp/img.png")
-
-    tool.client.generate = AsyncMock(side_effect=capture_generate)
-
-    await tool(intent="a cat")
-
-    neg_text = submitted_workflow["7"]["inputs"]["text"]
-    assert neg_text == custom_neg
-
-
-# -- Scenario presets --
-
-def test_scenario_presets_defined():
-    assert "selfie" in GenerateImageTool.SCENARIO_PRESETS
-    assert "portrait" in GenerateImageTool.SCENARIO_PRESETS
-    assert "scene" in GenerateImageTool.SCENARIO_PRESETS
-    assert "illustration" in GenerateImageTool.SCENARIO_PRESETS
-
-
-# -- Constructor config --
+# -- Constructor --
 
 def test_constructor_defaults():
     tool = GenerateImageTool()
-    assert "dreamshaper" in tool.checkpoint.lower() or "sd_xl" in tool.checkpoint.lower()
-    assert tool.width == 1024
-    assert tool.height == 1024
-    assert tool.steps == 28
-    assert tool.cfg == 7.0
-    assert tool.negative_prompt is None  # defaults to None → uses DEFAULT_NEGATIVE
+    assert tool.default_theme is None
+    assert tool.allowed_themes == []
+    assert tool.max_content == "nsfw"
+    # Catalog defaults to the packaged resource and validates at construction
+    assert tool.catalog_path.exists()
+    assert tool.registry.theme_names() == ["general"]
 
 
 def test_constructor_custom():
     tool = GenerateImageTool(
-        checkpoint="custom.safetensors",
-        width=768,
-        height=768,
-        steps=20,
-        cfg=5.0,
+        themes=["general", "anime"],
+        default_theme="anime",
+        max_content="sfw",
     )
-    assert tool.checkpoint == "custom.safetensors"
-    assert tool.width == 768
-    assert tool.steps == 20
-    assert tool.cfg == 5.0
+    assert tool.allowed_themes == ["anime", "general"]  # sorted
+    assert tool.default_theme == "anime"
+    assert tool.max_content == "sfw"
 
 
-# -- Backwards compat: legacy 'prompt' kwarg rejected --
+def test_constructor_invalid_max_content():
+    with pytest.raises(ValueError, match="Invalid max_content"):
+        GenerateImageTool(max_content="r18")
+
+
+def test_constructor_invalid_catalog_fails_fast(tmp_path):
+    """An invalid catalog is a construction error, never a call-time surprise."""
+    bad = tmp_path / "themes.yaml"
+    bad.write_text("themes:\n  broken:\n    kind: qwen_image\n")
+    with pytest.raises(Exception, match="theme catalog"):
+        GenerateImageTool(catalog_path=bad)
+
+
+def test_check_content_cap_seam_unchanged():
+    """_check_content_cap stays as the unchanged seam (no registry → None)."""
+    tool = GenerateImageTool()
+    assert tool._check_content_cap("selfie") is None
+
+
+# -- Theme resolution refusals (before any ComfyUI contact) --
 
 @pytest.mark.asyncio
-async def test_call_rejects_legacy_prompt_kwarg(tool, tmp_path):
-    """Calling with prompt= instead of intent= should fail (contract flip)."""
-    tool.output_dir = tmp_path
-    tool.client.is_available = AsyncMock(return_value=True)
-    tool.client.generate = AsyncMock(return_value=Path("/tmp/img.png"))
+async def test_unknown_theme_refusal_lists_available(tool):
+    """AC1-r1: unknown theme names it and lists available themes."""
+    mock_client(tool)
+    result = await tool(intent="a cat", theme="nope")
+    assert result == (
+        "Error: unknown theme 'nope'. Available themes: general."
+    )
 
-    with pytest.raises(TypeError):
-        await tool(prompt="a cat")  # type: ignore
-
-
-# -- Live smoke test (requires ComfyUI running) --
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    not os.environ.get("COMFYUI_URL"),
-    reason="Set COMFYUI_URL to run live smoke test (e.g. http://192.168.50.233:8188)"
-)
-async def test_generate_image_live_smoke():
-    """End-to-end test: generate an image via live ComfyUI.
+async def test_unknown_theme_refusal_before_any_client_contact(tool):
+    """AC1-r2: validation happens before any render/ComfyUI call."""
+    mock_client(tool)
+    await tool(intent="a cat", theme="nope")
+    tool.client.is_available.assert_not_called()
+    tool.client.object_info.assert_not_called()
+    tool.client.generate.assert_not_called()
 
-    Requires ComfyUI running and COMFYUI_URL env var set.
-    """
-    import os
-    tool = GenerateImageTool(
-        comfyui_url=os.environ["COMFYUI_URL"],
-        checkpoint="SDXL\\dreamshaperXL_alpha2Xl10.safetensors",
-        style_prompt="",
-        width=512,
-        height=512,
-        steps=10,
-        cfg=7.0,
+
+@pytest.mark.asyncio
+async def test_theme_not_allowed_refusal_lists_allowed():
+    """AC6-r1: theme known to the catalog but not allowed for this agent."""
+    tool = make_tool(themes=["other"], default_theme="other")
+    mock_client(tool)
+    result = await tool(intent="a cat", theme=GENERAL)
+    assert result == (
+        f"Error: theme '{GENERAL}' is not allowed for this agent. "
+        "Allowed themes: other."
     )
-    result = await tool(intent="a red sphere, simple 3d render, clean")
-    assert isinstance(result, str)
-    assert "Error" not in result and "error" not in result
-    assert "png" in result.lower()
-    # Verify the output file actually exists
-    import re
-    path_match = re.search(r"/.*\.png", result)
-    assert path_match, f"No PNG path in result: {result}"
-    img_path = Path(path_match.group(0))
-    assert img_path.exists(), f"Output image not found: {img_path}"
-    assert img_path.stat().st_size > 1000, f"Image too small: {img_path.stat().st_size} bytes"
+    tool.client.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_theme_not_allowed_beats_client_contact():
+    """Refusal order: not-allowed fires before the reachability check."""
+    tool = make_tool(themes=[], default_theme=None)
+    mock_client(tool, available=False)
+    result = await tool(intent="a cat", theme=GENERAL)
+    assert "not allowed" in result
+    tool.client.is_available.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unknown_theme_beats_not_allowed():
+    """Refusal order: unknown theme is checked first."""
+    tool = make_tool(themes=["other"], default_theme=None)
+    mock_client(tool)
+    result = await tool(intent="a cat", theme="nope")
+    assert "unknown theme 'nope'" in result
+
+
+@pytest.mark.asyncio
+async def test_missing_theme_and_no_default_refusal():
+    tool = make_tool(themes=[GENERAL], default_theme=None)
+    mock_client(tool)
+    result = await tool(intent="a cat")
+    assert "no theme specified" in result
+    assert "general" in result
+    tool.client.is_available.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_default_theme_used_when_call_omits_theme(tool):
+    mock_client(tool)
+    result = await tool(intent="a cat")
+    assert "no render path" in result  # resolution passed; render path is slice 2
+    tool.client.object_info.assert_awaited_once()
+
+
+# -- Live validation refusals (AC2) --
+
+@pytest.mark.asyncio
+async def test_comfyui_unreachable_message_verbatim(tool):
+    """AC2-r3: existing unreachable message is kept verbatim."""
+    mock_client(tool, available=False)
+    result = await tool(intent="a cat")
+    assert result == (
+        "Error: ComfyUI is not reachable. The image generation service is offline."
+    )
+    tool.client.object_info.assert_not_called()
+    tool.client.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_missing_node_type_refusal(tool):
+    """AC2-r2: a required node class absent from /object_info names the class."""
+    info = full_object_info()
+    del info["VAELoader"]
+    mock_client(tool, object_info=info)
+    result = await tool(intent="a cat")
+    assert result == (
+        f"Error: theme '{GENERAL}' requires node type 'VAELoader' which is "
+        'not installed in this ComfyUI. File a provisioning bead: bd-new '
+        'fleet "fleet: add VAELoader to tempest ComfyUI" and re-run.'
+    )
+    tool.client.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_missing_model_file_refusal(tool):
+    """AC2-r1: a model file absent from the loader's enum names the file."""
+    info = full_object_info()
+    info["VAELoader"]["input"]["required"]["vae_name"] = [["some_other_vae.safetensors"], {}]
+    mock_client(tool, object_info=info)
+    result = await tool(intent="a cat")
+    assert result == (
+        f"Error: theme '{GENERAL}' requires model file "
+        "'qwen_image_2.1_vae_bf16' which is missing from this ComfyUI. "
+        'File a provisioning bead: bd-new fleet "fleet: add '
+        'qwen_image_2.1_vae_bf16 to tempest ComfyUI" and re-run.'
+    )
+    tool.client.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_missing_model_file_beats_render(tool):
+    """No render is attempted when a model file is missing."""
+    info = full_object_info()
+    info["UNETLoader"]["input"]["required"]["unet_name"] = [["other_unet.safetensors"], {}]
+    mock_client(tool, object_info=info)
+    result = await tool(intent="a cat")
+    assert "qwen_image_2.1_int8_convrot.safetensors" in result
+    tool.client.generate.assert_not_called()
+
+
+# -- No render path (slice 2 lands it) --
+
+@pytest.mark.asyncio
+async def test_validated_theme_returns_no_render_path(tool):
+    """A fully validated qwen_image theme answers the no-render-path error."""
+    mock_client(tool)
+    result = await tool(intent="a cat")
+    assert result == (
+        f"Error: theme '{GENERAL}' has no render path implemented yet "
+        "(kind 'qwen_image')."
+    )
+    tool.client.generate.assert_not_called()
+
+
+# -- Legacy pins removed (AC7) --
+
+def test_no_legacy_checkpoint_pin():
+    """AC7-r1: the legacy checkpoint pin is gone from the generate_image
+    tool, its tests and the theme catalog. Superseded-but-untouched files
+    (image_scenarios*, scaffold_compiler*, workflow_templates, docs) are
+    excluded — they are outside this bead's scope (dec-1412)."""
+    needle = "dream" + "shaper"  # assembled: this test must not match itself
+    pkg = Path(__file__).resolve().parents[1]  # packages/spctr
+    targets = [
+        pkg / "src" / "spctr" / "tools" / "builtins" / "generate_image.py",
+        pkg / "src" / "spctr" / "tools" / "image_themes.py",
+        pkg / "src" / "spctr" / "resources" / "themes" / "image_themes.yaml",
+        pkg / "tests" / "test_image_themes.py",
+        pkg / "tests" / "test_generate_image.py",
+    ]
+    for target in targets:
+        if target == Path(__file__).resolve():
+            # Guard test: only the needle construction may exist here
+            body = target.read_text().lower().replace(needle, "")
+            assert needle not in body, f"needle still referenced in {target} (outside the guard)"
+        else:
+            assert needle not in target.read_text().lower(), (
+                f"dreamshaper still referenced in {target}"
+            )
+
+
+@pytest.mark.asyncio
+async def test_client_object_info_added():
+    """ComfyUIClient gained the object_info() method used for validation."""
+    assert hasattr(ComfyUIClient, "object_info")

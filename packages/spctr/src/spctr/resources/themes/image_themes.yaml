@@ -1,0 +1,28 @@
+themes:
+  general:
+    name: general
+    description: >-
+      Catch-all theme for any image generation job. Renders in the qwen_image
+      caption style — describe the scene, characters, mood and lighting in
+      natural language; no model names or prompt tags needed.
+    kind: qwen_image
+    models:
+      unet: qwen_image_2.1_int8_convrot.safetensors
+      text_encoder: qwen3vl_8b
+      vae: qwen_image_2.1_vae_bf16
+    prompt_recipe: >-
+      qwen_image caption dialect: rewrite the intent as one flowing
+      natural-language caption describing subject, action, setting, mood and
+      lighting; no booru tags, no quality suffixes, no negative prompt text.
+    sampler:
+      steps: 20
+      cfg: 2.5
+      sampler_name: euler
+      scheduler: normal
+    frames:
+      portrait:
+        size: [832, 1216]
+      landscape:
+        size: [1216, 832]
+      square:
+        size: [1024, 1024]
