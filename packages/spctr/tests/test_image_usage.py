@@ -58,7 +58,7 @@ def full_object_info() -> dict:
             "input": {"required": {"clip_name": [["qwen3vl_8b_int8_convrot.safetensors"], {}]}}
         },
         "VAELoader": {
-            "input": {"required": {"vae_name": [["qwen_image_2.1_vae_bf16"], {}]}}
+            "input": {"required": {"vae_name": [["qwen_image_2.1_vae_bf16.safetensors"], {}]}}
         },
         "CLIPTextEncode": {"input": {"required": {"text": ["STRING", {"forceInput": True}]}}},
         "KSampler": {"input": {"required": {"seed": ["INT", {}]}}},
@@ -109,7 +109,7 @@ async def test_successful_render_appends_one_line_with_all_fields(tmp_path):
     assert line["model_files"] == {
         "unet": "qwen_image_2.1_int8_convrot.safetensors",
         "text_encoder": "qwen3vl_8b_int8_convrot.safetensors",
-        "vae": "qwen_image_2.1_vae_bf16",
+        "vae": "qwen_image_2.1_vae_bf16.safetensors",
     }
     assert line["comfyui_url"] == "http://192.168.50.233:8188"
     assert line["outcome"] == "ok"
@@ -169,11 +169,11 @@ async def test_validation_refusal_logs_one_error_line(tmp_path):
     line = lines[0]
     assert line["outcome"] == "error"
     assert line["error"] == result
-    assert "qwen_image_2.1_vae_bf16" in line["error"]
+    assert "qwen_image_2.1_vae_bf16.safetensors" in line["error"]
     assert line["image_path"] is None
     # What the call knew before the refusal is still recorded
     assert line["theme"] == GENERAL
-    assert line["model_files"]["vae"] == "qwen_image_2.1_vae_bf16"
+    assert line["model_files"]["vae"] == "qwen_image_2.1_vae_bf16.safetensors"
 
 
 @pytest.mark.asyncio

@@ -66,7 +66,7 @@ def full_object_info() -> dict:
             "input": {"required": {"clip_name": [["qwen3vl_8b_int8_convrot.safetensors"], {}]}}
         },
         "VAELoader": {
-            "input": {"required": {"vae_name": [["qwen_image_2.1_vae_bf16"], {}]}}
+            "input": {"required": {"vae_name": [["qwen_image_2.1_vae_bf16.safetensors"], {}]}}
         },
         "CLIPTextEncode": {"input": {"required": {"text": ["STRING", {"forceInput": True}]}}},
         "KSampler": {"input": {"required": {"seed": ["INT", {}]}}},
@@ -262,9 +262,9 @@ async def test_missing_model_file_refusal(tool):
     result = await tool(intent="a cat")
     assert result == (
         f"Error: theme '{GENERAL}' requires model file "
-        "'qwen_image_2.1_vae_bf16' which is missing from this ComfyUI. "
+        "'qwen_image_2.1_vae_bf16.safetensors' which is missing from this ComfyUI. "
         'File a provisioning bead: bd-new fleet "fleet: add '
-        'qwen_image_2.1_vae_bf16 to tempest ComfyUI" and re-run.'
+        'qwen_image_2.1_vae_bf16.safetensors to tempest ComfyUI" and re-run.'
     )
     tool.client.generate.assert_not_called()
 
@@ -308,7 +308,7 @@ async def test_render_returns_image_path_with_delivery_suffix(tool):
     )
     assert loaders["CLIPLoader"]["clip_name"] == "qwen3vl_8b_int8_convrot.safetensors"
     assert loaders["CLIPLoader"]["type"] == "qwen_image"
-    assert loaders["VAELoader"]["vae_name"] == "qwen_image_2.1_vae_bf16"
+    assert loaders["VAELoader"]["vae_name"] == "qwen_image_2.1_vae_bf16.safetensors"
 
 
 @pytest.mark.asyncio
