@@ -1,7 +1,7 @@
 {
-  "name": "spctr remote",
-  "short_name": "spctr",
-  "description": "Watch and steer a spctr session from your phone.",
+  "name": {{ pwa_manifest_name }},
+  "short_name": {{ pwa_manifest_short_name }},
+  "description": {{ pwa_manifest_description }},
   "start_url": "/app/",
   "scope": "/app/",
   "display": "standalone",

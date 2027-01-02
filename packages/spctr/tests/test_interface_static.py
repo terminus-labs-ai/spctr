@@ -32,14 +32,14 @@ class GateSession:
         self.frame_id = "openai-default"
 
 
-def _app(token: str = "test-token"):
+def _app(token: str = "test-token", **config: Any):
     def factory(frame_id: str):
         session = GateSession()
         session.frame_id = frame_id
         return session
 
     return create_app(
-        ServeConfig(token=token),
+        ServeConfig(token=token, **config),
         session_factory=factory,
         runner=RuntimeTurnRunner(),
     )
@@ -162,3 +162,143 @@ async def test_ac7_r3_unknown_asset_path_is_404():
     async with TestClient(TestServer(_app())) as client:
         response = await _get(client, "/app/does-not-exist.js")
         assert response.status == 404
+
+
+# ---------------------------------------------------------------------------
+# Approved config extension — defaults and custom PWA strings
+# ---------------------------------------------------------------------------
+
+
+async def test_pwa_defaults_render_the_original_shell_and_manifest():
+    """Defaults preserve the current text and expose no credentials."""
+    async with TestClient(TestServer(_app())) as client:
+        html = await (await _get(client, "/app/")).text()
+        manifest_response = await _get(client, "/app/manifest.webmanifest")
+        manifest = await manifest_response.json()
+        config_response = await _get(client, "/app/config.json")
+        config_text = await config_response.text()
+
+    assert "<title>spctr remote</title>" in html
+    assert "<h1>spctr remote</h1>" in html
+    assert '<span id="connection" class="status">offline</span>' in html
+    assert '<h2>Connection settings</h2>' in html
+    assert 'placeholder="Bearer token"' in html
+    assert 'placeholder="default"' in html
+    assert ">Save &amp; connect</button>" in html
+    assert 'placeholder="Message"' in html
+    assert ">Send</button>" in html
+    assert ">Stop</button>" in html
+    assert "{{" not in html
+
+    assert manifest_response.status == 200
+    assert manifest["name"] == "spctr remote"
+    assert manifest["short_name"] == "spctr"
+    assert manifest["description"] == (
+        "Watch and steer a spctr session from your phone."
+    )
+
+    assert config_response.status == 200
+    public = await config_response.json()
+    assert public["pwa_title"] == "spctr remote"
+    assert public["pwa_status_live"] == "live"
+    assert public["default_session"] == "default"
+    assert public["model_name"] == "spctr"
+    assert "token" not in public
+    assert "test-token" not in config_text
+
+
+async def test_pwa_custom_config_renders_custom_shell_manifest_and_client_strings():
+    """Custom serve: strings reach every delivery surface, including JS."""
+    custom = {
+        "pwa_title": "Field remote",
+        "pwa_heading": "Mission control",
+        "pwa_settings_heading": "Phone connection",
+        "pwa_token_label": "Secret token",
+        "pwa_token_placeholder": "Enter bearer secret",
+        "pwa_session_label": "Conversation",
+        "pwa_save_label": "Connect phone",
+        "pwa_message_placeholder": "Steer the agent",
+        "pwa_send_label": "Transmit",
+        "pwa_interrupt_label": "Halt turn",
+        "pwa_status_offline": "not connected",
+        "pwa_status_settings_needed": "credentials required",
+        "pwa_status_connecting": "attaching",
+        "pwa_status_auth_failed": "token rejected",
+        "pwa_status_live": "watching",
+        "pwa_status_idle": "ready",
+        "pwa_status_disconnected": "stream closed",
+        "pwa_prompt_settings": "Configure this phone.",
+        "pwa_error_token_required": "Enter a token first.",
+        "pwa_error_turn_failed": "the turn stopped",
+        "pwa_error_send_failed": "Transmit failed ({status})",
+        "pwa_error_send_network": "Transmit network failed",
+        "pwa_error_interrupt_network": "Halt network failed",
+        "pwa_tool_start_format": "start {name}",
+        "pwa_tool_result_format": "result {name}: {summary}",
+        "pwa_manifest_name": "Field PWA",
+        "pwa_manifest_short_name": "Field",
+        "pwa_manifest_description": "A custom phone client.",
+        "default_session_id": "field-session",
+        "model_name": "field-model",
+    }
+    async with TestClient(TestServer(_app(**custom))) as client:
+        html = await (await _get(client, "/app/")).text()
+        manifest = await (await _get(client, "/app/manifest.webmanifest")).json()
+        public = await (await _get(client, "/app/config.json")).json()
+        js = await (await _get(client, "/app/app.js")).text()
+
+    assert "<title>Field remote</title>" in html
+    assert "<h1>Mission control</h1>" in html
+    assert "not connected" in html
+    assert "<h2>Phone connection</h2>" in html
+    assert 'placeholder="Enter bearer secret"' in html
+    assert 'placeholder="field-session"' in html
+    assert ">Connect phone</button>" in html
+    assert 'placeholder="Steer the agent"' in html
+    assert ">Transmit</button>" in html
+    assert ">Halt turn</button>" in html
+    assert "{{" not in html
+
+    assert manifest["name"] == "Field PWA"
+    assert manifest["short_name"] == "Field"
+    assert manifest["description"] == "A custom phone client."
+
+    for key, value in custom.items():
+        if key.startswith("pwa_"):
+            assert public[key] == value
+    assert public["default_session"] == "field-session"
+    assert public["model_name"] == "field-model"
+    assert "test-token" not in str(public)
+
+    # The client consumes the delivered strings rather than hardcoding the
+    # old user-facing defaults in its event/status/error paths.
+    assert 'fetch("/app/config.json"' in js
+    assert 'strings["pwa_" + key]' in js
+    assert 'id="pwa-config" type="application/json"' in html
+    assert '"pwa_title": "Field remote"' in html
+    assert "defaultSession = bootConfig.default_session" in js
+    assert 'modelName = configured.model_name' in js
+    for key in (
+        "status_offline", "status_settings_needed", "status_connecting",
+        "status_auth_failed", "status_live", "status_idle",
+        "status_disconnected", "prompt_settings", "error_token_required",
+        "error_turn_failed", "error_send_failed", "error_send_network",
+        "error_interrupt_network", "tool_start_format", "tool_result_format",
+    ):
+        assert f'"{key}"' in js
+
+
+async def test_pwa_config_strings_are_escaped_without_recursive_substitution():
+    """Markup-like configured values stay data in HTML and bootstrap JSON."""
+    marker = '{{ pwa_heading }} <script>alert("marker")</script> & value'
+    async with TestClient(
+        TestServer(_app(pwa_heading=marker, pwa_title=marker))
+    ) as client:
+        html = await (await _get(client, "/app/")).text()
+        public = await (await _get(client, "/app/config.json")).json()
+
+    assert "<title>{{ pwa_heading }} &lt;script&gt;" in html
+    assert "<h1>{{ pwa_heading }} &lt;script&gt;" in html
+    assert '<script>alert("marker")</script>' not in html
+    assert public["pwa_heading"] == marker
+    assert "test-token" not in html

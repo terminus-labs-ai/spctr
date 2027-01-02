@@ -3,12 +3,22 @@
  * Talks to the same origin it is served from. Token and session key live
  * in localStorage under distinct keys, read on load and written on save;
  * the settings form appears when either is missing. Every API call
- * carries the bearer token; the token never appears in a URL.
+ * carries the bearer token; the token never appears in a URL or in the
+ * public /app/config.json presentation strings.
  */
 "use strict";
 
 const TOKEN_KEY = "spctr.token";
 const SESSION_KEY = "spctr.sessionKey";
+
+// The shell embeds the configured public strings as JSON. No user-facing
+// fallback prose lives in this file; /app/config.json can refresh them.
+const bootConfig = JSON.parse(
+  document.getElementById("pwa-config").textContent
+);
+let strings = bootConfig;
+let defaultSession = bootConfig.default_session;
+let modelName = bootConfig.model_name;
 
 const els = {
   settings: document.getElementById("settings"),
@@ -29,8 +39,20 @@ let sessionKey = localStorage.getItem(SESSION_KEY) || "";
 let stream = null;
 let running = false;
 
-function setStatus(text, cls) {
-  els.connection.textContent = text;
+function text(key) {
+  return strings["pwa_" + key];
+}
+
+function format(key, values) {
+  let result = text(key);
+  for (const [name, value] of Object.entries(values)) {
+    result = result.split("{" + name + "}").join(value);
+  }
+  return result;
+}
+
+function setStatus(key, cls) {
+  els.connection.textContent = text(key);
   els.connection.className = "status " + (cls || "");
 }
 
@@ -40,11 +62,11 @@ function setRunning(value) {
   els.send.disabled = value;
 }
 
-function addLine(kind, text) {
-  if (!text) return;
+function addLine(kind, value) {
+  if (!value) return;
   const line = document.createElement("div");
   line.className = "line " + kind;
-  line.textContent = text;
+  line.textContent = value;
   els.stream.appendChild(line);
   els.stream.scrollTop = els.stream.scrollHeight;
 }
@@ -70,20 +92,23 @@ function handleEvent(event) {
       addLine("thinking", event.text);
       break;
     case "tool_start":
-      addLine("tool", "→ " + event.name);
+      addLine("tool", format("tool_start_format", { name: event.name }));
       break;
     case "tool_result":
-      addLine("tool", "← " + event.name + ": " + (event.summary || ""));
+      addLine("tool", format("tool_result_format", {
+        name: event.name,
+        summary: event.summary || "",
+      }));
       break;
     case "turn_start":
       setRunning(true);
       break;
     case "turn_end":
       setRunning(false);
-      setStatus("idle", "online");
+      setStatus("status_idle", "online");
       break;
     case "error":
-      addLine("error", event.message || "turn failed");
+      addLine("error", event.message || text("error_turn_failed"));
       setRunning(false);
       break;
   }
@@ -93,10 +118,10 @@ function connect() {
   if (stream) stream.close();
   els.stream.textContent = "";
   if (!token || !sessionKey) {
-    setStatus("settings needed", "offline");
+    setStatus("status_settings_needed", "offline");
     return;
   }
-  setStatus("connecting", "online");
+  setStatus("status_connecting", "online");
   const url = "/v1/sessions/" + encodeURIComponent(sessionKey) + "/stream";
   // EventSource cannot set headers, so the stream is opened with fetch:
   // the Authorization bearer header rides along and the SSE body is read
@@ -111,10 +136,10 @@ async function openAuthorizedStream(url) {
       cache: "no-cache",
     });
     if (!response.ok || !response.body) {
-      setStatus("auth failed", "offline");
+      setStatus("status_auth_failed", "offline");
       return;
     }
-    setStatus("live", "online");
+    setStatus("status_live", "online");
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -135,9 +160,9 @@ async function openAuthorizedStream(url) {
         }
       }
     }
-    setStatus("disconnected", "offline");
+    setStatus("status_disconnected", "offline");
   } catch (_) {
-    setStatus("disconnected", "offline");
+    setStatus("status_disconnected", "offline");
   }
 }
 
@@ -151,9 +176,9 @@ function showSettings(message) {
 
 els.save.addEventListener("click", () => {
   const nextToken = els.token.value.trim();
-  const nextSession = els.sessionKey.value.trim() || "default";
+  const nextSession = els.sessionKey.value.trim() || defaultSession;
   if (!nextToken) {
-    showSettings("A token is required.");
+    showSettings(text("error_token_required"));
     return;
   }
   token = nextToken;
@@ -166,8 +191,8 @@ els.save.addEventListener("click", () => {
 
 els.form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  const text = els.input.value.trim();
-  if (!text || !token || running) return;
+  const value = els.input.value.trim();
+  if (!value || !token || running) return;
   els.input.value = "";
   try {
     const response = await fetch("/v1/chat/completions", {
@@ -178,18 +203,19 @@ els.form.addEventListener("submit", async (event) => {
         "X-Session-Id": sessionKey,
       },
       body: JSON.stringify({
-        model: "spctr",
-        messages: [{ role: "user", content: text }],
+        model: modelName,
+        messages: [{ role: "user", content: value }],
       }),
     });
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
       const message =
-        (body.error && body.error.message) || "Send failed (" + response.status + ")";
+        (body.error && body.error.message) ||
+        format("error_send_failed", { status: response.status });
       addLine("error", message);
     }
   } catch (_) {
-    addLine("error", "Send failed: network error");
+    addLine("error", text("error_send_network"));
   }
 });
 
@@ -201,13 +227,33 @@ els.interrupt.addEventListener("click", async () => {
       headers: { Authorization: "Bearer " + token },
     });
   } catch (_) {
-    addLine("error", "Interrupt failed: network error");
+    addLine("error", text("error_interrupt_network"));
   }
 });
 
-// Read persisted credentials on load; ask for them when either is missing.
-if (token && sessionKey) {
-  connect();
-} else {
-  showSettings("Enter your token and session key to connect.");
+async function start() {
+  setStatus("status_offline", "offline");
+  // The public config contains presentation strings only. Fetch it before
+  // the first settings render or connection attempt; the shell itself
+  // already carries the server-rendered default strings.
+  try {
+    const response = await fetch("/app/config.json", { cache: "no-cache" });
+    if (response.ok) {
+      const configured = await response.json();
+      strings = configured;
+      defaultSession = configured.default_session || defaultSession;
+      modelName = configured.model_name || modelName;
+    }
+  } catch (_) {
+    /* server-rendered defaults remain usable offline */
+  }
+
+  // Read persisted credentials on load; ask for them when either is missing.
+  if (token && sessionKey) {
+    connect();
+  } else {
+    showSettings(text("prompt_settings"));
+  }
 }
+
+start();

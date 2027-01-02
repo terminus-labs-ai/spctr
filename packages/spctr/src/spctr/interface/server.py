@@ -15,8 +15,10 @@ to a session with a turn in flight gets a 409 (FR-6), and
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
+import re
 import time
 import uuid
 from pathlib import Path
@@ -37,6 +39,7 @@ logger = logging.getLogger("spctr.interface.server")
 # The shell is unauthenticated (the token never appears in a URL; the shell
 # is useless without it) and every asset resolves under /app/.
 _STATIC_DIR = Path(__file__).with_name("static")
+_PWA_PLACEHOLDER_RE = re.compile(r"\{\{ (pwa_[a-z_]+) \}\}")
 
 # OpenAI chat-completions protocol vocabulary — response shape, not prose.
 _OBJECT_CHAT_COMPLETIONS = "chat.completions"
@@ -83,13 +86,69 @@ def create_app(
     # FR-7: unauthenticated static shell at /app/ (the directory URL
     # serves index.html; unknown asset paths fall through to a 404).
     app.router.add_get("/app/", handle_static_index)
+    app.router.add_get("/app/config.json", handle_static_config)
+    app.router.add_get("/app/manifest.webmanifest", handle_static_manifest)
     app.router.add_static("/app/", _STATIC_DIR)
     return app
 
 
-async def handle_static_index(request: web.Request) -> web.FileResponse:
-    """FR-7: the PWA shell, served unauthenticated at /app/."""
-    return web.FileResponse(_STATIC_DIR / "index.html")
+def _pwa_substitutions(config: ServeConfig) -> dict[str, str]:
+    """Escaped values for the HTML shell template."""
+    substitutions = config.pwa_strings()
+    return {
+        key: html.escape(value, quote=True)
+        for key, value in substitutions.items()
+    }
+
+
+def _pwa_config(config: ServeConfig) -> dict[str, str]:
+    """Public presentation values; never the bearer token."""
+    strings = config.pwa_strings()
+    strings["default_session"] = config.default_session_id
+    strings["model_name"] = config.model_name
+    return strings
+
+
+def _pwa_config_json(config: ServeConfig) -> str:
+    """JSON safe for an HTML script raw-text element."""
+    return (
+        json.dumps(_pwa_config(config))
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
+
+
+async def handle_static_index(request: web.Request) -> web.Response:
+    """FR-7: the configured PWA shell, served unauthenticated at /app/."""
+    config: ServeConfig = request.app[_CONFIG_KEY]
+    template = (_STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    substitutions = _pwa_substitutions(config)
+    substitutions["pwa_config_json"] = _pwa_config_json(config)
+    template = _PWA_PLACEHOLDER_RE.sub(
+        lambda match: substitutions[match.group(1)], template
+    )
+    return web.Response(text=template, content_type="text/html")
+
+
+async def handle_static_config(request: web.Request) -> web.Response:
+    """Public PWA presentation strings; never the bearer token."""
+    config: ServeConfig = request.app[_CONFIG_KEY]
+    return web.json_response(_pwa_config(config))
+
+
+async def handle_static_manifest(request: web.Request) -> web.Response:
+    """The install manifest with the configured display strings."""
+    config: ServeConfig = request.app[_CONFIG_KEY]
+    template = (_STATIC_DIR / "manifest.webmanifest").read_text(encoding="utf-8")
+    for key in ("name", "short_name", "description"):
+        placeholder = "{{ pwa_manifest_" + key + " }}"
+        template = template.replace(
+            placeholder, json.dumps(getattr(config, "pwa_manifest_" + key))
+        )
+    return web.Response(
+        text=template, content_type="application/manifest+json"
+    )
 
 
 def _error_body(message: str, error_type: str) -> dict[str, Any]:

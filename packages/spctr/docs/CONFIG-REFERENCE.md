@@ -16,6 +16,63 @@ Copy `config.example.yaml` as a starting point.
 
 ---
 
+## Serve section (spctr-serve and the phone PWA)
+
+`spctr-serve CONFIG.yaml` reads the top-level `serve:` block into
+`ServeConfig`. The endpoint fields configure binding, bearer auth, session
+naming and API error messages. The phone PWA is served unauthenticated at
+`/app/`; every API request still requires its bearer token. PWA presentation
+strings are available to the client at `/app/config.json`, which contains no
+token or other credential. The HTML shell and install manifest are rendered
+from the same configuration.
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `token` | `""` | Static bearer token; `${VAR}` references resolve from the environment. Empty denies every API request. |
+| `host`, `port` | `127.0.0.1`, `8080` | Interface and TCP port for `spctr-serve`. |
+| `default_session_id` | `default` | Session used without `X-Session-Id`; also the PWA session-input placeholder and empty-session fallback. |
+| `frame_prefix` | `openai` | Prefix for the SR2 frame id derived from a session key. |
+| `model_name` | `spctr` | Response model value and the PWA's default outbound model. |
+| `invalid_json_error` | `Request body is not valid JSON.` | 400 message for an unparseable request body. |
+| `missing_messages_error` | `Request body must include a 'messages' array.` | 400 message when `messages` is absent. |
+| `no_user_message_error` | `Request must include a non-empty user message.` | 400 message when no user message has text. |
+| `unauthorized_error` | `Invalid or missing API key.` | 401 message for a missing or wrong bearer token. |
+| `turn_error` | `The agent failed to complete this turn.` | 500 message without exception detail. |
+| `turn_in_flight_error` | `A turn is already in flight on this session.` | 409 message for a single-flight violation. |
+| `no_turn_in_flight_error` | `No turn in flight.` | 409 message for an interrupt with no active turn. |
+| `pwa_title` | `spctr remote` | HTML document title. |
+| `pwa_heading` | `spctr remote` | Shell header heading. |
+| `pwa_settings_heading` | `Connection settings` | Settings-form heading. |
+| `pwa_token_label` | `API token` | Token input label. |
+| `pwa_token_placeholder` | `Bearer token` | Token input placeholder. |
+| `pwa_session_label` | `Session key` | Session-key input label. |
+| `pwa_save_label` | `Save & connect` | Settings save button. |
+| `pwa_message_placeholder` | `Message` | Chat-input placeholder. |
+| `pwa_send_label` | `Send` | Chat send button. |
+| `pwa_interrupt_label` | `Stop` | Interrupt/stop button. |
+| `pwa_status_offline` | `offline` | Initial connection status. |
+| `pwa_status_settings_needed` | `settings needed` | Status when credentials are missing. |
+| `pwa_status_connecting` | `connecting` | Status while attaching. |
+| `pwa_status_auth_failed` | `auth failed` | Status when the stream cannot be authorized/opened. |
+| `pwa_status_live` | `live` | Status while the attach stream is live. |
+| `pwa_status_idle` | `idle` | Status after a turn ends. |
+| `pwa_status_disconnected` | `disconnected` | Status after the stream closes or fails. |
+| `pwa_prompt_settings` | `Enter your token and session key to connect.` | Initial settings prompt. |
+| `pwa_error_token_required` | `A token is required.` | Settings validation error. |
+| `pwa_error_turn_failed` | `turn failed` | Fallback when a stream error has no message. |
+| `pwa_error_send_failed` | `Send failed ({status})` | Fallback send error; `{status}` is the HTTP status. |
+| `pwa_error_send_network` | `Send failed: network error` | Send request network failure. |
+| `pwa_error_interrupt_network` | `Interrupt failed: network error` | Interrupt request network failure. |
+| `pwa_tool_start_format` | `→ {name}` | Tool-start line; `{name}` is replaced by the tool name. |
+| `pwa_tool_result_format` | `← {name}: {summary}` | Tool-result line; `{name}` and `{summary}` are replaced. |
+| `pwa_manifest_name` | `spctr remote` | Install manifest `name`. |
+| `pwa_manifest_short_name` | `spctr` | Install manifest `short_name`. |
+| `pwa_manifest_description` | `Watch and steer a spctr session from your phone.` | Install manifest `description`. |
+
+See `config.example.yaml` for a complete commented `serve:` block. Defaults
+preserve the original PWA text; changing a field changes the next served
+shell, manifest or client render without a code change.
+
 ## Agent section
 
 ```yaml

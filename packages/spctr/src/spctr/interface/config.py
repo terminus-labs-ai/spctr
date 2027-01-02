@@ -52,6 +52,8 @@ class ServeConfig(BaseModel):
                is in flight on that session (FR-6).
         no_turn_in_flight_error: 409 message for an interrupt with no turn
                in flight (FR-5).
+        pwa_*: User-facing phone PWA strings (FR-7). Defaults preserve the
+               original shell; the app fetches them from /app/config.json.
     """
 
     token: str = ""
@@ -67,6 +69,55 @@ class ServeConfig(BaseModel):
     turn_error: str = "The agent failed to complete this turn."
     turn_in_flight_error: str = "A turn is already in flight on this session."
     no_turn_in_flight_error: str = "No turn in flight."
+
+    # Phone PWA strings (spctr-182). These are deliberately flat serve:
+    # fields, like the other endpoint messages. The session placeholder and
+    # the client's empty-session fallback both use default_session_id.
+    pwa_title: str = "spctr remote"
+    pwa_heading: str = "spctr remote"
+    pwa_settings_heading: str = "Connection settings"
+    pwa_token_label: str = "API token"
+    pwa_token_placeholder: str = "Bearer token"
+    pwa_session_label: str = "Session key"
+    pwa_save_label: str = "Save & connect"
+    pwa_message_placeholder: str = "Message"
+    pwa_send_label: str = "Send"
+    pwa_interrupt_label: str = "Stop"
+    pwa_status_offline: str = "offline"
+    pwa_status_settings_needed: str = "settings needed"
+    pwa_status_connecting: str = "connecting"
+    pwa_status_auth_failed: str = "auth failed"
+    pwa_status_live: str = "live"
+    pwa_status_idle: str = "idle"
+    pwa_status_disconnected: str = "disconnected"
+    pwa_prompt_settings: str = "Enter your token and session key to connect."
+    pwa_error_token_required: str = "A token is required."
+    pwa_error_turn_failed: str = "turn failed"
+    pwa_error_send_failed: str = "Send failed ({status})"
+    pwa_error_send_network: str = "Send failed: network error"
+    pwa_error_interrupt_network: str = "Interrupt failed: network error"
+    pwa_tool_start_format: str = "→ {name}"
+    pwa_tool_result_format: str = "← {name}: {summary}"
+    pwa_manifest_name: str = "spctr remote"
+    pwa_manifest_short_name: str = "spctr"
+    pwa_manifest_description: str = (
+        "Watch and steer a spctr session from your phone."
+    )
+
+    def pwa_strings(self) -> dict[str, str]:
+        """The client-facing strings, without credentials or endpoints.
+
+        Template fields use the same names as :class:`ServeConfig`; the
+        session placeholder and the app's default session value are the
+        configured ``default_session_id``.
+        """
+        strings = {
+            key: value
+            for key, value in self.model_dump().items()
+            if key.startswith("pwa_")
+        }
+        strings["pwa_default_session"] = self.default_session_id
+        return strings
 
     @field_validator("token", mode="before")
     @classmethod
