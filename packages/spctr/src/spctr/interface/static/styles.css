@@ -66,6 +66,13 @@ body {
   gap: 0.5rem;
 }
 
+/* .settings sets display: flex, which would override the UA [hidden]
+ * rule; without this the section stays rendered after save and reload
+ * (spctr-182). */
+.settings[hidden] {
+  display: none;
+}
+
 .settings h2 {
   font-size: 1rem;
   margin: 0 0 0.25rem;

@@ -153,6 +153,52 @@ async def test_ac7_r2_static_assets_exist_on_disk():
 
 
 # ---------------------------------------------------------------------------
+# AC7-r4 — a hidden settings section renders nothing
+# ---------------------------------------------------------------------------
+
+
+async def test_ac7_r4_stylesheet_honours_hidden_on_settings_section():
+    """AC7-r4: the stylesheet must compute `display: none` for the settings
+    section when it carries `hidden`, so the form is not rendered after
+    save and reload. `.settings { display: flex; }` overrides the UA
+    `[hidden]` rule; a `.settings[hidden] { display: none; }` rule is what
+    actually hides it (rendered-visibility truth is P's browser check)."""
+    css = (_STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+
+    # The base rule really does set a display value that beats [hidden].
+    base = re.search(r"\.settings\s*\{([^}]*)\}", css)
+    assert base, "no .settings rule in styles.css"
+    assert re.search(r"display\s*:\s*flex\s*;", base.group(1))
+
+    # A more specific .settings[hidden] rule yields display: none.
+    hidden = re.search(r"\.settings\[hidden\]\s*\{([^}]*)\}", css)
+    assert hidden, "no .settings[hidden] rule: hidden settings would render"
+    assert re.search(r"display\s*:\s*none\s*;", hidden.group(1)), (
+        ".settings[hidden] must yield display: none"
+    )
+
+    # The settings section (and its error line) is declared hidden in the
+    # served shell, so it starts hidden and only JS removes the attribute.
+    async with TestClient(TestServer(_app())) as client:
+        html = await (await _get(client, "/app/")).text()
+        css_served = await (await _get(client, "/app/styles.css")).text()
+    assert css_served == css
+    assert re.search(r'<section[^>]*id="settings"[^>]*class="settings"[^>]*hidden', html), (
+        "settings section must carry hidden in the served shell"
+    )
+    assert re.search(r'id="settings-error"[^>]*class="error"[^>]*hidden', html), (
+        "settings-error must start hidden in the served shell"
+    )
+
+    # The JS toggle path still shows settings when credentials are missing
+    # and hides the section (and the error line) on save.
+    js = (_STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    assert "els.settings.hidden = false;" in js
+    assert "els.settings.hidden = true;" in js
+    assert "els.settingsError.hidden = !message;" in js
+
+
+# ---------------------------------------------------------------------------
 # AC7-r3 — unknown asset paths are a 404
 # ---------------------------------------------------------------------------
 
