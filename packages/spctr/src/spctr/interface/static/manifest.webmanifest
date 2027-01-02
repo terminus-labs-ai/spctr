@@ -1,0 +1,11 @@
+{
+  "name": {{ pwa_manifest_name }},
+  "short_name": {{ pwa_manifest_short_name }},
+  "description": {{ pwa_manifest_description }},
+  "start_url": "/app/",
+  "scope": "/app/",
+  "display": "standalone",
+  "background_color": "#1c1c1e",
+  "theme_color": "#1c1c1e",
+  "icons": []
+}

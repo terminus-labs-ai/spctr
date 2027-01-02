@@ -3,6 +3,55 @@
 # Copy this file, fill in your values, and pass it to spctr:
 #   spctr my-config.yaml --plugin tui
 
+# OpenAI-compatible endpoint and phone PWA (spctr-serve).
+# The PWA strings below are optional; these defaults render the shipped shell.
+serve:
+  token: "${SPCTR_TOKEN}"       # bearer token; empty fails closed
+  host: 127.0.0.1
+  port: 8080
+  default_session_id: default   # also the PWA's empty-session fallback
+  frame_prefix: openai
+  model_name: spctr
+  invalid_json_error: "Request body is not valid JSON."
+  missing_messages_error: "Request body must include a 'messages' array."
+  no_user_message_error: "Request must include a non-empty user message."
+  unauthorized_error: "Invalid or missing API key."
+  turn_error: "The agent failed to complete this turn."
+  turn_in_flight_error: "A turn is already in flight on this session."
+  no_turn_in_flight_error: "No turn in flight."
+
+  # Phone PWA shell, status, prompts and errors (spctr-182).
+  pwa_title: "spctr remote"
+  pwa_heading: "spctr remote"
+  pwa_settings_heading: "Connection settings"
+  pwa_token_label: "API token"
+  pwa_token_placeholder: "Bearer token"
+  pwa_session_label: "Session key"
+  pwa_save_label: "Save & connect"
+  pwa_message_placeholder: "Message"
+  pwa_send_label: "Send"
+  pwa_interrupt_label: "Stop"
+  pwa_status_offline: "offline"
+  pwa_status_settings_needed: "settings needed"
+  pwa_status_connecting: "connecting"
+  pwa_status_auth_failed: "auth failed"
+  pwa_status_live: "live"
+  pwa_status_idle: "idle"
+  pwa_status_disconnected: "disconnected"
+  pwa_prompt_settings: "Enter your token and session key to connect."
+  pwa_error_token_required: "A token is required."
+  pwa_error_turn_failed: "turn failed"
+  pwa_error_send_failed: "Send failed ({status})"
+  pwa_error_send_network: "Send failed: network error"
+  pwa_error_interrupt_network: "Interrupt failed: network error"
+  # Tool-line templates: {name} and, for results, {summary}.
+  pwa_tool_start_format: "→ {name}"
+  pwa_tool_result_format: "← {name}: {summary}"
+  # Installable-app metadata (served in manifest.webmanifest).
+  pwa_manifest_name: "spctr remote"
+  pwa_manifest_short_name: "spctr"
+  pwa_manifest_description: "Watch and steer a spctr session from your phone."
+
 # Agent-level settings
 agent:
   name: my-agent

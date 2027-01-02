@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1c1c1e">
+  <title>{{ pwa_title }}</title>
+  <link rel="manifest" href="/app/manifest.webmanifest">
+  <link rel="stylesheet" href="/app/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1>{{ pwa_heading }}</h1>
+    <span id="connection" class="status">{{ pwa_status_offline }}</span>
+  </header>
+
+  <section id="settings" class="settings" hidden>
+    <h2>{{ pwa_settings_heading }}</h2>
+    <label for="token">{{ pwa_token_label }}</label>
+    <input id="token" type="password" autocomplete="off" placeholder="{{ pwa_token_placeholder }}">
+    <label for="session-key">{{ pwa_session_label }}</label>
+    <input id="session-key" type="text" autocomplete="off" placeholder="{{ pwa_default_session }}">
+    <button id="save-settings" type="button">{{ pwa_save_label }}</button>
+    <p id="settings-error" class="error" hidden></p>
+  </section>
+
+  <main>
+    <section id="stream-view" class="stream" aria-live="polite"></section>
+  </main>
+
+  <footer class="composer">
+    <button id="interrupt" type="button" class="interrupt" disabled>{{ pwa_interrupt_label }}</button>
+    <form id="chat-form">
+      <input id="chat-input" type="text" placeholder="{{ pwa_message_placeholder }}" autocomplete="off">
+      <button id="send" type="submit">{{ pwa_send_label }}</button>
+    </form>
+  </footer>
+
+  <script id="pwa-config" type="application/json">{{ pwa_config_json }}</script>
+  <script src="/app/app.js" defer></script>
+</body>
+</html>
