@@ -20,11 +20,21 @@ choice.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import random
+import time
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, Optional
 
+from sr2.models import Message, TextBlock
+from sr2.protocols.llm import CompletionRequest
+
+from spctr.config import ModelConfig
 from spctr.interfaces.interface_tools import current_interface_tool
+from spctr.live_llm import build_llm
 from spctr.session_identity import current_interface, delivery_instruction
 from spctr.tools.builtins.comfyui_client import ComfyUIClient, ComfyUIError
 from spctr.tools.image_themes import ThemeFragment, ThemeRegistry, packaged_catalog_path
@@ -119,6 +129,12 @@ class GenerateImageTool:
         default_theme: str | None — used when the call omits `theme`
         max_content: str          — content cap ("sfw" or "nsfw"); default "nsfw"
         output_dir: str           — temp dir for generated images
+        rewriter: dict | None     — ModelConfig-shaped small-LLM rewrite pass:
+                                    {"model": str, "base_url": str|None,
+                                    "api_key": str|None, "params": dict}.
+                                    None/empty → raw intent, no LLM call.
+        usage_log: str | Path     — JSONL usage capture; default
+                                    ~/.spctr/usage/image-gen.jsonl
     """
 
     name = "generate_image"
@@ -168,6 +184,8 @@ class GenerateImageTool:
         default_theme: str | None = None,
         max_content: str = "nsfw",
         output_dir: str = "/tmp/spctr_images",
+        rewriter: Optional[dict] = None,   # ModelConfig-shaped: {"model": str, "base_url": str|None, "api_key": str|None, "params": dict}
+        usage_log: str | Path = "~/.spctr/usage/image-gen.jsonl",
     ) -> None:
         # Validate max_content
         if max_content.lower() not in _CONTENT_LEVELS:
@@ -191,6 +209,28 @@ class GenerateImageTool:
         self.scenario_registry = None  # unchanged seam; no registry in the theme-catalog tool
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.usage_log = usage_log
+
+        # Recipe rewriter (FR4): a ModelConfig-shaped dict becomes a
+        # LiteLLMCallable through the shared build_llm. `timeout_s` inside
+        # params is the tool's asyncio.wait_for cap, not a provider kwarg —
+        # stripped before the config reaches the provider. No rewriter
+        # config → no LLM call: the raw intent goes to the render as-is.
+        self._rewriter = None
+        self._rewriter_timeout: float = 30.0
+        if rewriter:
+            params = dict(rewriter.get("params") or {})
+            timeout_s = params.pop("timeout_s", None)
+            if timeout_s is not None:
+                self._rewriter_timeout = float(timeout_s)
+            self._rewriter = build_llm(
+                ModelConfig(
+                    model=rewriter["model"],
+                    base_url=rewriter.get("base_url"),
+                    api_key=rewriter.get("api_key"),
+                    params=params,
+                )
+            )
 
     # -- content cap enforcement --
 
@@ -300,6 +340,67 @@ class GenerateImageTool:
             contract.name if contract is not None else None,
         )
 
+    # -- prompt compile pass (FR4) --
+
+    async def _compile_prompt(
+        self, theme: ThemeFragment, intent: str, frame_tags: str,
+    ) -> tuple[str, str]:
+        """Returns (prompt, rewriter_marker); marker is 'ok' or 'fallback'.
+
+        One small-LLM rewrite of the intent (+ frame tags) into the theme's
+        prompt style, via the theme's ``prompt_recipe`` as the system
+        message. Any failure — exception, timeout, or an empty result —
+        degrades to the raw intent and never propagates. Without a
+        rewriter config the raw intent passes through with marker 'none'.
+        """
+        if self._rewriter is None:
+            return intent, "none"
+
+        user_text = intent
+        if frame_tags:
+            user_text = f"{intent}\nFrame: {frame_tags}"
+        request = CompletionRequest(
+            system=[TextBlock(text=theme.prompt_recipe)],
+            messages=[Message(role="user", content=[TextBlock(text=user_text)])],
+        )
+        try:
+            response = await asyncio.wait_for(
+                self._rewriter.complete(request), timeout=self._rewriter_timeout,
+            )
+        except Exception:
+            logger.warning(
+                "Prompt rewrite failed for theme '%s' — falling back to the "
+                "raw intent", theme.name,
+            )
+            return intent, "fallback"
+
+        compiled = "".join(
+            block.text for block in response.content if isinstance(block, TextBlock)
+        ).strip()
+        if not compiled:
+            logger.warning(
+                "Prompt rewrite returned no text for theme '%s' — falling "
+                "back to the raw intent", theme.name,
+            )
+            return intent, "fallback"
+        return compiled, "ok"
+
+    # -- usage capture (FR6) --
+
+    def _log_usage(self, **fields) -> None:
+        """Append one JSONL line; failures warn and return."""
+        try:
+            path = Path(self.usage_log).expanduser()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(fields) + "\n")
+        except Exception:
+            logger.warning(
+                "Could not write image-generation usage line to %s",
+                self.usage_log,
+                exc_info=True,
+            )
+
     # -- execution --
 
     async def __call__(
@@ -318,6 +419,57 @@ class GenerateImageTool:
 
         Returns a string with the file path on success, or an error message.
         """
+        started = time.monotonic()
+        # Mutable usage context threaded through _generate; the render fills
+        # what it learns so the line reflects how far the call got.
+        usage: dict[str, Any] = {
+            "theme": theme,
+            "scenario": scenario,
+            "intent": intent,
+            "compiled_prompt": intent,
+            "rewriter": "none",
+            "model_files": {},
+            "image_path": None,
+        }
+        try:
+            result = await self._generate(intent, theme, scenario, usage)
+        except Exception as exc:  # defensive: the usage line is never lost
+            logger.exception("Unexpected error during image generation")
+            result = f"Image generation error: {exc}"
+
+        ok = usage["image_path"] is not None
+        self._log_usage(
+            timestamp=datetime.now(UTC).isoformat(),
+            # session_identity exposes no agent accessor (interface name
+            # only) — "unknown" until identity plumbing exists (spctr-202).
+            agent="unknown",
+            theme=usage["theme"],
+            scenario=usage["scenario"],
+            intent=intent,
+            compiled_prompt=usage["compiled_prompt"],
+            rewriter=usage["rewriter"],
+            model_files=usage["model_files"],
+            comfyui_url=self.client.base_url,
+            outcome="ok" if ok else "error",
+            error=None if ok else result,
+            duration_s=round(time.monotonic() - started, 6),
+            image_path=str(usage["image_path"]) if ok else None,
+        )
+        return result
+
+    async def _generate(
+        self,
+        intent: str,
+        theme: str | None,
+        scenario: str | None,
+        usage: dict[str, Any],
+    ) -> str:
+        """Resolve, validate, compile and render; returns the result message.
+
+        Every failure path returns its message (never raises); ``usage`` is
+        mutated in place with what the call learned so the caller's usage
+        line can record it.
+        """
         # Content cap enforcement — hard floor before any generation
         if scenario:
             refusal = self._check_content_cap(scenario)
@@ -333,12 +485,14 @@ class GenerateImageTool:
                 "Error: no theme specified and no default_theme configured. "
                 f"Available themes: {', '.join(self.registry.theme_names())}."
             )
+        usage["theme"] = name
 
         try:
             frag: ThemeFragment = self.registry.get(name)
         except KeyError:
             available = ", ".join(self.registry.theme_names())
             return f"Error: unknown theme '{name}'. Available themes: {available}."
+        usage["model_files"] = dict(frag.models)
 
         if name not in self.allowed_themes:
             allowed = ", ".join(self.allowed_themes)
@@ -394,14 +548,21 @@ class GenerateImageTool:
                     f"'{scenario_name}'. Available frames: {available}."
                 )
             width, height = frag.frames[scenario_name].size
+            usage["scenario"] = scenario_name  # the frame actually rendered
 
             # Seed is per-call random; the fixed-seed config is gone with the
-            # checkpoint era. Slice 3 routes the prompts through the recipe —
-            # the raw intent and DEFAULT_NEGATIVE stand in until then.
+            # checkpoint era.
             seed = random.randint(1, 2**32 - 1)
 
+            # -- prompt compile pass (FR4) --
+            prompt, rewriter_marker = await self._compile_prompt(
+                frag, intent, scenario_name,
+            )
+            usage["compiled_prompt"] = prompt
+            usage["rewriter"] = rewriter_marker
+
             workflow = self._build_qwen_image_workflow(
-                frag, intent, DEFAULT_NEGATIVE, seed, width, height,
+                frag, prompt, DEFAULT_NEGATIVE, seed, width, height,
             )
             logger.info(
                 "Submitting image generation: intent=%s, theme=%s, kind=%s",
@@ -411,6 +572,7 @@ class GenerateImageTool:
             image_path = await self.client.generate(
                 workflow, self.output_dir, prefix="spctr"
             )
+            usage["image_path"] = image_path
             return f"{image_path}\n{self._delivery_suffix()}"
 
         except ComfyUIError as exc:

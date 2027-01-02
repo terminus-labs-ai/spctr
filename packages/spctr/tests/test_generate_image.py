@@ -13,20 +13,39 @@ generate) — all tests are offline.
 """
 from __future__ import annotations
 
+import asyncio
+import json
+import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from sr2.models import TextBlock, TokenUsage
+from sr2.protocols.llm import CompletionResponse
 from spctr.tools.builtins.comfyui_client import ComfyUIError, ComfyUIClient
 from spctr.tools.builtins.generate_image import GenerateImageTool
 
 GENERAL = "general"
+
+# Append target for tests that don't care about the usage line — keeps the
+# default ~/.spctr path untouched. Usage-focused rows write to tmp_path.
+_TEST_USAGE_LOG = Path(tempfile.gettempdir()) / "spctr-generate-image-test-usage.jsonl"
+
+# ModelConfig-shaped rewriter for the FR4 rows; the LLM is mocked at the
+# LiteLLMCallable.complete boundary — never online.
+REWRITER = {
+    "model": "relay/test-small",
+    "base_url": "http://127.0.0.1:11434",
+    "api_key": None,
+    "params": {"temperature": 0.4, "timeout_s": 30},
+}
 
 
 def make_tool(**overrides) -> GenerateImageTool:
     params: dict = {
         "comfyui_url": "http://192.168.50.233:8188",
         "output_dir": "/tmp/test_images",
+        "usage_log": _TEST_USAGE_LOG,
     }
     params.update(overrides)
     return GenerateImageTool(**params)
@@ -399,6 +418,136 @@ async def test_non_qwen_kind_still_has_no_render_path(tmp_path):
         "Error: theme 'legacy' has no render path implemented yet (kind 'sdxl')."
     )
     tool.client.generate.assert_not_called()
+
+
+# -- Prompt compile pass (AC4, slice 3) --
+
+def _positive_prompt(tool: GenerateImageTool) -> str:
+    """The text of the workflow's positive CLIPTextEncode (node '4')."""
+    return _submitted_workflow(tool)["4"]["inputs"]["text"]
+
+
+def _usage_lines(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines() if line]
+
+
+def _mock_rewriter(
+    tool: GenerateImageTool,
+    *,
+    text: str | None = "a compiled recipe-style prompt",
+    side_effect=None,
+) -> AsyncMock:
+    """Swap the rewriter's complete() at the LiteLLMCallable boundary."""
+    if side_effect is not None:
+        complete = AsyncMock(side_effect=side_effect)
+    else:
+        complete = AsyncMock(
+            return_value=CompletionResponse(
+                id="resp-1",
+                content=[TextBlock(text=text)],
+                usage=TokenUsage(),
+            )
+        )
+    tool._rewriter.complete = complete
+    return complete
+
+
+def _rewriter_tool(tmp_path, **overrides) -> GenerateImageTool:
+    overrides.setdefault("rewriter", dict(REWRITER))
+    return make_tool(
+        themes=[GENERAL],
+        default_theme=GENERAL,
+        usage_log=tmp_path / "usage.jsonl",
+        **overrides,
+    )
+
+
+@pytest.mark.asyncio
+async def test_rewritten_prompt_replaces_intent_in_submitted_workflow(tmp_path):
+    """AC4-r1: a successful rewrite carries the compiled prompt, not the raw
+    intent, in the submitted workflow's positive CLIPTextEncode."""
+    tool = _rewriter_tool(tmp_path)
+    mock_client(tool)
+    complete = _mock_rewriter(tool)
+
+    await tool(intent="Miranda on a rainy rooftop", theme=GENERAL)
+
+    complete.assert_awaited_once()
+    request = complete.await_args.args[0]
+    # System message = the theme's recipe; user message = intent + frame tag.
+    assert request.system[0].text.startswith("qwen_image caption dialect")
+    assert "Miranda on a rainy rooftop" in request.messages[0].content[0].text
+    assert _positive_prompt(tool) == "a compiled recipe-style prompt"
+
+    lines = _usage_lines(tmp_path / "usage.jsonl")
+    assert lines[0]["rewriter"] == "ok"
+    assert lines[0]["compiled_prompt"] == "a compiled recipe-style prompt"
+
+
+@pytest.mark.asyncio
+async def test_rewriter_exception_falls_back_to_raw_intent(tmp_path):
+    """AC4-r2a: the rewriter raising never blocks the render — the raw intent
+    goes out as the positive prompt and the usage line marks the fallback."""
+    tool = _rewriter_tool(tmp_path)
+    mock_client(tool)
+    _mock_rewriter(tool, side_effect=RuntimeError("relay down"))
+
+    result = await tool(intent="Miranda on a rainy rooftop", theme=GENERAL)
+
+    assert result == f"{Path('/tmp/test_images/result.png')}\n{tool._delivery_suffix()}"
+    tool.client.generate.assert_awaited_once()
+    assert _positive_prompt(tool) == "Miranda on a rainy rooftop"
+
+    lines = _usage_lines(tmp_path / "usage.jsonl")
+    assert lines[0]["rewriter"] == "fallback"
+    assert lines[0]["compiled_prompt"] == "Miranda on a rainy rooftop"
+    assert lines[0]["outcome"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_rewriter_timeout_falls_back_to_raw_intent(tmp_path):
+    """AC4-r2b: a rewrite slower than timeout_s is cut off by the
+    asyncio.wait_for cap and degrades to the raw intent."""
+    tool = _rewriter_tool(
+        tmp_path, rewriter={**REWRITER, "params": {"timeout_s": 0.01}},
+    )
+    mock_client(tool)
+
+    async def slow_complete(request):
+        await asyncio.sleep(1.0)
+
+    _mock_rewriter(tool, side_effect=slow_complete)
+
+    await tool(intent="Miranda on a rainy rooftop", theme=GENERAL)
+
+    assert _positive_prompt(tool) == "Miranda on a rainy rooftop"
+    lines = _usage_lines(tmp_path / "usage.jsonl")
+    assert lines[0]["rewriter"] == "fallback"
+
+
+@pytest.mark.asyncio
+async def test_empty_rewrite_counts_as_failure(tmp_path):
+    """A whitespace-only rewrite is a fallback, not an empty prompt."""
+    tool = _rewriter_tool(tmp_path)
+    mock_client(tool)
+    _mock_rewriter(tool, text="   \n  ")
+
+    await tool(intent="Miranda on a rainy rooftop", theme=GENERAL)
+
+    assert _positive_prompt(tool) == "Miranda on a rainy rooftop"
+    assert _usage_lines(tmp_path / "usage.jsonl")[0]["rewriter"] == "fallback"
+
+
+@pytest.mark.asyncio
+async def test_no_rewriter_config_skips_the_llm_entirely(tool):
+    """Without a rewriter config the raw intent renders and the marker is
+    'none' — no LLM callable is ever built."""
+    assert tool._rewriter is None
+    mock_client(tool)
+
+    await tool(intent="Miranda on a rainy rooftop", theme=GENERAL)
+
+    assert _positive_prompt(tool) == "Miranda on a rainy rooftop"
 
 
 # -- Legacy pins removed (AC7) --
